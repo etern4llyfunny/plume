@@ -41,6 +41,42 @@ struct DockState {
 
 static void rebuild_dock_ui(DockState *d);
 
+static void apply_dock_position(DockState *d) {
+    if (!d->win || !gtk_layer_is_supported()) return;
+    char *path = g_build_filename(g_get_user_config_dir(), "plume", "panel.ini", NULL);
+    char *content = NULL;
+    char *position = g_strdup("top");
+    if (g_file_get_contents(path, &content, NULL, NULL)) {
+        char **lines = g_strsplit(content, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            if (g_str_has_prefix(lines[i], "position=")) {
+                const char *candidate = lines[i] + 9;
+                if (g_str_equal(candidate, "top") || g_str_equal(candidate, "bottom") ||
+                    g_str_equal(candidate, "left") || g_str_equal(candidate, "right")) {
+                    g_free(position);
+                    position = g_strdup(candidate);
+                }
+            }
+        }
+        g_strfreev(lines);
+    }
+    GtkLayerShellEdge edge = GTK_LAYER_SHELL_EDGE_BOTTOM;
+    if (g_str_equal(position, "bottom")) edge = GTK_LAYER_SHELL_EDGE_TOP;
+    else if (g_str_equal(position, "left")) edge = GTK_LAYER_SHELL_EDGE_RIGHT;
+    else if (g_str_equal(position, "right")) edge = GTK_LAYER_SHELL_EDGE_LEFT;
+    for (int i = 0; i < 4; i++) {
+        gtk_layer_set_anchor(GTK_WINDOW(d->win), (GtkLayerShellEdge)i, (GtkLayerShellEdge)i == edge);
+        gtk_layer_set_margin(GTK_WINDOW(d->win), (GtkLayerShellEdge)i, (GtkLayerShellEdge)i == edge ? 10 : 0);
+    }
+    GtkOrientation orientation = (edge == GTK_LAYER_SHELL_EDGE_LEFT ||
+        edge == GTK_LAYER_SHELL_EDGE_RIGHT) ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
+    if (d->bar) gtk_orientable_set_orientation(GTK_ORIENTABLE(d->bar), orientation);
+    if (d->box) gtk_orientable_set_orientation(GTK_ORIENTABLE(d->box), orientation);
+    g_free(content);
+    g_free(position);
+    g_free(path);
+}
+
 static void free_item(gpointer data) {
     ToplevelItem *it = data;
     if (it->handle) zwlr_foreign_toplevel_handle_v1_destroy(it->handle);
@@ -318,6 +354,21 @@ static void apply_dock_theme(DockState *d) {
     }
     g_free(ini);
 
+    int opacity = 100;
+    char *panel_path = g_build_filename(g_get_user_config_dir(), "plume", "panel.ini", NULL);
+    char *panel_content = NULL;
+    if (g_file_get_contents(panel_path, &panel_content, NULL, NULL)) {
+        char **lines = g_strsplit(panel_content, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            if (g_str_has_prefix(lines[i], "dock_opacity="))
+                opacity = CLAMP(atoi(lines[i] + 13), 20, 100);
+        }
+        g_strfreev(lines);
+    }
+    g_free(panel_content);
+    g_free(panel_path);
+    apply_dock_position(d);
+
     gboolean light = (strcmp(mode, "light") == 0);
     const char *bg       = light ? "#e8ecf3" : "#13161c";
     const char *border   = light ? "#cdd5e2" : "#252b37";
@@ -330,7 +381,7 @@ static void apply_dock_theme(DockState *d) {
         "  background: none; background-color: transparent; box-shadow: none;"
         "}"
         "box.plume-dock-bar {"
-        "  background-color: %s;"
+        "  background-color: %s%02x;"
         "  border: 1px solid %s;"
         "  border-radius: 10px;"
         "  padding: 5px 8px;"
@@ -363,7 +414,7 @@ static void apply_dock_theme(DockState *d) {
         "button.plume-dock-item.active box.plume-dock-dot {"
         "  min-width: 12px; background-color: %s;"
         "}",
-        bg, border, hover_bg, hover_bd, hover_bg, accent, dot_dim, accent
+        bg, (opacity * 255 + 50) / 100, border, hover_bg, hover_bd, hover_bg, accent, dot_dim, accent
     );
     gtk_css_provider_load_from_string(d->css_provider, css);
     g_free(css);
@@ -423,6 +474,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
 
     d->box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_box_append(GTK_BOX(d->bar), d->box);
+    apply_dock_position(d);
 
     GdkDisplay *gdpy = gdk_display_get_default();
     if (GDK_IS_WAYLAND_DISPLAY(gdpy)) {

@@ -23,7 +23,6 @@ typedef struct {
     gboolean daemon_mode;
     gboolean open;
     gboolean hiding;
-    gboolean was_active;
     guint show_timer;
     guint hide_timer;
     gint64 last_hide_us;
@@ -223,9 +222,40 @@ static void watch_theme(State *st) {
     g_free(dir);
 }
 
+static void place_launcher(State *st) {
+    char *path = g_build_filename(g_get_user_config_dir(), "plume", "panel.ini", NULL);
+    char *content = NULL;
+    int position = 0; /* top, bottom, left, right */
+    if (g_file_get_contents(path, &content, NULL, NULL)) {
+        char **lines = g_strsplit(content, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            if (g_str_has_prefix(lines[i], "position=")) {
+                const char *value = lines[i] + strlen("position=");
+                if (g_str_equal(value, "top")) position = 0;
+                else if (g_str_equal(value, "bottom")) position = 1;
+                else if (g_str_equal(value, "left")) position = 2;
+                else if (g_str_equal(value, "right")) position = 3;
+            }
+        }
+        g_strfreev(lines);
+    }
+    g_free(content);
+    g_free(path);
+
+    gboolean bottom = position == 1;
+    gboolean right = position == 3;
+    gtk_widget_set_halign(st->card, right ? GTK_ALIGN_END : GTK_ALIGN_START);
+    gtk_widget_set_valign(st->card, bottom ? GTK_ALIGN_END : GTK_ALIGN_START);
+    gtk_widget_set_margin_top(st->card, bottom ? 0 : 8);
+    gtk_widget_set_margin_bottom(st->card, bottom ? 8 : 0);
+    gtk_widget_set_margin_start(st->card, right ? 0 : 8);
+    gtk_widget_set_margin_end(st->card, right ? 8 : 0);
+}
+
 static void show_launcher(State *st) {
     refresh_accent(st);
     load_search_prefs(st);
+    place_launcher(st);
     if (st->hide_timer) {
         g_source_remove(st->hide_timer);
         st->hide_timer = 0;
@@ -236,7 +266,6 @@ static void show_launcher(State *st) {
     }
     st->open = TRUE;
     st->hiding = FALSE;
-    st->was_active = FALSE;
 
     gtk_editable_set_text(GTK_EDITABLE(st->entry), "");
     gtk_list_box_invalidate_filter(GTK_LIST_BOX(st->list));
@@ -262,6 +291,12 @@ static void hide_launcher(State *st) {
     gtk_widget_remove_css_class(st->card, "visible");
     if (st->hide_timer) g_source_remove(st->hide_timer);
     st->hide_timer = g_timeout_add(230, finish_hide_cb, st);
+}
+
+static void on_backdrop_released(GtkGestureClick *gesture, int presses,
+    double x, double y, gpointer user_data) {
+    (void)gesture; (void)presses; (void)x; (void)y;
+    hide_launcher(user_data);
 }
 
 static gboolean on_sigusr1(gpointer user_data) {
@@ -374,17 +409,6 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval, guint 
     return FALSE;
 }
 
-static void on_active_changed(GObject *obj, GParamSpec *pspec, gpointer user_data) {
-    (void)pspec;
-    State *st = user_data;
-    gboolean active = gtk_window_is_active(GTK_WINDOW(obj));
-    if (active) {
-        st->was_active = TRUE;
-    } else if (st->was_active && st->open && !st->hiding) {
-        hide_launcher(st);
-    }
-}
-
 static void on_activate(GtkApplication *app, gpointer user_data) {
     State *st = user_data;
     st->app = app;
@@ -477,26 +501,31 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     st->win = gtk_application_window_new(app);
     gtk_widget_add_css_class(st->win, "plume-win");
     gtk_window_set_decorated(GTK_WINDOW(st->win), FALSE);
-    gtk_window_set_resizable(GTK_WINDOW(st->win), FALSE);
 
     if (gtk_layer_is_supported()) {
         gtk_layer_init_for_window(GTK_WINDOW(st->win));
         gtk_layer_set_layer(GTK_WINDOW(st->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
         gtk_layer_set_anchor(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+        gtk_layer_set_anchor(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
         gtk_layer_set_anchor(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
-        gtk_layer_set_margin(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_LEFT, 8);
-        gtk_layer_set_margin(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_TOP, 0);
+        gtk_layer_set_anchor(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
         gtk_layer_set_keyboard_mode(GTK_WINDOW(st->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
     }
 
-    GtkWidget *wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_margin_top(wrap, 8);
-    gtk_window_set_child(GTK_WINDOW(st->win), wrap);
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_window_set_child(GTK_WINDOW(st->win), overlay);
+    GtkWidget *backdrop = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(backdrop, TRUE);
+    gtk_widget_set_vexpand(backdrop, TRUE);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), backdrop);
+    GtkGesture *outside = gtk_gesture_click_new();
+    g_signal_connect(outside, "released", G_CALLBACK(on_backdrop_released), st);
+    gtk_widget_add_controller(backdrop, GTK_EVENT_CONTROLLER(outside));
 
     st->card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_add_css_class(st->card, "plume-card");
     gtk_widget_set_size_request(st->card, 340, 440);
-    gtk_box_append(GTK_BOX(wrap), st->card);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), st->card);
 
     GtkWidget *inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_top(inner, 10);
@@ -572,7 +601,6 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_key_pressed), st);
     gtk_widget_add_controller(st->win, key_ctrl);
 
-    g_signal_connect(st->win, "notify::is-active", G_CALLBACK(on_active_changed), st);
     g_unix_signal_add(SIGUSR1, on_sigusr1, st);
 
     if (!st->daemon_mode) {

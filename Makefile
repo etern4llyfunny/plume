@@ -3,7 +3,7 @@ CFLAGS = -O2 -Wall -Wextra
 LIBS   = $(shell pkg-config --cflags --libs gtk4 gtk4-layer-shell-0 wayland-client gio-unix-2.0)
 GTK4   = $(shell pkg-config --cflags --libs gtk4)
 
-BINS    = plume-launcher plume-power plume-settings plume-dock
+BINS    = plume-launcher plume-power plume-settings plume-dock plume-audio
 SCRIPTS = plume-session plume-apply-theme plume-lock plume-screenshot plume-pinned plume-ws
 
 all: $(BINS)
@@ -21,6 +21,9 @@ plume-settings: plume-settings.c
 
 plume-dock: plume-dock.c wlr-foreign-toplevel-unstable-v1-protocol.c
 	gcc $(CFLAGS) plume-dock.c wlr-foreign-toplevel-unstable-v1-protocol.c -o $@ $(LIBS)
+
+plume-audio: plume-audio.c
+	gcc $(CFLAGS) $< -o $@ $(LIBS)
 
 install: all
 	install -dm755 $(DESTDIR)$(PREFIX)/bin

@@ -9,6 +9,7 @@ license=('GPL-3.0-or-later')
 depends=(
   'wayfire'
   'plume-gtkdecor'
+  'wlr-randr'
   'waybar'
   'mako'
   'swaybg'

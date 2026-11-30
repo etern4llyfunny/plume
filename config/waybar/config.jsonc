@@ -1,7 +1,7 @@
 {
   "layer": "top",
   "position": "top",
-  "height": 40,
+  "height": 48,
   "spacing": 4,
   "modules-left": [
     "image#plume",
@@ -23,7 +23,7 @@
   ],
   "image#plume": {
     "path": "/usr/share/plume/assets/plume-logo-clean.svg",
-    "size": 22,
+    "size": 27,
     "on-click": "plume-launcher",
     "tooltip": false
   },
@@ -33,7 +33,7 @@
     "tooltip": false
   },
   "tray": {
-    "icon-size": 18,
+    "icon-size": 22,
     "spacing": 8
   },
   "pulseaudio": {
@@ -44,8 +44,8 @@
       "󰖀",
       "󰕾"
     ],
-    "on-click": "pactl set-sink-mute @DEFAULT_SINK@ toggle",
-    "on-click-right": "pavucontrol",
+    "on-click": "plume-audio",
+    "on-click-right": "pactl set-sink-mute @DEFAULT_SINK@ toggle",
     "scroll-step": 5,
     "tooltip-format": "{desc} ({volume}%)"
   },

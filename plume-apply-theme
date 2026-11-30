@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import json
 import re
 import signal
 import subprocess
@@ -41,6 +42,24 @@ def load_theme() -> tuple[str, str]:
             elif k == "accent" and re.fullmatch(r"#[0-9a-fA-F]{6}", v):
                 accent = v.lower()
     return mode, accent
+
+
+def load_panel() -> dict[str, int | str]:
+    panel: dict[str, int | str] = {"position": "top", "scale": 100,
+        "opacity": 100, "dock_opacity": 100}
+    path = Path.home() / ".config" / "plume" / "panel.ini"
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key not in panel:
+                continue
+            if key == "position" and value in ("top", "bottom", "left", "right"):
+                panel[key] = value
+            elif key != "position" and value.isdecimal():
+                number = int(value)
+                limits = (75, 150) if key == "scale" else (20, 100)
+                panel[key] = max(limits[0], min(limits[1], number))
+    return panel
 
 
 def palette(mode: str, accent: str) -> dict[str, str]:
@@ -88,18 +107,19 @@ def palette(mode: str, accent: str) -> dict[str, str]:
     }
 
 
-def write_waybar_css(rt: Path, p: dict[str, str]) -> None:
+def write_waybar_css(rt: Path, p: dict[str, str], panel: dict[str, int | str]) -> None:
     d = rt / "waybar"
     d.mkdir(parents=True, exist_ok=True)
+    vertical = panel["position"] in ("left", "right")
     css = f"""* {{
   font-family: "Onest", "Sora", "JetBrainsMono Nerd Font", "Symbols Nerd Font", sans-serif;
-  font-size: 13px;
+  font-size: {round(16 * int(panel['scale']) / 100)}px;
   border: none;
   border-radius: 0;
   min-height: 0;
 }}
 window#waybar {{
-  background: {p['bg_alt']};
+  background: {p['bg_alt']}{round(255 * int(panel['opacity']) / 100):02x};
   color: {p['fg']};
   border-bottom: 1px solid {p['border']};
 }}
@@ -195,7 +215,91 @@ window#waybar {{
   color: #e04f3e;
 }}
 """
+    if vertical:
+        tile_size = round(36 * int(panel["scale"]) / 100)
+        side_margin = round(4 * int(panel["scale"]) / 100)
+        css += f"""
+window#waybar {{
+  border-bottom: none;
+  border-{'right' if panel['position'] == 'left' else 'left'}: 1px solid {p['border']};
+}}
+#image.plume {{
+  min-width: {tile_size - 8}px;
+  min-height: {tile_size - 8}px;
+  margin: 6px {side_margin}px 10px;
+  padding: 4px;
+  background: {p['bg_hover']};
+  border-color: {p['border']};
+}}
+#custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4, #custom-ws5 {{
+  min-width: {tile_size}px;
+  min-height: {tile_size}px;
+  margin: 3px {side_margin}px;
+  padding: 0;
+  background: {p['bg_hover']};
+  border: 1px solid {p['border']};
+}}
+#custom-ws1:hover, #custom-ws2:hover, #custom-ws3:hover,
+#custom-ws4:hover, #custom-ws5:hover {{
+  border-color: {p['accent']};
+}}
+#tray {{
+  margin: 10px {side_margin}px 0;
+  padding: 10px 0 0;
+  border-top: 1px solid {p['border']};
+}}
+#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power {{
+  min-width: {tile_size}px;
+  min-height: {tile_size}px;
+  margin: 3px {side_margin}px;
+  padding: 0;
+  background: {p['bg_hover']};
+  border-color: {p['border']};
+}}
+#pulseaudio, #network, #battery {{
+  font-size: {round(18 * int(panel['scale']) / 100)}px;
+}}
+#clock {{
+  font-size: {round(12 * int(panel['scale']) / 100)}px;
+}}
+#custom-settings {{
+  margin-top: 12px;
+}}
+#custom-power {{
+  margin-bottom: 10px;
+}}
+"""
     (d / "style.css").write_text(css, encoding="utf-8")
+
+
+def write_waybar_config(rt: Path, panel: dict[str, int | str]) -> None:
+    path = rt / "waybar" / "config.jsonc"
+    if not path.is_file():
+        return
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["position"] = panel["position"]
+    vertical = panel["position"] in ("left", "right")
+    left_modules = [module for module in config["modules-left"] if module != "tray"]
+    right_modules = [module for module in config["modules-right"] if module != "tray"]
+    if vertical:
+        left_modules.append("tray")
+    else:
+        right_modules.insert(0, "tray")
+    config["modules-left"] = left_modules
+    config["modules-right"] = right_modules
+    if panel["position"] in ("top", "bottom"):
+        config.pop("width", None)
+        config["height"] = round(48 * int(panel["scale"]) / 100)
+    else:
+        config.pop("height", None)
+        config["width"] = round(48 * int(panel["scale"]) / 100)
+    config["pulseaudio"]["format"] = "{icon}" if vertical else "{icon}  {volume}%"
+    config["clock"]["format"] = "{:%H:%M}" if vertical else "{:%d/%m/%Y  %H:%M}"
+    config["battery"]["format"] = "{icon}" if vertical else "{icon}  {capacity}%"
+    config["battery"]["format-charging"] = "󰂄" if vertical else "󰂄  {capacity}%"
+    config["image#plume"]["size"] = round((20 if vertical else 27) * int(panel["scale"]) / 100)
+    config["tray"]["icon-size"] = round(22 * int(panel["scale"]) / 100)
+    path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def write_gtk_themes(rt: Path, p: dict[str, str]) -> None:
@@ -459,10 +563,12 @@ def main() -> None:
         return
     rt = Path(rt_env)
     mode, accent = load_theme()
+    panel = load_panel()
     p = palette(mode, accent)
 
     write_logo(rt, mode)
-    write_waybar_css(rt, p)
+    write_waybar_css(rt, p, panel)
+    write_waybar_config(rt, panel)
     write_gtk_themes(rt, p)
     write_mako(rt, p)
     update_wayfire(rt, p)

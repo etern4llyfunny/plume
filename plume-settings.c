@@ -82,6 +82,10 @@ typedef struct {
     GtkWidget *wall_path_lbl;
     GtkWidget *profiles_flow;
     GtkWidget *profile_entry;
+    GtkWidget *panel_position;
+    GtkWidget *panel_scale;
+    GtkWidget *panel_opacity;
+    GtkWidget *dock_opacity;
 
     /* Клавиатура */
     GPtrArray *layouts;
@@ -99,6 +103,7 @@ typedef struct {
     GtkWidget *wifi_list;
     GtkWidget *network_list;
     gboolean network_loading;
+    gboolean wifi_refreshing;
 
     /* Bluetooth */
     GtkWidget *bluetooth_switch;
@@ -196,6 +201,8 @@ typedef struct {
     GSubprocess *system_process;
     gboolean system_updates_running;
     gboolean system_updates_cancelled;
+    gboolean system_updates_timed_out;
+    guint system_check_timeout;
     gboolean system_installing;
 } State;
 
@@ -507,7 +514,18 @@ static gboolean has_custom_wallpaper(void) {
     char *cfg = get_config_dir();
     char *wf = g_build_filename(cfg, "wallpaper", NULL);
     g_free(cfg);
-    gboolean exists = g_file_test(wf, G_FILE_TEST_IS_REGULAR);
+    char *content = NULL;
+    gboolean exists = g_file_get_contents(wf, &content, NULL, NULL);
+    if (exists) {
+        g_strstrip(content);
+        char *dark = get_default_wallpaper_for_mode("dark");
+        char *light = get_default_wallpaper_for_mode("light");
+        exists = *content && g_strcmp0(content, dark) != 0 &&
+            g_strcmp0(content, light) != 0;
+        g_free(dark);
+        g_free(light);
+    }
+    g_free(content);
     g_free(wf);
     return exists;
 }
@@ -608,6 +626,28 @@ static void on_reset_wall(GtkButton *btn, gpointer user_data) {
     char *def = get_default_wallpaper_for_mode(st->mode);
     apply_wallpaper(st, def, FALSE);
     g_free(def);
+}
+
+static void on_panel_apply(GtkButton *button, gpointer user_data) {
+    (void)button;
+    State *st = user_data;
+    const char *positions[] = { "top", "bottom", "left", "right" };
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->panel_position));
+    if (selected >= G_N_ELEMENTS(positions)) selected = 0;
+    char *config_dir = get_config_dir();
+    char *path = g_build_filename(config_dir, "panel.ini", NULL);
+    char *body = g_strdup_printf("position=%s\nscale=%d\nopacity=%d\ndock_opacity=%d\n",
+        positions[selected], (int)gtk_range_get_value(GTK_RANGE(st->panel_scale)),
+        (int)gtk_range_get_value(GTK_RANGE(st->panel_opacity)),
+        (int)gtk_range_get_value(GTK_RANGE(st->dock_opacity)));
+    g_file_set_contents(path, body, -1, NULL);
+    g_free(body);
+    g_free(path);
+    g_free(config_dir);
+    char *argv[] = { (char *)"plume-apply-theme", NULL };
+    GError *error = NULL;
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &error);
+    g_clear_error(&error);
 }
 
 static void on_mode_dark(GtkButton *btn, gpointer user_data) {
@@ -1034,6 +1074,142 @@ static void refresh_wifi(State *st);
 static void refresh_network(State *st);
 static void refresh_bluetooth(State *st);
 static void refresh_displays(State *st);
+
+typedef struct {
+    guint width;
+    guint height;
+    double hz;
+    char *refresh_text;
+    gboolean current;
+} DisplayMode;
+
+typedef struct {
+    State *state;
+    char *output;
+    GPtrArray *modes;
+    GPtrArray *resolutions;
+    GPtrArray *refresh_modes;
+    GtkWidget *resolution;
+    GtkWidget *refresh;
+    GtkWidget *apply;
+    GtkWidget *status;
+    gboolean updating;
+} DisplayControls;
+
+static void display_mode_free(gpointer data) {
+    DisplayMode *mode = data;
+    if (!mode) return;
+    g_free(mode->refresh_text);
+    g_free(mode);
+}
+
+static DisplayMode *parse_display_mode(const char *value) {
+    const char *separator = strstr(value, " px, ");
+    unsigned int width = 0, height = 0;
+    int dimensions_end = 0;
+    if (!separator || sscanf(value, "%ux%u%n", &width, &height,
+            &dimensions_end) != 2 || value + dimensions_end != separator ||
+        !width || !height) return NULL;
+
+    const char *hz_start = separator + strlen(" px, ");
+    char *hz_end = NULL;
+    double hz = g_ascii_strtod(hz_start, &hz_end);
+    if (hz_end == hz_start || !g_str_has_prefix(hz_end, " Hz") || hz <= 0)
+        return NULL;
+    DisplayMode *mode = g_new0(DisplayMode, 1);
+    mode->width = width;
+    mode->height = height;
+    mode->hz = hz;
+    mode->refresh_text = g_strndup(hz_start, hz_end - hz_start);
+    mode->current = strstr(hz_end, "current)") != NULL;
+    return mode;
+}
+
+static void display_controls_free(gpointer data) {
+    DisplayControls *controls = data;
+    g_ptr_array_unref(controls->modes);
+    g_ptr_array_unref(controls->resolutions);
+    g_ptr_array_unref(controls->refresh_modes);
+    g_free(controls->output);
+    g_free(controls);
+}
+
+static void update_display_apply(DisplayControls *controls) {
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(controls->refresh));
+    gboolean can_apply = selected < controls->refresh_modes->len &&
+        !((DisplayMode *)g_ptr_array_index(controls->refresh_modes, selected))->current;
+    gtk_widget_set_sensitive(controls->apply, can_apply);
+}
+
+static void on_display_refresh_changed(GObject *object, GParamSpec *pspec,
+    gpointer user_data) {
+    (void)object; (void)pspec;
+    DisplayControls *controls = user_data;
+    if (!controls->updating) update_display_apply(controls);
+}
+
+static void on_display_resolution_changed(GObject *object, GParamSpec *pspec,
+    gpointer user_data) {
+    (void)object; (void)pspec;
+    DisplayControls *controls = user_data;
+    if (controls->updating) return;
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(controls->resolution));
+    if (selected >= controls->resolutions->len) return;
+    DisplayMode *resolution = g_ptr_array_index(controls->resolutions, selected);
+    GtkStringList *names = gtk_string_list_new(NULL);
+    g_ptr_array_set_size(controls->refresh_modes, 0);
+    guint current = GTK_INVALID_LIST_POSITION;
+    for (guint i = 0; i < controls->modes->len; i++) {
+        DisplayMode *mode = g_ptr_array_index(controls->modes, i);
+        if (mode->width != resolution->width || mode->height != resolution->height)
+            continue;
+        char *label = g_strdup_printf("%.2f Гц%s", mode->hz,
+            mode->current ? " · текущая" : "");
+        gtk_string_list_append(names, label);
+        g_free(label);
+        if (mode->current) current = controls->refresh_modes->len;
+        g_ptr_array_add(controls->refresh_modes, mode);
+    }
+    controls->updating = TRUE;
+    gtk_drop_down_set_model(GTK_DROP_DOWN(controls->refresh), G_LIST_MODEL(names));
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(controls->refresh),
+        current != GTK_INVALID_LIST_POSITION ? current : 0);
+    controls->updating = FALSE;
+    g_object_unref(names);
+    update_display_apply(controls);
+}
+
+static void on_display_apply(GtkButton *button, gpointer user_data) {
+    (void)button;
+    DisplayControls *controls = user_data;
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(controls->refresh));
+    if (selected >= controls->refresh_modes->len) return;
+    DisplayMode *mode = g_ptr_array_index(controls->refresh_modes, selected);
+    char *mode_text = g_strdup_printf("%ux%u@%sHz",
+        mode->width, mode->height, mode->refresh_text);
+    GError *error = NULL;
+    GSubprocess *process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+        G_SUBPROCESS_FLAGS_STDERR_PIPE, &error, "wlr-randr", "--output",
+        controls->output, "--mode", mode_text, NULL);
+    char *stderr_text = NULL;
+    gboolean ok = process && g_subprocess_communicate_utf8(process, NULL, NULL,
+        NULL, &stderr_text, &error) && g_subprocess_get_successful(process);
+    g_free(mode_text);
+    if (ok) {
+        g_clear_object(&process);
+        g_clear_error(&error);
+        g_free(stderr_text);
+        refresh_displays(controls->state);
+        return;
+    }
+    gtk_label_set_text(GTK_LABEL(controls->status),
+        stderr_text && *stderr_text ? g_strstrip(stderr_text)
+        : "Не удалось применить режим дисплея.");
+    gtk_widget_set_visible(controls->status, TRUE);
+    g_clear_object(&process);
+    g_clear_error(&error);
+    g_free(stderr_text);
+}
 static void refresh_sound(State *st);
 static void refresh_power(State *st);
 static void refresh_workspaces(State *st);
@@ -1171,35 +1347,29 @@ static GtkWidget *make_network_row(const char *icon_text, const char *title,
     return row;
 }
 
-static void refresh_wifi(State *st) {
-    if (!st->wifi_list) return;
+static void wifi_list_finished(GObject *source, GAsyncResult *result,
+    gpointer user_data) {
+    State *st = user_data;
+    char *output = NULL;
+    char *error_output = NULL;
+    GError *error = NULL;
+    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
+        &output, &error_output, &error);
+    st->wifi_refreshing = FALSE;
     clear_box(st->wifi_list);
-
-    char *radio_argv[] = { "nmcli", "radio", "wifi", NULL };
-    char *radio = run_command_capture(radio_argv);
-    g_strstrip(radio);
-    gboolean enabled = (g_strcmp0(radio, "enabled") == 0);
-    st->network_loading = TRUE;
-    gtk_switch_set_active(GTK_SWITCH(st->wifi_switch), enabled);
-    st->network_loading = FALSE;
-    gtk_label_set_text(GTK_LABEL(st->wifi_status_lbl),
-        enabled ? "Wi-Fi включён" : "Wi-Fi выключен");
-    g_free(radio);
-
-    if (!enabled) {
-        GtkWidget *empty = gtk_label_new("Включи Wi-Fi, чтобы увидеть доступные сети.");
-        gtk_widget_add_css_class(empty, "ps-muted");
-        gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
-        gtk_box_append(GTK_BOX(st->wifi_list), empty);
+    if (!ok || !g_subprocess_get_successful(G_SUBPROCESS(source))) {
+        GtkWidget *label = gtk_label_new(error_output && *error_output
+            ? error_output : "Не удалось получить список сетей.");
+        gtk_widget_add_css_class(label, "ps-muted");
+        gtk_box_append(GTK_BOX(st->wifi_list), label);
+        g_clear_error(&error);
+        g_free(error_output);
+        g_free(output);
         return;
     }
-
-    char *list_argv[] = {
-        "nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
-        "device", "wifi", "list", "--rescan", "yes", NULL
-    };
-    char *output = run_command_capture(list_argv);
-    char **lines = g_strsplit(output, "\n", -1);
+    g_clear_error(&error);
+    g_free(error_output);
+    char **lines = g_strsplit(output ? output : "", "\n", -1);
     guint count = 0;
     for (guint i = 0; lines[i] && count < 30; i++) {
         if (!lines[i][0]) continue;
@@ -1227,6 +1397,53 @@ static void refresh_wifi(State *st) {
     }
     g_strfreev(lines);
     g_free(output);
+}
+
+static void refresh_wifi_with_rescan(State *st, gboolean rescan) {
+    if (!st->wifi_list) return;
+    if (st->wifi_refreshing) return;
+    clear_box(st->wifi_list);
+
+    char *radio_argv[] = { "nmcli", "radio", "wifi", NULL };
+    char *radio = run_command_capture(radio_argv);
+    g_strstrip(radio);
+    gboolean enabled = (g_strcmp0(radio, "enabled") == 0);
+    st->network_loading = TRUE;
+    gtk_switch_set_active(GTK_SWITCH(st->wifi_switch), enabled);
+    st->network_loading = FALSE;
+    gtk_label_set_text(GTK_LABEL(st->wifi_status_lbl),
+        enabled ? "Wi-Fi включён" : "Wi-Fi выключен");
+    g_free(radio);
+
+    if (!enabled) {
+        GtkWidget *empty = gtk_label_new("Включи Wi-Fi, чтобы увидеть доступные сети.");
+        gtk_widget_add_css_class(empty, "ps-muted");
+        gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
+        gtk_box_append(GTK_BOX(st->wifi_list), empty);
+        return;
+    }
+
+    GtkWidget *loading = gtk_label_new("Получаем список сетей…");
+    gtk_widget_add_css_class(loading, "ps-muted");
+    gtk_box_append(GTK_BOX(st->wifi_list), loading);
+    GError *error = NULL;
+    GSubprocess *process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+        G_SUBPROCESS_FLAGS_STDERR_PIPE, &error, "nmcli", "-t", "-f",
+        "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+        "--rescan", rescan ? "yes" : "no", NULL);
+    if (!process) {
+        gtk_label_set_text(GTK_LABEL(loading), "Не удалось запустить nmcli.");
+        g_clear_error(&error);
+        return;
+    }
+    st->wifi_refreshing = TRUE;
+    g_subprocess_communicate_utf8_async(process, NULL, NULL,
+        wifi_list_finished, st);
+    g_object_unref(process);
+}
+
+static void refresh_wifi(State *st) {
+    refresh_wifi_with_rescan(st, FALSE);
 }
 
 static void refresh_network(State *st) {
@@ -1288,7 +1505,7 @@ static gboolean on_wifi_state_set(GtkSwitch *widget, gboolean state,
 
 static void on_wifi_refresh(GtkButton *button, gpointer user_data) {
     (void)button;
-    refresh_wifi(user_data);
+    refresh_wifi_with_rescan(user_data, TRUE);
 }
 
 static void on_network_refresh(GtkButton *button, gpointer user_data) {
@@ -1342,12 +1559,29 @@ static void refresh_bluetooth(State *st) {
 
         char *info_argv[] = { "bluetoothctl", "info", (char *)mac, NULL };
         char *info = run_command_capture(info_argv);
+        char *device_name = NULL;
+        char **properties = g_strsplit(info, "\n", -1);
+        for (guint j = 0; properties[j]; j++) {
+            char *property = g_strstrip(properties[j]);
+            if (g_str_has_prefix(property, "Alias: ") ||
+                g_str_has_prefix(property, "Name: ")) {
+                const char *value = strchr(property, ':') + 1;
+                while (*value == ' ') value++;
+                if (*value && g_strcmp0(value, mac) != 0) {
+                    g_free(device_name);
+                    device_name = g_strdup(value);
+                    if (g_str_has_prefix(property, "Alias: ")) break;
+                }
+            }
+        }
+        g_strfreev(properties);
         gboolean connected = strstr(info, "Connected: yes") != NULL;
         gboolean paired = strstr(info, "Paired: yes") != NULL;
         char *details = g_strdup_printf("%s%s", mac,
             paired ? " · Сопряжено" : "");
         gtk_box_append(GTK_BOX(st->bluetooth_list),
-            make_network_row("󰂯", name, details, connected));
+            make_network_row("󰂯", device_name ? device_name : name, details, connected));
+        g_free(device_name);
         g_free(details);
         g_free(info);
         g_free(record);
@@ -1411,7 +1645,7 @@ static void on_display_scale(GtkButton *button, gpointer user_data) {
 }
 
 static GtkWidget *make_display_row(State *st, const char *output,
-    const char *details) {
+    const char *details, gboolean can_scale, GPtrArray *modes) {
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(card, "ps-card");
 
@@ -1432,6 +1666,79 @@ static GtkWidget *make_display_row(State *st, const char *output,
     gtk_box_append(GTK_BOX(head), icon);
     gtk_box_append(GTK_BOX(head), text);
     gtk_box_append(GTK_BOX(card), head);
+
+    if (!can_scale) return card;
+
+    if (modes && modes->len) {
+        DisplayControls *controls = g_new0(DisplayControls, 1);
+        controls->state = st;
+        controls->output = g_strdup(output);
+        controls->modes = g_ptr_array_ref(modes);
+        controls->resolutions = g_ptr_array_new();
+        controls->refresh_modes = g_ptr_array_new();
+        g_object_set_data_full(G_OBJECT(card), "display-controls", controls,
+            display_controls_free);
+
+        GtkWidget *resolution_label = gtk_label_new("Разрешение:");
+        gtk_widget_add_css_class(resolution_label, "ps-muted");
+        gtk_label_set_xalign(GTK_LABEL(resolution_label), 0.0f);
+        gtk_box_append(GTK_BOX(card), resolution_label);
+        GtkStringList *resolutions = gtk_string_list_new(NULL);
+        guint current_resolution = 0;
+        for (guint i = 0; i < modes->len; i++) {
+            DisplayMode *mode = g_ptr_array_index(modes, i);
+            guint j = 0;
+            for (; j < controls->resolutions->len; j++) {
+                DisplayMode *item = g_ptr_array_index(controls->resolutions, j);
+                if (item->width == mode->width && item->height == mode->height)
+                    break;
+            }
+            if (j == controls->resolutions->len) {
+                char *label = g_strdup_printf("%u × %u", mode->width, mode->height);
+                gtk_string_list_append(resolutions, label);
+                g_free(label);
+                g_ptr_array_add(controls->resolutions, mode);
+            }
+            if (mode->current) current_resolution = j;
+        }
+        controls->resolution = gtk_drop_down_new(G_LIST_MODEL(resolutions), NULL);
+        g_object_unref(resolutions);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(controls->resolution),
+            current_resolution);
+        gtk_box_append(GTK_BOX(card), controls->resolution);
+        g_signal_connect(controls->resolution, "notify::selected",
+            G_CALLBACK(on_display_resolution_changed), controls);
+
+        GtkWidget *refresh_label = gtk_label_new("Частота обновления:");
+        gtk_widget_add_css_class(refresh_label, "ps-muted");
+        gtk_label_set_xalign(GTK_LABEL(refresh_label), 0.0f);
+        gtk_box_append(GTK_BOX(card), refresh_label);
+        controls->refresh = gtk_drop_down_new(NULL, NULL);
+        gtk_box_append(GTK_BOX(card), controls->refresh);
+        g_signal_connect(controls->refresh, "notify::selected",
+            G_CALLBACK(on_display_refresh_changed), controls);
+        controls->apply = gtk_button_new_with_label("Применить режим");
+        gtk_widget_add_css_class(controls->apply, "ps-btn-primary");
+        g_signal_connect(controls->apply, "clicked",
+            G_CALLBACK(on_display_apply), controls);
+        gtk_box_append(GTK_BOX(card), controls->apply);
+        controls->status = gtk_label_new(NULL);
+        gtk_widget_add_css_class(controls->status, "ps-muted");
+        gtk_label_set_wrap(GTK_LABEL(controls->status), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(controls->status), 0.0f);
+        gtk_widget_set_visible(controls->status, FALSE);
+        gtk_box_append(GTK_BOX(card), controls->status);
+        on_display_resolution_changed(NULL, NULL, controls);
+    } else {
+        GtkWidget *unavailable = gtk_label_new(
+            g_strcmp0(g_getenv("PLUME_NESTED"), "1") == 0
+                ? "Частота обновления недоступна во вложенном сеансе: виртуальный дисплей не сообщает доступные режимы. Открой настройки в обычном сеансе Plume."
+                : "Частота обновления недоступна: дисплей не сообщает доступные режимы.");
+        gtk_widget_add_css_class(unavailable, "ps-muted");
+        gtk_label_set_xalign(GTK_LABEL(unavailable), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(unavailable), TRUE);
+        gtk_box_append(GTK_BOX(card), unavailable);
+    }
 
     GtkWidget *scales = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *label = gtk_label_new("Масштаб:");
@@ -1466,6 +1773,7 @@ static void refresh_displays(State *st) {
     char **lines = g_strsplit(output, "\n", -1);
     char *current_output = NULL;
     GString *details = g_string_new(NULL);
+    GPtrArray *modes = g_ptr_array_new_with_free_func(display_mode_free);
     guint count = 0;
 
     for (guint i = 0; lines[i]; i++) {
@@ -1473,10 +1781,12 @@ static void refresh_displays(State *st) {
             if (current_output) {
                 gtk_box_append(GTK_BOX(st->display_list),
                     make_display_row(st, current_output,
-                        details->len ? details->str : "Параметры не получены"));
+                        details->len ? details->str : "Параметры не получены", TRUE, modes));
                 count++;
                 g_free(current_output);
                 g_string_truncate(details, 0);
+                g_ptr_array_unref(modes);
+                modes = g_ptr_array_new_with_free_func(display_mode_free);
             }
             char *header = g_strdup(lines[i]);
             char *space = strchr(header, ' ');
@@ -1487,11 +1797,14 @@ static void refresh_displays(State *st) {
         if (!current_output) continue;
         char *value = g_strdup(lines[i]);
         g_strstrip(value);
+        DisplayMode *mode = parse_display_mode(value);
+        if (mode && modes->len < 100) g_ptr_array_add(modes, mode);
+        else display_mode_free(mode);
         if (g_str_has_prefix(value, "Enabled:") ||
             g_str_has_prefix(value, "Position:") ||
             g_str_has_prefix(value, "Scale:") ||
             g_str_has_prefix(value, "Transform:") ||
-            strstr(value, "(current)")) {
+            strstr(value, "current)")) {
             append_display_detail(details, value);
         }
         g_free(value);
@@ -1499,18 +1812,34 @@ static void refresh_displays(State *st) {
     if (current_output) {
         gtk_box_append(GTK_BOX(st->display_list),
             make_display_row(st, current_output,
-                details->len ? details->str : "Параметры не получены"));
+                details->len ? details->str : "Параметры не получены", TRUE, modes));
         count++;
         g_free(current_output);
     }
     if (!count) {
-        GtkWidget *empty = gtk_label_new(
-            "Не удалось получить список дисплеев. Проверь наличие wlr-randr.");
+        GListModel *monitors = gdk_display_get_monitors(gdk_display_get_default());
+        for (guint i = 0; i < g_list_model_get_n_items(monitors); i++) {
+            GdkMonitor *monitor = g_list_model_get_item(monitors, i);
+            GdkRectangle geometry;
+            gdk_monitor_get_geometry(monitor, &geometry);
+            const char *model = gdk_monitor_get_model(monitor);
+            char *details_text = g_strdup_printf("%d × %d · Масштаб: %d · Для изменения установи wlr-randr",
+                geometry.width, geometry.height, gdk_monitor_get_scale_factor(monitor));
+            gtk_box_append(GTK_BOX(st->display_list),
+                make_display_row(st, model ? model : "Дисплей", details_text, FALSE, NULL));
+            g_free(details_text);
+            g_object_unref(monitor);
+            count++;
+        }
+    }
+    if (!count) {
+        GtkWidget *empty = gtk_label_new("Дисплеи не найдены. Проверь работу wlr-randr в сеансе Plume.");
         gtk_widget_add_css_class(empty, "ps-muted");
         gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
         gtk_box_append(GTK_BOX(st->display_list), empty);
     }
     g_string_free(details, TRUE);
+    g_ptr_array_unref(modes);
     g_strfreev(lines);
     g_free(output);
 }
@@ -4088,6 +4417,58 @@ static GtkWidget *build_appearance_page(State *st) {
 
     gtk_box_append(GTK_BOX(box), style_card);
 
+    GtkWidget *panel_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(panel_card, "ps-card");
+    GtkWidget *panel_title = gtk_label_new("Панель и док");
+    gtk_widget_add_css_class(panel_title, "ps-card-title");
+    gtk_label_set_xalign(GTK_LABEL(panel_title), 0.0f);
+    gtk_box_append(GTK_BOX(panel_card), panel_title);
+    char *panel_dir = get_config_dir();
+    char *panel_path = g_build_filename(panel_dir, "panel.ini", NULL);
+    char *panel_text = NULL;
+    guint position = 0;
+    int scale = 100, opacity = 100, dock_opacity = 100;
+    if (g_file_get_contents(panel_path, &panel_text, NULL, NULL)) {
+        char **lines = g_strsplit(panel_text, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            if (g_strcmp0(lines[i], "position=bottom") == 0) position = 1;
+            else if (g_strcmp0(lines[i], "position=left") == 0) position = 2;
+            else if (g_strcmp0(lines[i], "position=right") == 0) position = 3;
+            else if (g_str_has_prefix(lines[i], "scale=")) scale = CLAMP(atoi(lines[i] + 6), 75, 150);
+            else if (g_str_has_prefix(lines[i], "opacity=")) opacity = CLAMP(atoi(lines[i] + 8), 20, 100);
+            else if (g_str_has_prefix(lines[i], "dock_opacity=")) dock_opacity = CLAMP(atoi(lines[i] + 13), 20, 100);
+        }
+        g_strfreev(lines);
+    }
+    g_free(panel_text);
+    g_free(panel_path);
+    g_free(panel_dir);
+    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Положение панели"));
+    const char *position_names[] = { "Сверху", "Снизу", "Слева", "Справа", NULL };
+    st->panel_position = gtk_drop_down_new_from_strings(position_names);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(st->panel_position), position);
+    gtk_box_append(GTK_BOX(panel_card), st->panel_position);
+    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Масштаб панели, %"));
+    st->panel_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 75, 150, 5);
+    gtk_range_set_value(GTK_RANGE(st->panel_scale), scale);
+    gtk_scale_set_draw_value(GTK_SCALE(st->panel_scale), TRUE);
+    gtk_box_append(GTK_BOX(panel_card), st->panel_scale);
+    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Непрозрачность панели, %"));
+    st->panel_opacity = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 20, 100, 5);
+    gtk_range_set_value(GTK_RANGE(st->panel_opacity), opacity);
+    gtk_scale_set_draw_value(GTK_SCALE(st->panel_opacity), TRUE);
+    gtk_box_append(GTK_BOX(panel_card), st->panel_opacity);
+    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Непрозрачность дока, %"));
+    st->dock_opacity = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 20, 100, 5);
+    gtk_range_set_value(GTK_RANGE(st->dock_opacity), dock_opacity);
+    gtk_scale_set_draw_value(GTK_SCALE(st->dock_opacity), TRUE);
+    gtk_box_append(GTK_BOX(panel_card), st->dock_opacity);
+    GtkWidget *apply_panel = gtk_button_new_with_label("Применить панель и док");
+    gtk_widget_add_css_class(apply_panel, "ps-btn-primary");
+    g_signal_connect(apply_panel, "clicked", G_CALLBACK(on_panel_apply), st);
+    gtk_box_append(GTK_BOX(panel_card), apply_panel);
+    gtk_box_append(GTK_BOX(box), panel_card);
+
     /* Карточка: Персональные темы */
     GtkWidget *prof_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(prof_card, "ps-card");
@@ -4374,6 +4755,16 @@ static void stop_system_check(State *st) {
     }
 }
 
+static gboolean on_system_check_timeout(gpointer user_data) {
+    State *st = user_data;
+    st->system_check_timeout = 0;
+    if (st->system_updates_running && !st->system_installing) {
+        st->system_updates_timed_out = TRUE;
+        stop_system_check(st);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void on_system_cancel(GtkButton *button, gpointer user_data) {
     State *st = user_data;
     if (st->system_installing) return;
@@ -4414,6 +4805,10 @@ static void on_system_updates_finished(GObject *source, GAsyncResult *result,
         g_free(output);
         return;
     }
+    if (st->system_check_timeout) {
+        g_source_remove(st->system_check_timeout);
+        st->system_check_timeout = 0;
+    }
     g_clear_object(&st->system_process);
     st->system_updates_running = FALSE;
     gtk_widget_set_sensitive(st->system_updates_button, TRUE);
@@ -4425,6 +4820,9 @@ static void on_system_updates_finished(GObject *source, GAsyncResult *result,
         ? g_subprocess_get_exit_status(G_SUBPROCESS(source)) : -1;
     if (st->system_updates_cancelled) {
         gtk_label_set_text(GTK_LABEL(st->system_updates_label), "Проверка отменена");
+    } else if (st->system_updates_timed_out) {
+        gtk_label_set_text(GTK_LABEL(st->system_updates_label),
+            "Проверка заняла больше 30 секунд. Проверь подключение к сети и зеркала pacman.");
     } else if (exit_status == 2) {
         gtk_label_set_text(GTK_LABEL(st->system_updates_label),
             "Обновлений нет");
@@ -4482,6 +4880,8 @@ static void on_system_check_updates(GtkButton *button, gpointer user_data) {
     }
     st->system_updates_running = TRUE;
     st->system_updates_cancelled = FALSE;
+    st->system_updates_timed_out = FALSE;
+    st->system_check_timeout = g_timeout_add_seconds(30, on_system_check_timeout, st);
     gtk_widget_set_sensitive(st->system_install_button, TRUE);
     st->system_process = g_object_ref(process);
     st->system_updates_button = GTK_WIDGET(button);

@@ -77,6 +77,13 @@ sed \
   -e "s|@AUTOSTART@|$ROOT/config/wayfire/autostart|g" \
   "$ROOT/config/wayfire/wayfire.ini" > "$RT_DIR/wayfire/wayfire.ini"
 
+if [ ! -f /usr/lib/wayfire/libgtkdecor.so ] &&
+   [ ! -f /usr/lib64/wayfire/libgtkdecor.so ] &&
+   { [ -f /usr/lib/wayfire/libdecoration.so ] ||
+     [ -f /usr/lib64/wayfire/libdecoration.so ]; }; then
+  sed -i 's/ gtkdecor / decoration /' "$RT_DIR/wayfire/wayfire.ini"
+fi
+
 set_input_option() {
   key="$1"
   value="$2"
