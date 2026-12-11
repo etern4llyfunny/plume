@@ -8,4 +8,42 @@ if ! command -v dbus-run-session >/dev/null 2>&1; then
   exit 1
 fi
 export PLUME_PRIVATE_DBUS=1
+
+niri_nested_windows() {
+  windows="$(niri msg --json windows 2>/dev/null)" || return 1
+  printf '%s\n' "$windows" | python3 -c '
+import json
+import sys
+
+try:
+    windows = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+print(" ".join(str(window["id"]) for window in windows
+    if window.get("app_id") == "wlroots"))
+'
+}
+
+if [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1 &&
+   command -v python3 >/dev/null 2>&1 &&
+   existing="$(niri_nested_windows)"; then
+  (
+    tries=0
+    while [ "$tries" -lt 50 ]; do
+      current="$(niri_nested_windows)" || break
+      for id in $current; do
+        case " $existing " in
+          *" $id "*) ;;
+          *)
+            niri msg action fullscreen-window --id "$id" >/dev/null 2>&1
+            exit
+            ;;
+        esac
+      done
+      tries=$((tries + 1))
+      sleep 0.1
+    done
+  ) &
+fi
+
 exec dbus-run-session -- "$DIR/plume-session"
