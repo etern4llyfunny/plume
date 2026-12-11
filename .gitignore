@@ -4,3 +4,11 @@ plume-power
 plume-settings
 plume-audio
 plume-files
+
+# Артефакты сборки пакета
+/pkg/
+/src/
+*.pkg.tar.zst
+*.tar.gz
+*.orig
+*.patch
