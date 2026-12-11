@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Файлы Plume
+Comment=Просмотр папок и работа с файлами
+Exec=plume-files %U
+Icon=system-file-manager
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
