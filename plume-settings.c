@@ -86,6 +86,7 @@ typedef struct {
     GtkWidget *panel_scale;
     GtkWidget *panel_opacity;
     GtkWidget *dock_opacity;
+    GtkWidget *panel_status_label;
 
     /* Клавиатура */
     GPtrArray *layouts;
@@ -283,28 +284,35 @@ static void apply_window_css(State *st) {
         "  font-family: 'Onest', 'Sora', 'JetBrainsMono Nerd Font', 'Symbols Nerd Font', sans-serif;"
         "  font-size: 13px;"
         "}"
-        "window headerbar {"
+        "window headerbar, window headerbar windowhandle,"
+        " window headerbar windowhandle > box {"
         "  background-color: %s; background-image: none; color: %s;"
+        "}"
+        "window headerbar {"
         "  border-bottom: 1px solid %s; box-shadow: none;"
+        "  min-height: 34px; padding: 0 4px;"
         "}"
         "window.plume-settings-win, window.plume-settings-win headerbar {"
         "  border-radius: 0;"
         "}"
-        "window.plume-settings-win headerbar windowcontrols > button {"
-        "  background: transparent; border: 1px solid transparent;"
-        "  border-radius: 0; box-shadow: none;"
+        ".ps-header-title {"
+        "  font-size: 13px; font-weight: 600; padding: 0 8px;"
         "}"
-        "window.plume-settings-win headerbar windowcontrols > button:hover {"
-        "  background: rgba(127,127,127,0.17);"
+        "window headerbar windowcontrols > button,"
+        " headerbar button.ps-window-btn {"
+        "  min-width: 32px; min-height: 26px; padding: 0; margin: 4px 1px;"
+        "  background-color: transparent; background-image: none;"
+        "  border: 1px solid transparent; border-radius: 5px;"
+        "  box-shadow: none; color: inherit; transition: none;"
         "}"
-
-        "headerbar button.ps-window-btn {"
-        "  min-width: 32px; min-height: 32px; padding: 0;"
-        "  background: transparent; border: 0; border-radius: 0;"
-        "  box-shadow: none; color: inherit;"
+        "window headerbar windowcontrols > button:hover,"
+        " headerbar button.ps-window-btn:hover {"
+        "  background-color: %s; border-color: %s;"
         "}"
-        "headerbar button.ps-window-btn:hover { background: rgba(127,127,127,0.17); }"
-        "headerbar button.ps-window-btn.ps-close:hover { background: #e04f3e; color: white; }"
+        "window headerbar windowcontrols > button.close:hover,"
+        " headerbar button.ps-window-btn.ps-close:hover {"
+        "  background-color: #e04f3e; border-color: #e04f3e; color: #ffffff;"
+        "}"
         "box.ps-sidebar {"
         "  background-color: %s; border-right: 1px solid %s; padding: 10px 7px;"
         "}"
@@ -360,7 +368,7 @@ static void apply_window_css(State *st) {
         "popover listview > row { padding: 6px 10px; border-radius: 4px; color: %s; }"
         "popover listview > row:hover, popover listview > row:selected { background: %s; color: #ffffff; }",
         bg, fg,
-        bg_alt, fg, border,
+        bg_alt, fg, border, bg_hover, border_s,
         bg_alt, border,
         bg, fg, border_s, st->accent,
         fg_dim, bg_hover, fg, st->accent, st->accent,
@@ -628,6 +636,23 @@ static void on_reset_wall(GtkButton *btn, gpointer user_data) {
     g_free(def);
 }
 
+static void on_panel_modified(State *st) {
+    if (!st->panel_status_label) return;
+    gtk_label_set_text(GTK_LABEL(st->panel_status_label),
+        "Есть неприменённые изменения — нажми «Применить панель и док».");
+}
+
+static void on_panel_dropdown_changed(GObject *object, GParamSpec *pspec,
+    gpointer user_data) {
+    (void)object; (void)pspec;
+    on_panel_modified(user_data);
+}
+
+static void on_panel_scale_modified(GtkRange *range, gpointer user_data) {
+    (void)range;
+    on_panel_modified(user_data);
+}
+
 static void on_panel_apply(GtkButton *button, gpointer user_data) {
     (void)button;
     State *st = user_data;
@@ -648,6 +673,10 @@ static void on_panel_apply(GtkButton *button, gpointer user_data) {
     GError *error = NULL;
     g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &error);
     g_clear_error(&error);
+    if (st->panel_status_label) {
+        gtk_label_set_text(GTK_LABEL(st->panel_status_label),
+            "Параметры панели и дока сохранены и применены.");
+    }
 }
 
 static void on_mode_dark(GtkButton *btn, gpointer user_data) {
@@ -1257,15 +1286,50 @@ static GtkWidget *make_section_title(const char *text) {
     return lbl;
 }
 
+static GtkWidget *make_page_header(const char *title_text,
+    const char *subtitle_text) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_box_append(GTK_BOX(box), make_section_title(title_text));
+    if (subtitle_text && *subtitle_text) {
+        GtkWidget *sub = gtk_label_new(subtitle_text);
+        gtk_widget_add_css_class(sub, "ps-muted");
+        gtk_label_set_xalign(GTK_LABEL(sub), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(sub), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(sub), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_max_width_chars(GTK_LABEL(sub), 78);
+        gtk_box_append(GTK_BOX(box), sub);
+    }
+    return box;
+}
+
+static GtkWidget *make_field_header(const char *title_text,
+    const char *hint_text) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *title = gtk_label_new(title_text);
+    gtk_widget_add_css_class(title, "ps-card-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_append(GTK_BOX(box), title);
+    if (hint_text && *hint_text) {
+        GtkWidget *hint = gtk_label_new(hint_text);
+        gtk_widget_add_css_class(hint, "ps-muted");
+        gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+        gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(hint), PANGO_WRAP_WORD_CHAR);
+        gtk_box_append(GTK_BOX(box), hint);
+    }
+    return box;
+}
+
 static GtkWidget *make_info_row(const char *key, const char *val) {
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     GtkWidget *k = gtk_label_new(key);
     gtk_widget_add_css_class(k, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(k), 0.0f);
-    gtk_widget_set_size_request(k, 140, -1);
+    gtk_widget_set_size_request(k, 175, -1);
 
     GtkWidget *v = gtk_label_new(val);
     gtk_label_set_xalign(GTK_LABEL(v), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(v), TRUE);
     gtk_label_set_selectable(GTK_LABEL(v), TRUE);
 
     gtk_box_append(GTK_BOX(row), k);
@@ -2192,24 +2256,28 @@ static void write_system_autostart_override(const char *filename) {
     g_free(dir);
 }
 
-static void on_autostart_confirm_response(GtkDialog *dialog, int response,
-    gpointer user_data) {
-    State *st = user_data;
-    if (response == GTK_RESPONSE_OK) {
-        const char *filename = g_object_get_data(G_OBJECT(dialog), "filename");
-        const char *action = g_object_get_data(G_OBJECT(dialog), "action");
-        if (filename && g_strcmp0(action, "disable-system") == 0) {
-            write_system_autostart_override(filename);
-        } else if (filename && g_strcmp0(action, "delete-user") == 0) {
-            char *dir = get_user_autostart_dir();
-            char *path = g_build_filename(dir, filename, NULL);
-            g_unlink(path);
-            g_free(path);
-            g_free(dir);
-        }
+static void on_modal_cancel(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gtk_window_destroy(GTK_WINDOW(user_data));
+}
+
+static void on_autostart_confirm_accept(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkWidget *window = GTK_WIDGET(user_data);
+    State *st = g_object_get_data(G_OBJECT(window), "state");
+    const char *filename = g_object_get_data(G_OBJECT(window), "filename");
+    const char *action = g_object_get_data(G_OBJECT(window), "action");
+    if (filename && g_strcmp0(action, "disable-system") == 0) {
+        write_system_autostart_override(filename);
+    } else if (filename && g_strcmp0(action, "delete-user") == 0) {
+        char *dir = get_user_autostart_dir();
+        char *path = g_build_filename(dir, filename, NULL);
+        g_unlink(path);
+        g_free(path);
+        g_free(dir);
     }
-    gtk_window_destroy(GTK_WINDOW(dialog));
-    refresh_autostart(st);
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (st) refresh_autostart(st);
 }
 
 static void on_autostart_action(GtkButton *button, gpointer user_data) {
@@ -2233,25 +2301,44 @@ static void on_autostart_action(GtkButton *button, gpointer user_data) {
         : "Удалить это приложение из пользовательского автозапуска?";
     const char *confirm = g_strcmp0(action, "disable-system") == 0
         ? "Отключить" : "Удалить";
-    GtkWidget *dialog = gtk_dialog_new_with_buttons(
-        "Подтверждение", GTK_WINDOW(st->win), GTK_DIALOG_MODAL,
-        "Отмена", GTK_RESPONSE_CANCEL, confirm, GTK_RESPONSE_OK, NULL);
-    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Подтверждение");
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(st->win));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, -1);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+
     GtkWidget *label = gtk_label_new(message);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
-    gtk_widget_set_margin_top(label, 14);
-    gtk_widget_set_margin_bottom(label, 14);
-    gtk_widget_set_margin_start(label, 14);
-    gtk_widget_set_margin_end(label, 14);
-    gtk_box_append(GTK_BOX(content), label);
-    g_object_set_data_full(G_OBJECT(dialog), "filename",
+    gtk_box_append(GTK_BOX(box), label);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel_btn = gtk_button_new_with_label("Отмена");
+    gtk_widget_add_css_class(cancel_btn, "ps-btn");
+    GtkWidget *ok_btn = gtk_button_new_with_label(confirm);
+    gtk_widget_add_css_class(ok_btn, "ps-btn-danger");
+    gtk_box_append(GTK_BOX(actions), cancel_btn);
+    gtk_box_append(GTK_BOX(actions), ok_btn);
+    gtk_box_append(GTK_BOX(box), actions);
+
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    g_object_set_data(G_OBJECT(window), "state", st);
+    g_object_set_data_full(G_OBJECT(window), "filename",
         g_strdup(filename), g_free);
-    g_object_set_data_full(G_OBJECT(dialog), "action",
+    g_object_set_data_full(G_OBJECT(window), "action",
         g_strdup(action), g_free);
-    g_signal_connect(dialog, "response",
-        G_CALLBACK(on_autostart_confirm_response), st);
-    gtk_window_present(GTK_WINDOW(dialog));
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_modal_cancel), window);
+    g_signal_connect(ok_btn, "clicked",
+        G_CALLBACK(on_autostart_confirm_accept), window);
+    gtk_window_present(GTK_WINDOW(window));
 }
 
 static GtkWidget *make_autostart_row(State *st, const char *filename,
@@ -2394,22 +2481,18 @@ static void refresh_applications(State *st) {
     refresh_autostart(st);
 }
 
-static void on_app_chooser_response(GtkDialog *dialog, int response,
-    gpointer user_data) {
-    State *st = user_data;
-    if (response == GTK_RESPONSE_OK) {
-        const char *content_type = g_object_get_data(
-            G_OBJECT(dialog), "content-type");
-        GAppInfo *app = gtk_app_chooser_get_app_info(GTK_APP_CHOOSER(dialog));
-        if (app && content_type) {
-            GError *error = NULL;
-            g_app_info_set_as_default_for_type(app, content_type, &error);
-            if (error) g_error_free(error);
-            g_object_unref(app);
-        }
+static void on_default_app_picked(GtkButton *button, gpointer user_data) {
+    GtkWidget *window = GTK_WIDGET(user_data);
+    State *st = g_object_get_data(G_OBJECT(window), "state");
+    const char *content_type = g_object_get_data(G_OBJECT(window), "content-type");
+    GAppInfo *app = g_object_get_data(G_OBJECT(button), "app-info");
+    if (app && content_type) {
+        GError *error = NULL;
+        g_app_info_set_as_default_for_type(app, content_type, &error);
+        g_clear_error(&error);
     }
-    gtk_window_destroy(GTK_WINDOW(dialog));
-    refresh_applications(st);
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (st) refresh_applications(st);
 }
 
 static void on_choose_default_app(GtkButton *button, gpointer user_data) {
@@ -2417,47 +2500,99 @@ static void on_choose_default_app(GtkButton *button, gpointer user_data) {
     const char *content_type = g_object_get_data(
         G_OBJECT(button), "content-type");
     if (!content_type) return;
-    GtkWidget *dialog = gtk_app_chooser_dialog_new_for_content_type(
-        GTK_WINDOW(st->win), GTK_DIALOG_MODAL, content_type);
-    gtk_window_set_title(GTK_WINDOW(dialog), "Выбор приложения");
-    g_object_set_data_full(G_OBJECT(dialog), "content-type",
+
+    GList *apps = g_app_info_get_all_for_type(content_type);
+    if (!apps) apps = g_app_info_get_all();
+
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Выбор приложения по умолчанию");
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(st->win));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 440, 380);
+
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_top(outer, 14);
+    gtk_widget_set_margin_bottom(outer, 14);
+    gtk_widget_set_margin_start(outer, 14);
+    gtk_widget_set_margin_end(outer, 14);
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+
+    GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    for (GList *item = apps; item; item = item->next) {
+        GAppInfo *app = G_APP_INFO(item->data);
+        if (!g_app_info_should_show(app)) continue;
+        GtkWidget *choice = gtk_button_new();
+        gtk_widget_add_css_class(choice, "ps-btn");
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        GIcon *icon = g_app_info_get_icon(app);
+        GtkWidget *img = icon ? gtk_image_new_from_gicon(icon)
+                              : gtk_image_new_from_icon_name("application-x-executable");
+        gtk_image_set_pixel_size(GTK_IMAGE(img), 22);
+        GtkWidget *lbl = gtk_label_new(g_app_info_get_display_name(app));
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+        gtk_widget_set_hexpand(lbl, TRUE);
+        gtk_box_append(GTK_BOX(row), img);
+        gtk_box_append(GTK_BOX(row), lbl);
+        gtk_button_set_child(GTK_BUTTON(choice), row);
+        g_object_set_data_full(G_OBJECT(choice), "app-info",
+            g_object_ref(app), g_object_unref);
+        g_signal_connect(choice, "clicked",
+            G_CALLBACK(on_default_app_picked), window);
+        gtk_box_append(GTK_BOX(list), choice);
+    }
+    g_list_free_full(apps, g_object_unref);
+
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+    gtk_box_append(GTK_BOX(outer), scroll);
+
+    GtkWidget *cancel_btn = gtk_button_new_with_label("Отмена");
+    gtk_widget_add_css_class(cancel_btn, "ps-btn");
+    gtk_widget_set_halign(cancel_btn, GTK_ALIGN_END);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_modal_cancel), window);
+    gtk_box_append(GTK_BOX(outer), cancel_btn);
+
+    gtk_window_set_child(GTK_WINDOW(window), outer);
+    g_object_set_data(G_OBJECT(window), "state", st);
+    g_object_set_data_full(G_OBJECT(window), "content-type",
         g_strdup(content_type), g_free);
-    g_signal_connect(dialog, "response",
-        G_CALLBACK(on_app_chooser_response), st);
-    gtk_window_present(GTK_WINDOW(dialog));
+    gtk_window_present(GTK_WINDOW(window));
 }
 
-static void on_add_installed_app_response(GtkDialog *dialog, int response,
-    gpointer user_data) {
-    State *st = user_data;
-    if (response == GTK_RESPONSE_OK) {
-        GtkDropDown *dropdown = g_object_get_data(
-            G_OBJECT(dialog), "app-dropdown");
-        GPtrArray *apps = g_object_get_data(G_OBJECT(dialog), "app-list");
-        guint selected = gtk_drop_down_get_selected(dropdown);
-        if (apps && selected < apps->len) {
-            GAppInfo *app = g_ptr_array_index(apps, selected);
-            const char *name = g_app_info_get_display_name(app);
-            const char *command = g_app_info_get_commandline(app);
-            const char *id = g_app_info_get_id(app);
-            if (name && command) {
-                char *filename = safe_desktop_filename("plume", id ? id : name);
-                write_autostart_entry(filename, name, command, FALSE);
-                g_free(filename);
-            }
+static void on_add_installed_app_accept(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkWidget *window = GTK_WIDGET(user_data);
+    State *st = g_object_get_data(G_OBJECT(window), "state");
+    GtkDropDown *dropdown = g_object_get_data(G_OBJECT(window), "app-dropdown");
+    GPtrArray *apps = g_object_get_data(G_OBJECT(window), "app-list");
+    guint selected = gtk_drop_down_get_selected(dropdown);
+    if (apps && selected < apps->len) {
+        GAppInfo *app = g_ptr_array_index(apps, selected);
+        const char *name = g_app_info_get_display_name(app);
+        const char *command = g_app_info_get_commandline(app);
+        const char *id = g_app_info_get_id(app);
+        if (name && command) {
+            char *filename = safe_desktop_filename("plume", id ? id : name);
+            write_autostart_entry(filename, name, command, FALSE);
+            g_free(filename);
         }
     }
-    gtk_window_destroy(GTK_WINDOW(dialog));
-    refresh_autostart(st);
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (st) refresh_autostart(st);
 }
 
 static void on_add_installed_app(GtkButton *button, gpointer user_data) {
     (void)button;
     State *st = user_data;
-    GtkWidget *dialog = gtk_dialog_new_with_buttons(
-        "Добавить приложение", GTK_WINDOW(st->win), GTK_DIALOG_MODAL,
-        "Отмена", GTK_RESPONSE_CANCEL, "Добавить", GTK_RESPONSE_OK, NULL);
-    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Добавить приложение в автозапуск");
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(st->win));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 420, -1);
+
     GtkStringList *names = gtk_string_list_new(NULL);
     GPtrArray *apps = g_ptr_array_new_with_free_func(g_object_unref);
     GList *all = g_app_info_get_all();
@@ -2471,76 +2606,111 @@ static void on_add_installed_app(GtkButton *button, gpointer user_data) {
         g_ptr_array_add(apps, app);
     }
     g_list_free(all);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+
+    GtkWidget *hint = gtk_label_new("Выбери установленное приложение для запуска при входе в сессию:");
+    gtk_widget_add_css_class(hint, "ps-muted");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+    gtk_box_append(GTK_BOX(box), hint);
+
     GtkWidget *dropdown = gtk_drop_down_new(G_LIST_MODEL(names), NULL);
     gtk_widget_set_hexpand(dropdown, TRUE);
-    gtk_widget_set_margin_top(dropdown, 14);
-    gtk_widget_set_margin_bottom(dropdown, 14);
-    gtk_widget_set_margin_start(dropdown, 14);
-    gtk_widget_set_margin_end(dropdown, 14);
-    gtk_box_append(GTK_BOX(content), dropdown);
-    g_object_set_data(G_OBJECT(dialog), "app-dropdown", dropdown);
-    g_object_set_data_full(G_OBJECT(dialog), "app-list", apps,
-        (GDestroyNotify)g_ptr_array_unref);
-    g_signal_connect(dialog, "response",
-        G_CALLBACK(on_add_installed_app_response), st);
+    gtk_box_append(GTK_BOX(box), dropdown);
     g_object_unref(names);
-    gtk_window_present(GTK_WINDOW(dialog));
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel_btn = gtk_button_new_with_label("Отмена");
+    gtk_widget_add_css_class(cancel_btn, "ps-btn");
+    GtkWidget *ok_btn = gtk_button_new_with_label("Добавить");
+    gtk_widget_add_css_class(ok_btn, "ps-btn-primary");
+    gtk_box_append(GTK_BOX(actions), cancel_btn);
+    gtk_box_append(GTK_BOX(actions), ok_btn);
+    gtk_box_append(GTK_BOX(box), actions);
+
+    gtk_window_set_child(GTK_WINDOW(window), box);
+    g_object_set_data(G_OBJECT(window), "state", st);
+    g_object_set_data(G_OBJECT(window), "app-dropdown", dropdown);
+    g_object_set_data_full(G_OBJECT(window), "app-list", apps,
+        (GDestroyNotify)g_ptr_array_unref);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_modal_cancel), window);
+    g_signal_connect(ok_btn, "clicked",
+        G_CALLBACK(on_add_installed_app_accept), window);
+    gtk_window_present(GTK_WINDOW(window));
 }
 
-static void on_add_command_response(GtkDialog *dialog, int response,
-    gpointer user_data) {
-    State *st = user_data;
-    if (response == GTK_RESPONSE_OK) {
-        GtkEditable *name_entry = g_object_get_data(
-            G_OBJECT(dialog), "name-entry");
-        GtkEditable *command_entry = g_object_get_data(
-            G_OBJECT(dialog), "command-entry");
-        GtkCheckButton *terminal = g_object_get_data(
-            G_OBJECT(dialog), "terminal-check");
-        const char *name = gtk_editable_get_text(name_entry);
-        const char *command = gtk_editable_get_text(command_entry);
-        if (name && *name && command && *command) {
-            char stamp[32];
-            g_snprintf(stamp, sizeof(stamp), "command-%" G_GINT64_FORMAT,
-                g_get_real_time());
-            char *filename = safe_desktop_filename("plume", stamp);
-            write_autostart_entry(filename, name, command,
-                gtk_check_button_get_active(terminal));
-            g_free(filename);
-        }
+static void on_add_command_accept(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkWidget *window = GTK_WIDGET(user_data);
+    State *st = g_object_get_data(G_OBJECT(window), "state");
+    GtkEditable *name_entry = g_object_get_data(G_OBJECT(window), "name-entry");
+    GtkEditable *command_entry = g_object_get_data(G_OBJECT(window), "command-entry");
+    GtkCheckButton *terminal = g_object_get_data(G_OBJECT(window), "terminal-check");
+    const char *name = gtk_editable_get_text(name_entry);
+    const char *command = gtk_editable_get_text(command_entry);
+    if (name && *name && command && *command) {
+        char stamp[32];
+        g_snprintf(stamp, sizeof(stamp), "command-%" G_GINT64_FORMAT,
+            g_get_real_time());
+        char *filename = safe_desktop_filename("plume", stamp);
+        write_autostart_entry(filename, name, command,
+            gtk_check_button_get_active(terminal));
+        g_free(filename);
     }
-    gtk_window_destroy(GTK_WINDOW(dialog));
-    refresh_autostart(st);
+    gtk_window_destroy(GTK_WINDOW(window));
+    if (st) refresh_autostart(st);
 }
 
 static void on_add_command(GtkButton *button, gpointer user_data) {
     (void)button;
     State *st = user_data;
-    GtkWidget *dialog = gtk_dialog_new_with_buttons(
-        "Добавить команду", GTK_WINDOW(st->win), GTK_DIALOG_MODAL,
-        "Отмена", GTK_RESPONSE_CANCEL, "Добавить", GTK_RESPONSE_OK, NULL);
-    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *window = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(window), "Добавить команду в автозапуск");
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(st->win));
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 440, -1);
+
     GtkWidget *form = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_set_margin_top(form, 14);
-    gtk_widget_set_margin_bottom(form, 14);
-    gtk_widget_set_margin_start(form, 14);
-    gtk_widget_set_margin_end(form, 14);
+    gtk_widget_set_margin_top(form, 18);
+    gtk_widget_set_margin_bottom(form, 18);
+    gtk_widget_set_margin_start(form, 18);
+    gtk_widget_set_margin_end(form, 18);
     GtkWidget *name = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Название");
+    gtk_widget_add_css_class(name, "ps-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Название (например, Синхронизация)");
     GtkWidget *command = gtk_entry_new();
+    gtk_widget_add_css_class(command, "ps-entry");
     gtk_entry_set_placeholder_text(GTK_ENTRY(command), "Команда запуска");
     GtkWidget *terminal = gtk_check_button_new_with_label(
-        "Запускать в терминале");
+        "Запускать в окне терминала");
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel_btn = gtk_button_new_with_label("Отмена");
+    gtk_widget_add_css_class(cancel_btn, "ps-btn");
+    GtkWidget *ok_btn = gtk_button_new_with_label("Добавить");
+    gtk_widget_add_css_class(ok_btn, "ps-btn-primary");
+    gtk_box_append(GTK_BOX(actions), cancel_btn);
+    gtk_box_append(GTK_BOX(actions), ok_btn);
+
     gtk_box_append(GTK_BOX(form), name);
     gtk_box_append(GTK_BOX(form), command);
     gtk_box_append(GTK_BOX(form), terminal);
-    gtk_box_append(GTK_BOX(content), form);
-    g_object_set_data(G_OBJECT(dialog), "name-entry", name);
-    g_object_set_data(G_OBJECT(dialog), "command-entry", command);
-    g_object_set_data(G_OBJECT(dialog), "terminal-check", terminal);
-    g_signal_connect(dialog, "response",
-        G_CALLBACK(on_add_command_response), st);
-    gtk_window_present(GTK_WINDOW(dialog));
+    gtk_box_append(GTK_BOX(form), actions);
+    gtk_window_set_child(GTK_WINDOW(window), form);
+
+    g_object_set_data(G_OBJECT(window), "state", st);
+    g_object_set_data(G_OBJECT(window), "name-entry", name);
+    g_object_set_data(G_OBJECT(window), "command-entry", command);
+    g_object_set_data(G_OBJECT(window), "terminal-check", terminal);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_modal_cancel), window);
+    g_signal_connect(ok_btn, "clicked", G_CALLBACK(on_add_command_accept), window);
+    gtk_window_present(GTK_WINDOW(window));
 }
 
 static void ensure_dnd_mode_config(void) {
@@ -2747,6 +2917,8 @@ static void refresh_wellbeing_status(State *st) {
 static void save_and_apply_wellbeing(State *st) {
     gboolean enabled = gtk_switch_get_active(
         GTK_SWITCH(st->wellbeing_switch));
+    if (st->wellbeing_interval)
+        gtk_widget_set_sensitive(st->wellbeing_interval, enabled);
     guint selected = gtk_drop_down_get_selected(
         GTK_DROP_DOWN(st->wellbeing_interval));
     if (selected >= G_N_ELEMENTS(WELLBEING_INTERVALS)) selected = 1;
@@ -2976,6 +3148,8 @@ static void load_color_prefs(gboolean *enabled, guint *temperature) {
 
 static void save_and_apply_color(State *st) {
     gboolean enabled = gtk_switch_get_active(GTK_SWITCH(st->color_warm_switch));
+    if (st->color_temperature_scale)
+        gtk_widget_set_sensitive(st->color_temperature_scale, enabled);
     guint temperature = (guint)gtk_range_get_value(
         GTK_RANGE(st->color_temperature_scale));
     GKeyFile *key = g_key_file_new();
@@ -3022,35 +3196,35 @@ static void on_color_temperature_changed(GtkRange *range, gpointer user_data) {
 }
 
 static GtkWidget *build_color_page(State *st) {
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
-    gtk_box_append(GTK_BOX(box), make_section_title("Управление цветом"));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
+    gtk_box_append(GTK_BOX(box), make_page_header("Управление цветом",
+        "Фильтр синего света (ночной режим через gammastep) делает оттенки экрана теплее и снижает нагрузку на глаза вечером."));
 
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_add_css_class(card, "ps-card");
     st->color_warm_switch = gtk_switch_new();
     gtk_box_append(GTK_BOX(card), make_search_source_row(
-        "Тёплые цвета", "Уменьшает количество холодного синего света.",
+        "Тёплые цвета (ночной свет)",
+        "Включает постоянное смягчение холодного синего спектра на всех мониторах.",
         st->color_warm_switch));
-    GtkWidget *title = gtk_label_new("Цветовая температура");
-    gtk_widget_add_css_class(title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-    GtkWidget *hint = gtk_label_new(
-        "Более низкая температура делает изображение теплее.");
-    gtk_widget_add_css_class(hint, "ps-muted");
-    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_box_append(GTK_BOX(card), make_field_header(
+        "Цветовая температура (К)",
+        "Чем ниже значение в кельвинах, тем теплее и янтарнее оттенок изображения (6500 К — обычный дневной экран)."));
     st->color_temperature_scale = gtk_scale_new_with_range(
         GTK_ORIENTATION_HORIZONTAL, 2500, 6500, 100);
     gtk_scale_set_draw_value(GTK_SCALE(st->color_temperature_scale), TRUE);
     gtk_scale_set_value_pos(GTK_SCALE(st->color_temperature_scale), GTK_POS_RIGHT);
     gtk_scale_add_mark(GTK_SCALE(st->color_temperature_scale), 2500,
-        GTK_POS_BOTTOM, "Теплее");
+        GTK_POS_BOTTOM, "2500 К (тёплый)");
     gtk_scale_add_mark(GTK_SCALE(st->color_temperature_scale), 4500,
-        GTK_POS_BOTTOM, "Обычно");
+        GTK_POS_BOTTOM, "4500 К (вечер)");
     gtk_scale_add_mark(GTK_SCALE(st->color_temperature_scale), 6500,
-        GTK_POS_BOTTOM, "Холоднее");
-    gtk_box_append(GTK_BOX(card), title);
-    gtk_box_append(GTK_BOX(card), hint);
+        GTK_POS_BOTTOM, "6500 К (дневной)");
     gtk_box_append(GTK_BOX(card), st->color_temperature_scale);
     gtk_box_append(GTK_BOX(box), card);
     st->color_status_label = gtk_label_new("Стандартная цветовая температура");
@@ -3064,14 +3238,15 @@ static GtkWidget *build_color_page(State *st) {
     st->color_loading = TRUE;
     gtk_switch_set_active(GTK_SWITCH(st->color_warm_switch), enabled);
     gtk_range_set_value(GTK_RANGE(st->color_temperature_scale), temperature);
+    gtk_widget_set_sensitive(st->color_temperature_scale, enabled);
     st->color_loading = FALSE;
     gtk_label_set_text(GTK_LABEL(st->color_status_label), enabled
-        ? "Тёплые цвета включены" : "Стандартная цветовая температура");
+        ? "Тёплые цвета включены" : "Стандартная цветовая температура (6500 К)");
     g_signal_connect(st->color_warm_switch, "notify::active",
         G_CALLBACK(on_color_changed), st);
     g_signal_connect(st->color_temperature_scale, "value-changed",
         G_CALLBACK(on_color_temperature_changed), st);
-    return box;
+    return scroll;
 }
 
 /* ==================== Принтеры ==================== */
@@ -3256,8 +3431,10 @@ static void on_add_printer(GtkButton *button, gpointer user_data) {
     gtk_widget_add_css_class(title, "ps-title");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     GtkWidget *name = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Название принтера");
+    gtk_widget_add_css_class(name, "ps-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Название принтера (латиницей без пробелов)");
     GtkWidget *uri = gtk_entry_new();
+    gtk_widget_add_css_class(uri, "ps-entry");
     gtk_entry_set_placeholder_text(GTK_ENTRY(uri),
         "Адрес IPP, например ipp://192.168.1.50/ipp/print");
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -3288,7 +3465,8 @@ static GtkWidget *build_printers_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Принтеры"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Принтеры",
+        "Управление системной службой печати CUPS и добавление сетевых принтеров по протоколу IPP Everywhere без ручной установки драйверов."));
     st->printers_status_label = gtk_label_new("Проверка CUPS…");
     gtk_widget_add_css_class(st->printers_status_label, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(st->printers_status_label), 0.0f);
@@ -3428,31 +3606,35 @@ static void on_cursor_size_changed(GtkRange *range, gpointer user_data) {
 }
 
 static GtkWidget *build_accessibility_page(State *st) {
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
-    gtk_box_append(GTK_BOX(box), make_section_title("Специальные возможности"));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
+    gtk_box_append(GTK_BOX(box), make_page_header("Специальные возможности",
+        "Настройка читаемости текста, плавности анимаций окон и размера указателя мыши. Все изменения применяются сразу."));
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(card, "ps-card");
     st->access_large_text_switch = gtk_switch_new();
     st->access_reduce_motion_switch = gtk_switch_new();
     gtk_box_append(GTK_BOX(card), make_search_source_row("Крупный текст",
-        "Увеличивает текст интерфейса до 125%.",
+        "Увеличивает масштаб шрифтов в интерфейсе и GTK-приложениях до 125%.",
         st->access_large_text_switch));
     gtk_box_append(GTK_BOX(card), make_search_source_row("Уменьшить анимации",
-        "Отключает лишние переходы GTK и Wayfire.",
+        "Отключает плавные эффекты открытия, сворачивания и переключения окон в Wayfire и GTK.",
         st->access_reduce_motion_switch));
-    GtkWidget *cursor_title = gtk_label_new("Размер указателя");
-    gtk_widget_add_css_class(cursor_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(cursor_title), 0.0f);
+    gtk_box_append(GTK_BOX(card), make_field_header(
+        "Размер указателя мыши (пкс)",
+        "Меняет размер курсора в сессии Wayfire (24 пкс — стандартный размер)."));
     st->access_cursor_size_scale = gtk_scale_new_with_range(
         GTK_ORIENTATION_HORIZONTAL, 16, 64, 4);
     gtk_scale_set_draw_value(GTK_SCALE(st->access_cursor_size_scale), TRUE);
     gtk_scale_set_value_pos(GTK_SCALE(st->access_cursor_size_scale), GTK_POS_RIGHT);
     gtk_scale_add_mark(GTK_SCALE(st->access_cursor_size_scale), 24,
-        GTK_POS_BOTTOM, "Обычный");
+        GTK_POS_BOTTOM, "24 (обычный)");
     gtk_scale_add_mark(GTK_SCALE(st->access_cursor_size_scale), 48,
-        GTK_POS_BOTTOM, "Крупный");
-    gtk_box_append(GTK_BOX(card), cursor_title);
+        GTK_POS_BOTTOM, "48 (крупный)");
     gtk_box_append(GTK_BOX(card), st->access_cursor_size_scale);
     gtk_box_append(GTK_BOX(box), card);
     st->access_status_label = gtk_label_new("Параметры применяются сразу");
@@ -3475,7 +3657,7 @@ static GtkWidget *build_accessibility_page(State *st) {
         G_CALLBACK(on_accessibility_changed), st);
     g_signal_connect(st->access_cursor_size_scale, "value-changed",
         G_CALLBACK(on_cursor_size_changed), st);
-    return box;
+    return scroll;
 }
 
 static char *read_os_pretty_name(void) {
@@ -3600,7 +3782,8 @@ static GtkWidget *build_wifi_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Wi-Fi"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Wi-Fi",
+        "Включение беспроводного адаптера и обзор сетей поблизости. Для подключения с вводом пароля и управления сохранёнными сетями нажми «Подключение и профили сети»."));
 
     GtkWidget *radio_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_add_css_class(radio_card, "ps-card");
@@ -3626,7 +3809,7 @@ static GtkWidget *build_wifi_page(State *st) {
     GtkWidget *refresh = gtk_button_new_with_label("Обновить список");
     gtk_widget_add_css_class(refresh, "ps-btn-primary");
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_wifi_refresh), st);
-    GtkWidget *editor = gtk_button_new_with_label("Дополнительные параметры");
+    GtkWidget *editor = gtk_button_new_with_label("Подключение и профили сети");
     gtk_widget_add_css_class(editor, "ps-btn");
     g_object_set_data(G_OBJECT(editor), "tool-cmd", "nm-connection-editor");
     g_signal_connect(editor, "clicked", G_CALLBACK(on_launch_tool), NULL);
@@ -3646,13 +3829,8 @@ static GtkWidget *build_network_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Сеть"));
-
-    GtkWidget *description = gtk_label_new(
-        "Сетевые устройства и активные подключения NetworkManager.");
-    gtk_widget_add_css_class(description, "ps-muted");
-    gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
-    gtk_box_append(GTK_BOX(box), description);
+    gtk_box_append(GTK_BOX(box), make_page_header("Сеть",
+        "Состояние проводных Ethernet-адаптеров, VPN и активных сетевых интерфейсов NetworkManager. Настройка IP-адресов, DNS, мостов и VPN открывается по кнопке «Изменить подключения»."));
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh = gtk_button_new_with_label("Обновить");
@@ -3678,7 +3856,8 @@ static GtkWidget *build_bluetooth_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Bluetooth"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Bluetooth",
+        "Питание Bluetooth-адаптера и быстрый 6-секундный поиск устройств рядом. Для сопряжения наушников, мышей, геймпадов и выбора аудиопрофиля открой «Управление устройствами»."));
 
     GtkWidget *power_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_add_css_class(power_card, "ps-card");
@@ -3728,13 +3907,8 @@ static GtkWidget *build_displays_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Дисплеи"));
-
-    GtkWidget *description = gtk_label_new(
-        "Подключённые дисплеи, текущий режим и быстрый выбор масштаба.");
-    gtk_widget_add_css_class(description, "ps-muted");
-    gtk_label_set_xalign(GTK_LABEL(description), 0.0f);
-    gtk_box_append(GTK_BOX(box), description);
+    gtk_box_append(GTK_BOX(box), make_page_header("Дисплеи",
+        "Выбор разрешения, частоты обновления (Гц) и масштаба интерфейса для каждого подключённого экрана (через wlr-randr). Для взаимного расположения нескольких мониторов нажми «Расположение дисплеев»."));
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh = gtk_button_new_with_label("Обновить");
@@ -3771,6 +3945,7 @@ static GtkWidget *make_sound_card(State *st, const char *icon_text,
     gtk_label_set_xalign(GTK_LABEL(status), 0.0f);
     GtkWidget *enabled = gtk_switch_new();
     gtk_widget_set_valign(enabled, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(enabled, "Включить или отключить звук устройства");
     g_object_set_data(G_OBJECT(enabled), "audio-target", (gpointer)target);
     g_signal_connect(enabled, "state-set",
         G_CALLBACK(on_sound_enabled_changed), st);
@@ -3785,6 +3960,7 @@ static GtkWidget *make_sound_card(State *st, const char *icon_text,
         GTK_ORIENTATION_HORIZONTAL, 0.0, 150.0, 1.0);
     gtk_scale_set_draw_value(GTK_SCALE(scale), TRUE);
     gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
+    gtk_scale_add_mark(GTK_SCALE(scale), 100.0, GTK_POS_BOTTOM, "100%");
     gtk_widget_set_hexpand(scale, TRUE);
     g_object_set_data(G_OBJECT(scale), "audio-target", (gpointer)target);
     g_signal_connect(scale, "value-changed",
@@ -3803,9 +3979,10 @@ static GtkWidget *build_sound_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Звук"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Звук",
+        "Громкость и быстрое отключение основного устройства вывода и микрофона (PipeWire). Значения выше 100% включают программное усиление. Выбор активных колонок, наушников и громкости отдельных программ доступен в «Расширенном микшере»."));
 
-    gtk_box_append(GTK_BOX(box), make_sound_card(st, "󰕾", "Вывод звука",
+    gtk_box_append(GTK_BOX(box), make_sound_card(st, "󰕾", "Вывод звука (колонки или наушники)",
         "@DEFAULT_AUDIO_SINK@", &st->sound_output_scale,
         &st->sound_output_enabled, &st->sound_output_label));
     gtk_box_append(GTK_BOX(box), make_sound_card(st, "󰍬", "Микрофон",
@@ -3833,7 +4010,8 @@ static GtkWidget *build_power_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Питание"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Питание",
+        "Состояние батареи и выбор системного режима энергопотребления процессора (power-profiles-daemon)."));
 
     GtkWidget *battery_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_add_css_class(battery_card, "ps-card");
@@ -3854,13 +4032,12 @@ static GtkWidget *build_power_page(State *st) {
 
     GtkWidget *profile_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(profile_card, "ps-card");
-    GtkWidget *profile_title = gtk_label_new("Профиль энергопотребления");
-    gtk_widget_add_css_class(profile_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(profile_title), 0.0f);
+    gtk_box_append(GTK_BOX(profile_card), make_field_header(
+        "Профиль энергопотребления",
+        "«Экономия энергии» продлевает автономность, «Сбалансированный» оптимален на каждый день, «Производительность» удерживает высокие частоты под нагрузкой."));
     st->power_profile_label = gtk_label_new("Проверка профилей…");
     gtk_widget_add_css_class(st->power_profile_label, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(st->power_profile_label), 0.0f);
-    gtk_box_append(GTK_BOX(profile_card), profile_title);
     gtk_box_append(GTK_BOX(profile_card), st->power_profile_label);
     GtkWidget *profiles = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     const char *profile_ids[] = { "power-saver", "balanced", "performance" };
@@ -3893,17 +4070,17 @@ static GtkWidget *build_multitasking_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Многозадачность"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Многозадачность",
+        "Быстрое переключение между пятью виртуальными рабочими столами Plume и памятка по горячим клавишам композитора Wayfire."));
 
     GtkWidget *workspace_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(workspace_card, "ps-card");
-    GtkWidget *title = gtk_label_new("Рабочие столы");
-    gtk_widget_add_css_class(title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_append(GTK_BOX(workspace_card), make_field_header(
+        "Виртуальные рабочие столы",
+        "Нажми на номер стола (1–5), чтобы сразу перейти на него. Активный стол также отображается на системной панели."));
     st->workspace_status_label = gtk_label_new("Проверка рабочего стола…");
     gtk_widget_add_css_class(st->workspace_status_label, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(st->workspace_status_label), 0.0f);
-    gtk_box_append(GTK_BOX(workspace_card), title);
     gtk_box_append(GTK_BOX(workspace_card), st->workspace_status_label);
     GtkWidget *workspaces = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     for (guint i = 0; i < 5; i++) {
@@ -3926,20 +4103,35 @@ static GtkWidget *build_multitasking_page(State *st) {
 
     GtkWidget *shortcuts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(shortcuts, "ps-card");
-    GtkWidget *shortcuts_title = gtk_label_new("Управление окнами");
-    gtk_widget_add_css_class(shortcuts_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(shortcuts_title), 0.0f);
-    gtk_box_append(GTK_BOX(shortcuts), shortcuts_title);
+    gtk_box_append(GTK_BOX(shortcuts), make_field_header(
+        "Горячие клавиши Plume",
+        "Основные сочетания клавиш для запуска компонентов и управления окнами."));
     gtk_box_append(GTK_BOX(shortcuts), make_info_row(
-        "Рабочие столы", "Ctrl + Super + ← / →"));
+        "Меню приложений", "Super + D"));
     gtk_box_append(GTK_BOX(shortcuts), make_info_row(
-        "Привязка окна", "Super + ← / →"));
+        "Терминал (Kitty)", "Super + Enter"));
     gtk_box_append(GTK_BOX(shortcuts), make_info_row(
-        "Развернуть", "Super + ↑"));
+        "Файловый менеджер", "Super + E  (или Ctrl + Alt + E)"));
     gtk_box_append(GTK_BOX(shortcuts), make_info_row(
-        "Восстановить", "Super + ↓"));
+        "Настройки Plume", "Super + I"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Блокировка экрана", "Super + L"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Закрыть активное окно", "Super + Q  или  Alt + F4"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Смена рабочего стола", "Ctrl + Super + ← / →"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Привязка окна к краю", "Super + ← / →"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Развернуть / вернуть", "Super + ↑ / ↓  (или Super + M)"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Свернуть окно в док", "Super + H"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Перемещение / размер", "Super + ЛКМ  /  Super + ПКМ"));
     gtk_box_append(GTK_BOX(shortcuts), make_info_row(
         "Переключение окон", "Alt + Tab"));
+    gtk_box_append(GTK_BOX(shortcuts), make_info_row(
+        "Снимок экрана / области", "Print  /  Shift + Print"));
     gtk_box_append(GTK_BOX(box), shortcuts);
     return scroll;
 }
@@ -3976,14 +4168,14 @@ static GtkWidget *build_applications_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Приложения"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Приложения",
+        "Выбор программ по умолчанию для базовых типов файлов и настройка автозапуска при входе в сессию Plume."));
 
     GtkWidget *defaults = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_add_css_class(defaults, "ps-card");
-    GtkWidget *defaults_title = gtk_label_new("Приложения по умолчанию");
-    gtk_widget_add_css_class(defaults_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(defaults_title), 0.0f);
-    gtk_box_append(GTK_BOX(defaults), defaults_title);
+    gtk_box_append(GTK_BOX(defaults), make_field_header(
+        "Приложения по умолчанию",
+        "Назначает стандартные программы (XDG MIME) для открытия веб-страниц, папок, изображений и PDF."));
     gtk_box_append(GTK_BOX(defaults), make_default_app_row(
         st, 0, "Веб-браузер", "text/html"));
     gtk_box_append(GTK_BOX(defaults), make_default_app_row(
@@ -3996,9 +4188,9 @@ static GtkWidget *build_applications_page(State *st) {
 
     GtkWidget *autostart = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(autostart, "ps-card");
-    GtkWidget *autostart_title = gtk_label_new("Автозапуск");
-    gtk_widget_add_css_class(autostart_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(autostart_title), 0.0f);
+    gtk_box_append(GTK_BOX(autostart), make_field_header(
+        "Автозапуск при входе",
+        "Приложения и пользовательские команды из ~/.config/autostart и /etc/xdg/autostart, которые стартуют вместе с Plume."));
     st->autostart_status_label = gtk_label_new("Проверка…");
     gtk_widget_add_css_class(st->autostart_status_label, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(st->autostart_status_label), 0.0f);
@@ -4011,7 +4203,6 @@ static GtkWidget *build_applications_page(State *st) {
     g_signal_connect(add_command, "clicked", G_CALLBACK(on_add_command), st);
     gtk_box_append(GTK_BOX(autostart_actions), add_app);
     gtk_box_append(GTK_BOX(autostart_actions), add_command);
-    gtk_box_append(GTK_BOX(autostart), autostart_title);
     gtk_box_append(GTK_BOX(autostart), st->autostart_status_label);
     gtk_box_append(GTK_BOX(autostart), autostart_actions);
     gtk_box_append(GTK_BOX(box), autostart);
@@ -4028,7 +4219,8 @@ static GtkWidget *build_notifications_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Уведомления"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Уведомления",
+        "Управление всплывающими системными уведомлениями рабочего стола (служба mako)."));
 
     GtkWidget *dnd_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_add_css_class(dnd_card, "ps-card");
@@ -4052,9 +4244,9 @@ static GtkWidget *build_notifications_page(State *st) {
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(actions, "ps-card");
-    GtkWidget *actions_title = gtk_label_new("Действия");
-    gtk_widget_add_css_class(actions_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(actions_title), 0.0f);
+    GtkWidget *actions_header = make_field_header(
+        "Управление баннерами на экране",
+        "«Закрыть все» убирает открытые уведомления, а «Вернуть последнее» повторно показывает недавно закрытое сообщение из истории mako.");
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *test = gtk_button_new_with_label("Тестовое уведомление");
     gtk_widget_add_css_class(test, "ps-btn-primary");
@@ -4070,7 +4262,7 @@ static GtkWidget *build_notifications_page(State *st) {
     gtk_box_append(GTK_BOX(buttons), test);
     gtk_box_append(GTK_BOX(buttons), dismiss);
     gtk_box_append(GTK_BOX(buttons), restore);
-    gtk_box_append(GTK_BOX(actions), actions_title);
+    gtk_box_append(GTK_BOX(actions), actions_header);
     gtk_box_append(GTK_BOX(actions), buttons);
     gtk_box_append(GTK_BOX(box), actions);
     return scroll;
@@ -4103,19 +4295,20 @@ static GtkWidget *build_search_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Поиск"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Поиск в лаунчере",
+        "Определяет, по каким полям меню приложений Plume (Super + D) ищет программы при вводе текста. Поиск файлов и папок выполняется отдельно в файловом менеджере Plume Files."));
 
     GtkWidget *sources = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(sources, "ps-card");
-    GtkWidget *sources_title = gtk_label_new("Источники поиска Plume");
-    gtk_widget_add_css_class(sources_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(sources_title), 0.0f);
-    gtk_box_append(GTK_BOX(sources), sources_title);
+    gtk_box_append(GTK_BOX(sources), make_field_header(
+        "Поля поиска приложений",
+        "Включи дополнительные поля, если хочешь находить программы не только по имени, но и по их назначению или консольной команде."));
 
     GtkWidget *apps_toggle = gtk_label_new("Всегда включено");
     gtk_widget_add_css_class(apps_toggle, "ps-source-fixed");
     gtk_box_append(GTK_BOX(sources), make_search_source_row(
-        "Названия приложений", "Основной источник результатов поиска.",
+        "Названия приложений",
+        "Видимое имя программы в меню (например, «Файлы» или «Настройки Plume»).",
         apps_toggle));
 
     st->search_descriptions_switch = gtk_switch_new();
@@ -4132,16 +4325,16 @@ static GtkWidget *build_search_page(State *st) {
         G_CALLBACK(on_search_source_changed), st);
     gtk_box_append(GTK_BOX(sources), make_search_source_row(
         "Описания приложений",
-        "Находить приложения по их назначению и описанию.",
+        "Краткое описание назначения программы из её .desktop-файла (например, «терминал», «браузер», «аудио»).",
         st->search_descriptions_switch));
     gtk_box_append(GTK_BOX(sources), make_search_source_row(
-        "Названия команд",
-        "Находить приложения по исполняемому файлу и команде запуска.",
+        "Имена исполняемых команд",
+        "Консольная команда или бинарный файл запуска (например, kitty, pavucontrol, nvim).",
         st->search_commands_switch));
     gtk_box_append(GTK_BOX(box), sources);
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *try_search = gtk_button_new_with_label("Проверить поиск");
+    GtkWidget *try_search = gtk_button_new_with_label("Открыть лаунчер (Super + D)");
     gtk_widget_add_css_class(try_search, "ps-btn-primary");
     g_object_set_data(G_OBJECT(try_search), "tool-cmd", "plume-launcher");
     g_signal_connect(try_search, "clicked", G_CALLBACK(on_launch_tool), NULL);
@@ -4161,7 +4354,8 @@ static GtkWidget *build_wellbeing_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box), make_section_title("Благополучие"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Благополучие",
+        "Периодические напоминания отвести взгляд от монитора и размяться при долгой работе за компьютером."));
 
     gboolean enabled = FALSE;
     guint interval = 30;
@@ -4206,6 +4400,7 @@ static GtkWidget *build_wellbeing_page(State *st) {
     }
     gtk_drop_down_set_selected(GTK_DROP_DOWN(st->wellbeing_interval),
         interval_index);
+    gtk_widget_set_sensitive(st->wellbeing_interval, enabled);
     gtk_widget_set_valign(st->wellbeing_interval, GTK_ALIGN_CENTER);
     gtk_box_append(GTK_BOX(interval_row), interval_text);
     gtk_box_append(GTK_BOX(interval_row), st->wellbeing_interval);
@@ -4240,6 +4435,7 @@ static GtkWidget *make_pointer_speed_card(const char *title_text,
     GtkWidget *details = gtk_label_new(description);
     gtk_widget_add_css_class(details, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(details), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(details), TRUE);
     GtkWidget *scale = gtk_scale_new_with_range(
         GTK_ORIENTATION_HORIZONTAL, -1.0, 1.0, 0.05);
     gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
@@ -4264,6 +4460,7 @@ static GtkWidget *make_scroll_speed_control(const char *title_text,
     GtkWidget *details = gtk_label_new(description);
     gtk_widget_add_css_class(details, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(details), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(details), TRUE);
     GtkWidget *scale = gtk_scale_new_with_range(
         GTK_ORIENTATION_HORIZONTAL, 0.1, 3.0, 0.05);
     gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
@@ -4286,8 +4483,8 @@ static GtkWidget *build_mouse_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
-    gtk_box_append(GTK_BOX(box),
-        make_section_title("Мышь и сенсорная панель"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Мышь и сенсорная панель",
+        "Скорость указателя, шаг прокрутки и жесты тачпада в композиторе Wayfire. Все параметры применяются сразу при перемещении ползунков."));
 
     double mouse_speed = 0.0, mouse_scroll_speed = 1.0;
     double touchpad_speed = 0.0, touchpad_scroll_speed = 1.0;
@@ -4299,24 +4496,25 @@ static GtkWidget *build_mouse_page(State *st) {
 
     st->mouse_loading = TRUE;
     GtkWidget *mouse_card = make_pointer_speed_card(
-        "Скорость мыши", "Скорость перемещения указателя мышью.",
+        "Скорость указателя мыши",
+        "Чувствительность и ускорение курсора мыши (центр «Обычно» соответствует стандартной скорости без сдвига).",
         &st->mouse_speed_scale, st);
     gtk_range_set_value(GTK_RANGE(st->mouse_speed_scale), mouse_speed);
     gtk_box_append(GTK_BOX(mouse_card), make_scroll_speed_control(
-        "Скорость прокрутки",
-        "Скорость прокрутки колёсиком мыши.",
+        "Скорость прокрутки колёсика мыши",
+        "Множитель шага прокрутки страниц колёсиком мыши.",
         &st->mouse_scroll_scale, st));
     gtk_range_set_value(GTK_RANGE(st->mouse_scroll_scale), mouse_scroll_speed);
     gtk_box_append(GTK_BOX(box), mouse_card);
 
     GtkWidget *touchpad_card = make_pointer_speed_card(
-        "Скорость сенсорной панели",
-        "Скорость перемещения указателя по сенсорной панели.",
+        "Скорость указателя сенсорной панели",
+        "Чувствительность перемещения курсора пальцем по тачпаду ноутбука.",
         &st->touchpad_speed_scale, st);
     gtk_range_set_value(GTK_RANGE(st->touchpad_speed_scale), touchpad_speed);
     gtk_box_append(GTK_BOX(touchpad_card), make_scroll_speed_control(
-        "Скорость прокрутки",
-        "Скорость прокрутки жестом на сенсорной панели.",
+        "Скорость прокрутки на сенсорной панели",
+        "Множитель скорости двухпальцевой прокрутки на тачпаде.",
         &st->touchpad_scroll_scale, st));
     gtk_range_set_value(GTK_RANGE(st->touchpad_scroll_scale),
         touchpad_scroll_speed);
@@ -4367,16 +4565,15 @@ static GtkWidget *build_appearance_page(State *st) {
     gtk_widget_add_css_class(box, "ps-page");
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
 
-    gtk_box_append(GTK_BOX(box), make_section_title("Внешний вид"));
+    gtk_box_append(GTK_BOX(box), make_page_header("Внешний вид",
+        "Оформление всех компонентов Plume, расположение и прозрачность системной панели и дока окон, сохранённые пресеты темы и обои рабочего стола."));
 
     /* Карточка: Стиль и акцент */
     GtkWidget *style_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_add_css_class(style_card, "ps-card");
 
-    GtkWidget *m_lbl = gtk_label_new("Тема интерфейса");
-    gtk_widget_add_css_class(m_lbl, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(m_lbl), 0.0f);
-    gtk_box_append(GTK_BOX(style_card), m_lbl);
+    gtk_box_append(GTK_BOX(style_card), make_field_header("Тема интерфейса",
+        "Переключает тёмное или светлое оформление окон, системной панели, лаунчера, дока, уведомлений и файлового менеджера. Применяется сразу."));
 
     GtkWidget *mode_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     st->btn_dark = gtk_button_new_with_label("Тёмная");
@@ -4387,10 +4584,8 @@ static GtkWidget *build_appearance_page(State *st) {
     gtk_box_append(GTK_BOX(mode_row), st->btn_light);
     gtk_box_append(GTK_BOX(style_card), mode_row);
 
-    GtkWidget *a_lbl = gtk_label_new("Акцентный цвет");
-    gtk_widget_add_css_class(a_lbl, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(a_lbl), 0.0f);
-    gtk_box_append(GTK_BOX(style_card), a_lbl);
+    gtk_box_append(GTK_BOX(style_card), make_field_header("Акцентный цвет",
+        "Цвет активных кнопок, переключателей, выбранных разделов и индикатора текущего рабочего стола. Применяется сразу."));
 
     GtkWidget *acc_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     for (int i = 0; i < N_ACCENTS; i++) {
@@ -4417,12 +4612,11 @@ static GtkWidget *build_appearance_page(State *st) {
 
     gtk_box_append(GTK_BOX(box), style_card);
 
-    GtkWidget *panel_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *panel_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_add_css_class(panel_card, "ps-card");
-    GtkWidget *panel_title = gtk_label_new("Панель и док");
-    gtk_widget_add_css_class(panel_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(panel_title), 0.0f);
-    gtk_box_append(GTK_BOX(panel_card), panel_title);
+    gtk_box_append(GTK_BOX(panel_card), make_field_header(
+        "Системная панель и док окон",
+        "Системная панель (Waybar) — постоянная полоса у края экрана с меню Plume, рабочими столами 1–5, треем, звуком, часами и питанием. Док окон (plume-dock) — компактная панель запущенных приложений у противоположного края (появляется, когда открыто хотя бы одно окно)."));
     char *panel_dir = get_config_dir();
     char *panel_path = g_build_filename(panel_dir, "panel.ini", NULL);
     char *panel_text = NULL;
@@ -4443,40 +4637,77 @@ static GtkWidget *build_appearance_page(State *st) {
     g_free(panel_text);
     g_free(panel_path);
     g_free(panel_dir);
-    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Положение панели"));
-    const char *position_names[] = { "Сверху", "Снизу", "Слева", "Справа", NULL };
+
+    gtk_box_append(GTK_BOX(panel_card), make_field_header(
+        "Расположение системной панели",
+        "Выбери край экрана для системной панели. Док открытых окон автоматически займёт противоположную сторону."));
+    const char *position_names[] = {
+        "Сверху (док окон снизу)",
+        "Снизу (док окон сверху)",
+        "Слева (док окон справа)",
+        "Справа (док окон слева)",
+        NULL
+    };
     st->panel_position = gtk_drop_down_new_from_strings(position_names);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(st->panel_position), position);
+    g_signal_connect(st->panel_position, "notify::selected",
+        G_CALLBACK(on_panel_dropdown_changed), st);
     gtk_box_append(GTK_BOX(panel_card), st->panel_position);
-    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Масштаб панели, %"));
+
+    gtk_box_append(GTK_BOX(panel_card), make_field_header(
+        "Масштаб системной панели (%)",
+        "Меняет толщину панели, размер шрифта и значков (100% — стандартный размер)."));
     st->panel_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 75, 150, 5);
     gtk_range_set_value(GTK_RANGE(st->panel_scale), scale);
     gtk_scale_set_draw_value(GTK_SCALE(st->panel_scale), TRUE);
+    gtk_scale_set_value_pos(GTK_SCALE(st->panel_scale), GTK_POS_RIGHT);
+    gtk_scale_add_mark(GTK_SCALE(st->panel_scale), 100, GTK_POS_BOTTOM, "100%");
+    g_signal_connect(st->panel_scale, "value-changed",
+        G_CALLBACK(on_panel_scale_modified), st);
     gtk_box_append(GTK_BOX(panel_card), st->panel_scale);
-    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Непрозрачность панели, %"));
+
+    gtk_box_append(GTK_BOX(panel_card), make_field_header(
+        "Непрозрачность системной панели (%)",
+        "Плотность фона верхней или боковой панели: 100% — полностью непрозрачный фон, меньшие значения делают панель полупрозрачной."));
     st->panel_opacity = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 20, 100, 5);
     gtk_range_set_value(GTK_RANGE(st->panel_opacity), opacity);
     gtk_scale_set_draw_value(GTK_SCALE(st->panel_opacity), TRUE);
+    gtk_scale_set_value_pos(GTK_SCALE(st->panel_opacity), GTK_POS_RIGHT);
+    g_signal_connect(st->panel_opacity, "value-changed",
+        G_CALLBACK(on_panel_scale_modified), st);
     gtk_box_append(GTK_BOX(panel_card), st->panel_opacity);
-    gtk_box_append(GTK_BOX(panel_card), gtk_label_new("Непрозрачность дока, %"));
+
+    gtk_box_append(GTK_BOX(panel_card), make_field_header(
+        "Непрозрачность дока окон (%)",
+        "Плотность фона панели открытых окон у противоположного края экрана (100% — полностью непрозрачный фон)."));
     st->dock_opacity = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 20, 100, 5);
     gtk_range_set_value(GTK_RANGE(st->dock_opacity), dock_opacity);
     gtk_scale_set_draw_value(GTK_SCALE(st->dock_opacity), TRUE);
+    gtk_scale_set_value_pos(GTK_SCALE(st->dock_opacity), GTK_POS_RIGHT);
+    g_signal_connect(st->dock_opacity, "value-changed",
+        G_CALLBACK(on_panel_scale_modified), st);
     gtk_box_append(GTK_BOX(panel_card), st->dock_opacity);
+
+    st->panel_status_label = gtk_label_new(
+        "Нажми «Применить панель и док», чтобы обновить положение, размер и прозрачность.");
+    gtk_widget_add_css_class(st->panel_status_label, "ps-muted");
+    gtk_label_set_xalign(GTK_LABEL(st->panel_status_label), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(st->panel_status_label), TRUE);
+    gtk_box_append(GTK_BOX(panel_card), st->panel_status_label);
+
     GtkWidget *apply_panel = gtk_button_new_with_label("Применить панель и док");
     gtk_widget_add_css_class(apply_panel, "ps-btn-primary");
     g_signal_connect(apply_panel, "clicked", G_CALLBACK(on_panel_apply), st);
     gtk_box_append(GTK_BOX(panel_card), apply_panel);
     gtk_box_append(GTK_BOX(box), panel_card);
 
-    /* Карточка: Персональные темы */
+    /* Карточка: Пресеты оформления */
     GtkWidget *prof_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(prof_card, "ps-card");
 
-    GtkWidget *p_lbl = gtk_label_new("Персональные темы");
-    gtk_widget_add_css_class(p_lbl, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(p_lbl), 0.0f);
-    gtk_box_append(GTK_BOX(prof_card), p_lbl);
+    gtk_box_append(GTK_BOX(prof_card), make_field_header(
+        "Пресеты оформления",
+        "Сохраняет выбранную тему (тёмная/светлая), акцентный цвет и текущие обои под своим именем для переключения в один клик."));
 
     st->profiles_flow = gtk_flow_box_new();
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(st->profiles_flow), GTK_SELECTION_NONE);
@@ -4504,10 +4735,9 @@ static GtkWidget *build_appearance_page(State *st) {
     GtkWidget *wall_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(wall_card, "ps-card");
 
-    GtkWidget *w_lbl = gtk_label_new("Обои рабочего стола");
-    gtk_widget_add_css_class(w_lbl, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(w_lbl), 0.0f);
-    gtk_box_append(GTK_BOX(wall_card), w_lbl);
+    gtk_box_append(GTK_BOX(wall_card), make_field_header(
+        "Обои рабочего стола",
+        "Фоновое изображение экрана (swaybg). «Сбросить на стандартные» возвращает фирменные обои Plume, которые автоматически меняются при переключении тёмной и светлой темы."));
 
     GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(frame, "ps-preview-wrap");
@@ -4549,17 +4779,21 @@ static GtkWidget *build_appearance_page(State *st) {
 }
 
 static GtkWidget *build_keyboard_page(State *st) {
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
-    gtk_box_append(GTK_BOX(box), make_section_title("Клавиатура и раскладки"));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
+    gtk_box_append(GTK_BOX(box), make_page_header("Клавиатура и раскладки",
+        "Языки ввода и горячие клавиши переключения раскладки в Wayfire. Первая раскладка в списке включается по умолчанию при старте сессии."));
 
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(card, "ps-card");
 
-    GtkWidget *l1 = gtk_label_new("Активные раскладки");
-    gtk_widget_add_css_class(l1, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(l1), 0.0f);
-    gtk_box_append(GTK_BOX(card), l1);
+    gtk_box_append(GTK_BOX(card), make_field_header(
+        "Активные раскладки",
+        "Стрелки ↑ и ↓ меняют порядок переключения языков, кнопка × удаляет лишнюю раскладку."));
 
     st->kbd_list = gtk_list_box_new();
     gtk_widget_add_css_class(st->kbd_list, "ps-kbd-list");
@@ -4580,23 +4814,23 @@ static GtkWidget *build_keyboard_page(State *st) {
 
     GtkWidget *tcard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(tcard, "ps-card");
-    GtkWidget *l2 = gtk_label_new("Комбинация переключения");
-    gtk_widget_add_css_class(l2, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(l2), 0.0f);
+    gtk_box_append(GTK_BOX(tcard), make_field_header(
+        "Комбинация переключения раскладки",
+        "Сочетание клавиш для смены языка ввода во всех приложениях сессии."));
     st->dd_toggle = gtk_drop_down_new_from_strings(TOGGLE_LABELS);
-    gtk_box_append(GTK_BOX(tcard), l2);
     gtk_box_append(GTK_BOX(tcard), st->dd_toggle);
     gtk_box_append(GTK_BOX(box), tcard);
 
     st->kbd_status_lbl = gtk_label_new("Подхватывает системные раскладки; изменения сохраняются в ~/.config/plume/keyboard.env");
     gtk_widget_add_css_class(st->kbd_status_lbl, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(st->kbd_status_lbl), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(st->kbd_status_lbl), TRUE);
     gtk_box_append(GTK_BOX(box), st->kbd_status_lbl);
 
     load_keyboard_prefs(st);
     g_signal_connect(st->dd_toggle, "notify::selected", G_CALLBACK(on_toggle_changed), st);
 
-    return box;
+    return scroll;
 }
 
 /* ==================== Конфиденциальность и безопасность ==================== */
@@ -4653,6 +4887,8 @@ static void start_idle_lock(gboolean enabled, guint seconds) {
 
 static void save_and_apply_privacy(State *st) {
     gboolean auto_lock = gtk_switch_get_active(GTK_SWITCH(st->privacy_lock_switch));
+    if (st->privacy_lock_delay)
+        gtk_widget_set_sensitive(st->privacy_lock_delay, auto_lock);
     gboolean microphone_blocked = gtk_switch_get_active(
         GTK_SWITCH(st->privacy_microphone_switch));
     guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->privacy_lock_delay));
@@ -4690,25 +4926,29 @@ static void on_privacy_changed(GObject *object, GParamSpec *pspec,
 }
 
 static GtkWidget *build_privacy_page(State *st) {
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(box, "ps-page");
-    gtk_box_append(GTK_BOX(box), make_section_title("Конфиденциальность и безопасность"));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
+    gtk_box_append(GTK_BOX(box), make_page_header("Конфиденциальность и безопасность",
+        "Автоматическая блокировка экрана при отсутствии активности (swayidle + plume-lock) и быстрое отключение записи звука с микрофона."));
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(card, "ps-card");
     st->privacy_lock_switch = gtk_switch_new();
-    gtk_box_append(GTK_BOX(card), make_search_source_row("Автоматическая блокировка",
-        "Блокирует экран при бездействии и перед переходом в сон.",
+    gtk_box_append(GTK_BOX(card), make_search_source_row("Автоматическая блокировка экрана",
+        "Запускает блокировщик Plume при простое компьютера и перед переходом в спящий режим (вручную экран блокируется по Super + L).",
         st->privacy_lock_switch));
-    GtkWidget *delay_title = gtk_label_new("Блокировать через");
-    gtk_widget_add_css_class(delay_title, "ps-card-title");
-    gtk_label_set_xalign(GTK_LABEL(delay_title), 0.0f);
+    gtk_box_append(GTK_BOX(card), make_field_header(
+        "Блокировать экран через",
+        "Время бездействия, после которого экран автоматически блокируется."));
     st->privacy_lock_delay = gtk_drop_down_new_from_strings((const char *const[]) {
         "1 минуту", "5 минут", "10 минут", "15 минут", "30 минут", NULL });
-    gtk_box_append(GTK_BOX(card), delay_title);
     gtk_box_append(GTK_BOX(card), st->privacy_lock_delay);
     st->privacy_microphone_switch = gtk_switch_new();
-    gtk_box_append(GTK_BOX(card), make_search_source_row("Выключить микрофон",
-        "Отключает выбранный микрофон через PipeWire.",
+    gtk_box_append(GTK_BOX(card), make_search_source_row("Заглушить микрофон",
+        "Отключает (Mute) основной источник записи звука в PipeWire для всех запущенных программ.",
         st->privacy_microphone_switch));
     gtk_box_append(GTK_BOX(box), card);
     st->privacy_status_label = gtk_label_new("Параметры применяются сразу");
@@ -4725,6 +4965,7 @@ static GtkWidget *build_privacy_page(State *st) {
     st->privacy_loading = TRUE;
     gtk_switch_set_active(GTK_SWITCH(st->privacy_lock_switch), auto_lock);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(st->privacy_lock_delay), selected);
+    gtk_widget_set_sensitive(st->privacy_lock_delay, auto_lock);
     gtk_switch_set_active(GTK_SWITCH(st->privacy_microphone_switch), microphone_blocked);
     st->privacy_loading = FALSE;
     g_signal_connect(st->privacy_lock_switch, "notify::active",
@@ -4733,7 +4974,7 @@ static GtkWidget *build_privacy_page(State *st) {
         G_CALLBACK(on_privacy_changed), st);
     g_signal_connect(st->privacy_microphone_switch, "notify::active",
         G_CALLBACK(on_privacy_changed), st);
-    return box;
+    return scroll;
 }
 
 /* ==================== Система ==================== */
@@ -4942,14 +5183,16 @@ static GtkWidget *build_system_page(State *st) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
     gtk_widget_add_css_class(box, "ps-page");
-    gtk_box_append(GTK_BOX(box), make_section_title("О системе"));
+    gtk_box_append(GTK_BOX(box), make_page_header("О системе",
+        "Сведения об окружении рабочего стола Plume, версии ядра Linux и безопасная проверка обновлений пакетов."));
     gtk_box_append(GTK_BOX(box), build_about_page());
     GtkWidget *updates = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(updates, "ps-card");
-    GtkWidget *title = gtk_label_new("Обновления");
+    GtkWidget *title = gtk_label_new("Обновления пакетов");
     gtk_widget_add_css_class(title, "ps-card-title");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-    st->system_updates_label = gtk_label_new("Проверка выполняется только по кнопке");
+    st->system_updates_label = gtk_label_new(
+        "«Проверить обновления» ищет новые версии пакетов без прав администратора (checkupdates). Установка запускается отдельно в терминале Kitty.");
     gtk_widget_add_css_class(st->system_updates_label, "ps-muted");
     gtk_label_set_xalign(GTK_LABEL(st->system_updates_label), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(st->system_updates_label), TRUE);
@@ -5059,7 +5302,8 @@ static void on_nav_search_changed(GtkSearchEntry *entry, gpointer user_data) {
     g_free(needle);
 }
 
-static void add_nav_item(GtkWidget *list, const char *icon_txt, const char *label_txt, const char *page_id) {
+static void add_nav_item(GtkWidget *list, const char *icon_txt,
+    const char *label_txt, const char *page_id, const char *keywords) {
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     GtkWidget *ico = gtk_label_new(icon_txt);
     gtk_widget_add_css_class(ico, "ps-nav-icon");
@@ -5071,11 +5315,31 @@ static void add_nav_item(GtkWidget *list, const char *icon_txt, const char *labe
     GtkWidget *row = gtk_list_box_row_new();
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), hbox);
     g_object_set_data(G_OBJECT(row), "page-id", (gpointer)page_id);
+    char *combined = g_strdup_printf("%s %s", label_txt,
+        keywords ? keywords : "");
     g_object_set_data_full(G_OBJECT(row), "search-label",
-        g_utf8_casefold(label_txt, -1), g_free);
+        g_utf8_casefold(combined, -1), g_free);
+    g_free(combined);
     gtk_list_box_append(GTK_LIST_BOX(list), row);
 }
 
+
+static void on_win_minimize(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    gtk_window_minimize(GTK_WINDOW(user_data));
+}
+
+static void on_win_maximize(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    GtkWindow *win = GTK_WINDOW(user_data);
+    if (gtk_window_is_maximized(win)) gtk_window_unmaximize(win);
+    else gtk_window_maximize(win);
+}
+
+static void on_win_close(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    gtk_window_close(GTK_WINDOW(user_data));
+}
 
 static void on_activate(GtkApplication *app, gpointer user_data) {
     State *st = user_data;
@@ -5092,13 +5356,39 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     gtk_style_context_add_provider_for_display(
         gdk_display_get_default(),
         GTK_STYLE_PROVIDER(st->css_provider),
-        GTK_STYLE_PROVIDER_PRIORITY_USER
+        GTK_STYLE_PROVIDER_PRIORITY_USER + 1
     );
 
     st->win = gtk_application_window_new(app);
     gtk_widget_add_css_class(st->win, "plume-settings-win");
     gtk_window_set_title(GTK_WINDOW(st->win), "Настройки Plume");
     gtk_window_set_default_size(GTK_WINDOW(st->win), 1040, 700);
+
+    GtkWidget *header = gtk_header_bar_new();
+    gtk_header_bar_set_show_title_buttons(GTK_HEADER_BAR(header), FALSE);
+    GtkWidget *header_title = gtk_label_new("Настройки Plume");
+    gtk_widget_add_css_class(header_title, "ps-header-title");
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), header_title);
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(header),
+        gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
+
+    GtkWidget *btn_close = gtk_button_new_from_icon_name("window-close-symbolic");
+    GtkWidget *btn_max = gtk_button_new_from_icon_name("window-maximize-symbolic");
+    GtkWidget *btn_min = gtk_button_new_from_icon_name("window-minimize-symbolic");
+    gtk_widget_set_tooltip_text(btn_close, "Закрыть");
+    gtk_widget_set_tooltip_text(btn_max, "Развернуть");
+    gtk_widget_set_tooltip_text(btn_min, "Свернуть");
+    gtk_widget_add_css_class(btn_close, "ps-window-btn");
+    gtk_widget_add_css_class(btn_close, "ps-close");
+    gtk_widget_add_css_class(btn_max, "ps-window-btn");
+    gtk_widget_add_css_class(btn_min, "ps-window-btn");
+    g_signal_connect(btn_close, "clicked", G_CALLBACK(on_win_close), st->win);
+    g_signal_connect(btn_max, "clicked", G_CALLBACK(on_win_maximize), st->win);
+    g_signal_connect(btn_min, "clicked", G_CALLBACK(on_win_minimize), st->win);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), btn_close);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), btn_max);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), btn_min);
+    gtk_window_set_titlebar(GTK_WINDOW(st->win), header);
 
     GtkWidget *root_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_window_set_child(GTK_WINDOW(st->win), root_box);
@@ -5121,25 +5411,44 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     GtkWidget *nav = gtk_list_box_new();
     gtk_widget_add_css_class(nav, "ps-nav");
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(nav), GTK_SELECTION_SINGLE);
-    add_nav_item(nav, "󰤨", "Wi-Fi", "wifi");
-    add_nav_item(nav, "󰈀", "Сеть", "network");
-    add_nav_item(nav, "󰂯", "Bluetooth", "bluetooth");
-    add_nav_item(nav, "󰍹", "Дисплеи", "displays");
-    add_nav_item(nav, "󰕾", "Звук", "sound");
-    add_nav_item(nav, "󰁹", "Питание", "power");
-    add_nav_item(nav, "󰕮", "Многозадачность", "multitasking");
-    add_nav_item(nav, "󰏘", "Внешний вид", "appearance");
-    add_nav_item(nav, "󰀻", "Приложения", "applications");
-    add_nav_item(nav, "󰂚", "Уведомления", "notifications");
-    add_nav_item(nav, "󰍉", "Поиск", "search");
-    add_nav_item(nav, "󰒡", "Благополучие", "wellbeing");
-    add_nav_item(nav, "󰍽", "Мышь и сенсорная панель", "mouse");
-    add_nav_item(nav, "󰌌", "Клавиатура", "keyboard");
-    add_nav_item(nav, "󰏘", "Управление цветом", "color");
-    add_nav_item(nav, "󰐪", "Принтеры", "printers");
-    add_nav_item(nav, "󰖚", "Специальные возможности", "accessibility");
-    add_nav_item(nav, "󰌾", "Конфиденциальность и безопасность", "privacy");
-    add_nav_item(nav, "󰒓", "О системе", "system");
+    add_nav_item(nav, "󰤨", "Wi-Fi", "wifi",
+        "беспроводная сеть роутер интернет пароль ssid");
+    add_nav_item(nav, "󰈀", "Сеть", "network",
+        "интернет ethernet кабель проводная vpn ip dns подключение");
+    add_nav_item(nav, "󰂯", "Bluetooth", "bluetooth",
+        "блютуз наушники гарнитура колонка геймпад адаптер");
+    add_nav_item(nav, "󰍹", "Дисплеи", "displays",
+        "экран монитор разрешение герцовка частота масштаб");
+    add_nav_item(nav, "󰕾", "Звук", "sound",
+        "аудио громкость колонки наушники микрофон микшер pipewire");
+    add_nav_item(nav, "󰁹", "Питание", "power",
+        "батарея аккумулятор заряд энергопотребление производительность");
+    add_nav_item(nav, "󰕮", "Многозадачность", "multitasking",
+        "рабочие столы окна горячие клавиши шорткаты комбинации");
+    add_nav_item(nav, "󰏘", "Внешний вид", "appearance",
+        "тема темная светлая акцент цвет панель док обои фон прозрачность waybar");
+    add_nav_item(nav, "󰀻", "Приложения", "applications",
+        "программы по умолчанию браузер автозапуск старт mime");
+    add_nav_item(nav, "󰂚", "Уведомления", "notifications",
+        "не беспокоить баннеры сообщения mako");
+    add_nav_item(nav, "󰍉", "Поиск в лаунчере", "search",
+        "меню приложений команды описания super d");
+    add_nav_item(nav, "󰒡", "Благополучие", "wellbeing",
+        "перерывы отдых глаза таймер напоминания");
+    add_nav_item(nav, "󰍽", "Мышь и сенсорная панель", "mouse",
+        "курсор тачпад скорость прокрутка скролл касание");
+    add_nav_item(nav, "󰌌", "Клавиатура", "keyboard",
+        "раскладка язык ввода переключение alt shift");
+    add_nav_item(nav, "󰏘", "Управление цветом", "color",
+        "ночной свет теплые цвета температура синий фильтр gammastep");
+    add_nav_item(nav, "󰐪", "Принтеры", "printers",
+        "печать cups ipp сканер");
+    add_nav_item(nav, "󰖚", "Специальные возможности", "accessibility",
+        "крупный текст шрифт анимации размер курсора указателя");
+    add_nav_item(nav, "󰌾", "Конфиденциальность и безопасность", "privacy",
+        "блокировка экрана сон пароль микрофон приватность");
+    add_nav_item(nav, "󰒓", "О системе", "system",
+        "версия ядро дистрибутив обновления pacman plume");
 
     GtkWidget *nav_scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(nav_scroll),
