@@ -80,11 +80,18 @@ sed \
   -e "s|@AUTOSTART@|$ROOT/config/wayfire/autostart|g" \
   "$ROOT/config/wayfire/wayfire.ini" > "$RT_DIR/wayfire/wayfire.ini"
 
-if [ ! -f /usr/lib/wayfire/libgtkdecor.so ] &&
-   [ ! -f /usr/lib64/wayfire/libgtkdecor.so ] &&
-   { [ -f /usr/lib/wayfire/libdecoration.so ] ||
-     [ -f /usr/lib64/wayfire/libdecoration.so ]; }; then
-  sed -i 's/ gtkdecor / decoration /' "$RT_DIR/wayfire/wayfire.ini"
+USE_SERVER_DECOR=1
+if [ -f "$SELF_DIR/libplumedecor.so" ] ||
+   [ -f /usr/lib/wayfire/libplumedecor.so ] ||
+   [ -f /usr/lib64/wayfire/libplumedecor.so ]; then
+  :
+elif [ -f /usr/lib/wayfire/libgtkdecor.so ] ||
+     [ -f /usr/lib64/wayfire/libgtkdecor.so ]; then
+  sed -i 's/ plumedecor / gtkdecor /' "$RT_DIR/wayfire/wayfire.ini"
+else
+  USE_SERVER_DECOR=0
+  sed -i 's/ plumedecor / decoration /' "$RT_DIR/wayfire/wayfire.ini"
+  sed -i 's/^preferred_decoration_mode[[:space:]]*=.*/preferred_decoration_mode = client/' "$RT_DIR/wayfire/wayfire.ini"
 fi
 
 set_input_option() {
@@ -163,9 +170,13 @@ export XDG_CURRENT_DESKTOP="Plume:wayfire:wlroots"
 export XDG_SESSION_DESKTOP="Plume"
 export DESKTOP_SESSION="plume"
 export XDG_SESSION_TYPE="wayland"
-# Let Wayfire draw the same window controls for regular GTK3/GTK4 windows.
-# Applications with a custom headerbar retain their own controls by design.
-export GTK_CSD=0
+export WAYFIRE_PLUGIN_PATH="$SELF_DIR:/usr/lib/wayfire:/usr/lib64/wayfire${WAYFIRE_PLUGIN_PATH:+:$WAYFIRE_PLUGIN_PATH}"
+export WAYFIRE_PLUGIN_XML_PATH="$ROOT/share/wayfire/metadata:/usr/share/wayfire/metadata${WAYFIRE_PLUGIN_XML_PATH:+:$WAYFIRE_PLUGIN_XML_PATH}"
+# Let Plume's flat Wayfire decorator draw unified rectangular controls for regular
+# windows; avoid falling back to Wayfire's circular default buttons for GTK apps.
+if [ "$USE_SERVER_DECOR" = "1" ]; then
+  export GTK_CSD=0
+fi
 # Keep GTK button layout scoped to Plume, without changing GNOME's dconf.
 export GSETTINGS_BACKEND=keyfile
 if command -v gsettings >/dev/null 2>&1 &&

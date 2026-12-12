@@ -4,6 +4,7 @@ plume-power
 plume-settings
 plume-audio
 plume-files
+libplumedecor.so
 
 # Артефакты сборки пакета
 /pkg/

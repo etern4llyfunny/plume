@@ -1,0 +1,69 @@
+<?xml version="1.0"?>
+<wayfire>
+  <plugin name="plumedecor">
+    <_short>Plume Decoration</_short>
+    <_long>Flat rectangular server-side window decorations for Plume.</_long>
+    <category>Effects</category>
+    <option name="font" type="string">
+      <_short>Font</_short>
+      <_long>Font family used in window titlebars.</_long>
+      <default>Onest</default>
+    </option>
+    <option name="font_size" type="int">
+      <_short>Font size</_short>
+      <_long>Titlebar font size in pixels.</_long>
+      <default>13</default>
+      <min>9</min>
+      <max>32</max>
+    </option>
+    <option name="font_color" type="color">
+      <_short>Font color</_short>
+      <_long>Foreground color for title text and window buttons.</_long>
+      <default>#edf0f5ff</default>
+    </option>
+    <option name="title_height" type="int">
+      <_short>Titlebar height</_short>
+      <_long>Height of the titlebar in pixels.</_long>
+      <default>34</default>
+      <min>20</min>
+      <max>80</max>
+    </option>
+    <option name="border_size" type="int">
+      <_short>Border size</_short>
+      <_long>Outer window border width in pixels.</_long>
+      <default>1</default>
+      <min>0</min>
+      <max>20</max>
+    </option>
+    <option name="button_order" type="string">
+      <_short>Button order</_short>
+      <_long>Space-separated order of window controls on the right side.</_long>
+      <default>minimize maximize close</default>
+    </option>
+    <option name="active_color" type="color">
+      <_short>Active titlebar color</_short>
+      <_long>Background color of the focused window titlebar.</_long>
+      <default>#13161cff</default>
+    </option>
+    <option name="inactive_color" type="color">
+      <_short>Inactive titlebar color</_short>
+      <_long>Background color of unfocused window titlebars.</_long>
+      <default>#13161cff</default>
+    </option>
+    <option name="border_color" type="color">
+      <_short>Border color</_short>
+      <_long>Color of the window frame and titlebar separator.</_long>
+      <default>#252b37ff</default>
+    </option>
+    <option name="ignore_views" type="string">
+      <_short>Ignored views</_short>
+      <_long>Disable decorations for matching views.</_long>
+      <default>none</default>
+    </option>
+    <option name="forced_views" type="string">
+      <_short>Forced views</_short>
+      <_long>Force server decorations for matching views.</_long>
+      <default>none</default>
+    </option>
+  </plugin>
+</wayfire>
