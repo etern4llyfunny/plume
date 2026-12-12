@@ -14,6 +14,7 @@
   "modules-center": [],
   "modules-right": [
     "tray",
+    "custom/kbd",
     "pulseaudio",
     "clock",
     "network",
@@ -51,16 +52,24 @@
   },
   "clock": {
     "format": "{:%d/%m/%Y  %H:%M}",
-    "tooltip-format": "{:%A, %d %B %Y}"
+    "tooltip-format": "{:%A, %d %B %Y}",
+    "on-click": "plume-calendar"
   },
   "network": {
     "format-wifi": "󰤨",
     "format-ethernet": "󰈀",
     "format-disconnected": "󰤭",
-    "on-click": "nm-connection-editor",
+    "on-click": "plume-net",
     "tooltip-format": "{ifname}: {ipaddr}",
     "tooltip-format-wifi": "{essid} ({signalStrength}%)",
     "tooltip-format-disconnected": "Нет подключения"
+  },
+  "custom/kbd": {
+    "exec": "plume-kbd get",
+    "return-type": "json",
+    "signal": 9,
+    "interval": 2,
+    "on-click": "plume-kbd next"
   },
   "battery": {
     "format": "{icon}  {capacity}%",

@@ -1,0 +1,8 @@
+[Default Applications]
+inode/directory=plume-files.desktop
+image/png=plume-image.desktop
+image/jpeg=plume-image.desktop
+image/webp=plume-image.desktop
+image/gif=plume-image.desktop
+image/bmp=plume-image.desktop
+text/plain=plume-text.desktop

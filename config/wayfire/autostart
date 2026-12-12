@@ -98,3 +98,13 @@ echo $! >> "$PIDS"
 
 GDK_BACKEND=wayland plume-dock &
 echo $! >> "$PIDS"
+
+GDK_BACKEND=wayland plume-desktop &
+echo $! >> "$PIDS"
+
+if command -v wl-paste >/dev/null 2>&1; then
+  wl-paste --type text/plain --watch plume-clip --store >/dev/null 2>&1 &
+  echo $! >> "$PIDS"
+  wl-paste --type image/png --watch plume-clip --store-image >/dev/null 2>&1 &
+  echo $! >> "$PIDS"
+fi

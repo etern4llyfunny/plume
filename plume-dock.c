@@ -34,6 +34,7 @@ struct DockState {
     struct wl_registry *registry;
     struct zwlr_foreign_toplevel_manager_v1 *manager;
     GPtrArray *items;
+    GPtrArray *pinned;
     gboolean shown;
     guint hide_timer;
     guint anim_timer;
@@ -104,7 +105,7 @@ static gboolean start_show_cb(gpointer user_data) {
 }
 
 static void sync_visibility(DockState *d) {
-    gboolean has_windows = (d->items->len > 0);
+    gboolean has_windows = (d->items->len > 0 || (d->pinned && d->pinned->len > 0));
     if (has_windows) {
         if (d->hide_timer) {
             g_source_remove(d->hide_timer);
@@ -199,6 +200,238 @@ static GtkWidget *make_icon_for_app(const char *app_id) {
     return img;
 }
 
+static char *pinned_file_path(void) {
+    return g_build_filename(g_get_user_config_dir(), "plume", "pinned", NULL);
+}
+
+static void load_pinned(DockState *d) {
+    if (!d->pinned) d->pinned = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_set_size(d->pinned, 0);
+    char *path = pinned_file_path();
+    char *content = NULL;
+    if (g_file_get_contents(path, &content, NULL, NULL)) {
+        char **lines = g_strsplit(content, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            char *s = g_strstrip(lines[i]);
+            if (*s) g_ptr_array_add(d->pinned, g_strdup(s));
+        }
+        g_strfreev(lines);
+        g_free(content);
+    }
+    g_free(path);
+}
+
+static void save_pinned(DockState *d) {
+    char *dir = g_build_filename(g_get_user_config_dir(), "plume", NULL);
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+    GString *s = g_string_new("");
+    for (guint i = 0; i < d->pinned->len; i++) {
+        g_string_append_printf(s, "%s\n", (char *)g_ptr_array_index(d->pinned, i));
+    }
+    char *path = pinned_file_path();
+    g_file_set_contents(path, s->str, (gssize)s->len, NULL);
+    g_free(path);
+    g_string_free(s, TRUE);
+}
+
+static char *normalize_desktop_id(const char *app_id) {
+    if (!app_id || !*app_id) return NULL;
+    if (g_str_has_suffix(app_id, ".desktop")) return g_strdup(app_id);
+    char *cand = g_strdup_printf("%s.desktop", app_id);
+    GDesktopAppInfo *dinfo = g_desktop_app_info_new(cand);
+    if (dinfo) {
+        g_object_unref(dinfo);
+        return cand;
+    }
+    char *low = g_ascii_strdown(cand, -1);
+    g_free(cand);
+    dinfo = g_desktop_app_info_new(low);
+    if (dinfo) {
+        g_object_unref(dinfo);
+        return low;
+    }
+    return low;
+}
+
+static gboolean app_matches_desktop(const char *app_id, const char *desktop_id) {
+    if (!app_id || !*app_id || !desktop_id || !*desktop_id) return FALSE;
+    char *norm = normalize_desktop_id(app_id);
+    gboolean eq = norm && g_ascii_strcasecmp(norm, desktop_id) == 0;
+    g_free(norm);
+    if (eq) return TRUE;
+    char *base = g_str_has_suffix(desktop_id, ".desktop")
+        ? g_strndup(desktop_id, strlen(desktop_id) - 8) : g_strdup(desktop_id);
+    gboolean base_eq = g_ascii_strcasecmp(app_id, base) == 0;
+    g_free(base);
+    return base_eq;
+}
+
+static gboolean is_pinned_id(DockState *d, const char *desktop_id) {
+    if (!d->pinned || !desktop_id) return FALSE;
+    for (guint i = 0; i < d->pinned->len; i++) {
+        if (g_ascii_strcasecmp((char *)g_ptr_array_index(d->pinned, i), desktop_id) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void launch_desktop_id(const char *desktop_id) {
+    if (!desktop_id) return;
+    GDesktopAppInfo *dinfo = g_desktop_app_info_new(desktop_id);
+    if (!dinfo) {
+        char *low = g_ascii_strdown(desktop_id, -1);
+        dinfo = g_desktop_app_info_new(low);
+        g_free(low);
+    }
+    if (dinfo) {
+        g_app_info_launch(G_APP_INFO(dinfo), NULL, NULL, NULL);
+        g_object_unref(dinfo);
+    }
+}
+
+static void on_pinned_clicked(GtkButton *btn, gpointer user_data) {
+    DockState *d = user_data;
+    const char *did = g_object_get_data(G_OBJECT(btn), "desktop-id");
+    (void)d;
+    launch_desktop_id(did);
+}
+
+static void on_ctx_launch(GtkButton *b, gpointer data) {
+    GtkWidget *pop = g_object_get_data(G_OBJECT(b), "popover");
+    const char *did = g_object_get_data(G_OBJECT(b), "desktop-id");
+    (void)data;
+    if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+    launch_desktop_id(did);
+}
+
+static void on_ctx_toggle_pin(GtkButton *b, gpointer data) {
+    DockState *d = data;
+    GtkWidget *pop = g_object_get_data(G_OBJECT(b), "popover");
+    const char *did = g_object_get_data(G_OBJECT(b), "desktop-id");
+    if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+    if (!did) return;
+    gboolean removed = FALSE;
+    for (guint i = 0; i < d->pinned->len; i++) {
+        if (g_ascii_strcasecmp((char *)g_ptr_array_index(d->pinned, i), did) == 0) {
+            g_ptr_array_remove_index(d->pinned, i);
+            removed = TRUE;
+            break;
+        }
+    }
+    if (!removed) g_ptr_array_add(d->pinned, g_strdup(did));
+    save_pinned(d);
+    rebuild_dock_ui(d);
+}
+
+static void on_ctx_minimize(GtkButton *b, gpointer data) {
+    (void)data;
+    GtkWidget *pop = g_object_get_data(G_OBJECT(b), "popover");
+    ToplevelItem *it = g_object_get_data(G_OBJECT(b), "item");
+    if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+    if (!it || !it->handle) return;
+    if (it->minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(it->handle);
+    else zwlr_foreign_toplevel_handle_v1_set_minimized(it->handle);
+    wl_display_flush(it->dock->wl_dpy);
+}
+
+static void on_ctx_close(GtkButton *b, gpointer data) {
+    (void)data;
+    GtkWidget *pop = g_object_get_data(G_OBJECT(b), "popover");
+    ToplevelItem *it = g_object_get_data(G_OBJECT(b), "item");
+    if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+    if (!it || !it->handle) return;
+    zwlr_foreign_toplevel_handle_v1_close(it->handle);
+    wl_display_flush(it->dock->wl_dpy);
+}
+
+static GtkWidget *make_ctx_btn(const char *label, GtkWidget *pop,
+    const char *did, ToplevelItem *it, GCallback cb, DockState *d) {
+    GtkWidget *b = gtk_button_new_with_label(label);
+    gtk_widget_add_css_class(b, "plume-dock-ctx-btn");
+    GtkWidget *lbl = gtk_button_get_child(GTK_BUTTON(b));
+    if (GTK_IS_LABEL(lbl)) gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+    g_object_set_data(G_OBJECT(b), "popover", pop);
+    if (did) g_object_set_data_full(G_OBJECT(b), "desktop-id", g_strdup(did), g_free);
+    if (it) g_object_set_data(G_OBJECT(b), "item", it);
+    g_signal_connect(b, "clicked", cb, d);
+    return b;
+}
+
+static void on_item_right_click(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    (void)g; (void)n; (void)x; (void)y;
+    GtkWidget *btn = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    DockState *d = data;
+    ToplevelItem *it = g_object_get_data(G_OBJECT(btn), "item");
+    const char *did = g_object_get_data(G_OBJECT(btn), "desktop-id");
+    char *norm_did = did ? g_strdup(did) : (it ? normalize_desktop_id(it->app_id) : NULL);
+
+    GtkWidget *pop = gtk_popover_new();
+    gtk_widget_set_parent(pop, btn);
+    gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_add_css_class(box, "plume-dock-ctx");
+
+    if (norm_did) {
+        gtk_box_append(GTK_BOX(box), make_ctx_btn("Новое окно", pop, norm_did, NULL,
+            G_CALLBACK(on_ctx_launch), d));
+        gboolean pinned = is_pinned_id(d, norm_did);
+        gtk_box_append(GTK_BOX(box), make_ctx_btn(
+            pinned ? "Открепить из дока" : "Закрепить в доке",
+            pop, norm_did, NULL, G_CALLBACK(on_ctx_toggle_pin), d));
+    }
+    if (it) {
+        gtk_box_append(GTK_BOX(box), make_ctx_btn(
+            it->minimized ? "Восстановить" : "Свернуть",
+            pop, NULL, it, G_CALLBACK(on_ctx_minimize), d));
+        gtk_box_append(GTK_BOX(box), make_ctx_btn("Закрыть окно",
+            pop, NULL, it, G_CALLBACK(on_ctx_close), d));
+    }
+    gtk_popover_set_child(GTK_POPOVER(pop), box);
+    gtk_popover_popup(GTK_POPOVER(pop));
+    g_free(norm_did);
+}
+
+static GtkWidget *make_dock_button(DockState *d, const char *icon_id,
+    const char *desktop_id, ToplevelItem *it, const char *tooltip) {
+    GtkWidget *btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "plume-dock-item");
+    if (it) {
+        if (it->active && !it->minimized) gtk_widget_add_css_class(btn, "active");
+        if (it->minimized) gtk_widget_add_css_class(btn, "minimized");
+    } else {
+        gtk_widget_add_css_class(btn, "pinned-idle");
+    }
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_box_append(GTK_BOX(vbox), make_icon_for_app(icon_id));
+
+    GtkWidget *dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(dot, "plume-dock-dot");
+    if (!it) gtk_widget_set_opacity(dot, 0.0);
+    gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(vbox), dot);
+
+    gtk_button_set_child(GTK_BUTTON(btn), vbox);
+    if (tooltip && *tooltip) gtk_widget_set_tooltip_text(btn, tooltip);
+
+    if (desktop_id) g_object_set_data_full(G_OBJECT(btn), "desktop-id", g_strdup(desktop_id), g_free);
+    if (it) g_object_set_data(G_OBJECT(btn), "item", it);
+
+    if (it) {
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_item_clicked), it);
+        it->btn = btn;
+    } else {
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_pinned_clicked), d);
+    }
+
+    GtkGesture *rclick = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(rclick), 3);
+    g_signal_connect(rclick, "pressed", G_CALLBACK(on_item_right_click), d);
+    gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(rclick));
+    return btn;
+}
+
 static void rebuild_dock_ui(DockState *d) {
     if (!d->box) return;
     GtkWidget *ch;
@@ -206,31 +439,53 @@ static void rebuild_dock_ui(DockState *d) {
         gtk_box_remove(GTK_BOX(d->box), ch);
     }
 
+    GHashTable *used = g_hash_table_new(g_direct_hash, g_direct_equal);
+    guint pinned_rendered = 0;
+
+    if (d->pinned) {
+        for (guint p = 0; p < d->pinned->len; p++) {
+            const char *did = g_ptr_array_index(d->pinned, p);
+            ToplevelItem *matched = NULL;
+            for (guint i = 0; i < d->items->len; i++) {
+                ToplevelItem *it = d->items->pdata[i];
+                if (g_hash_table_contains(used, it)) continue;
+                if (app_matches_desktop(it->app_id, did)) {
+                    matched = it;
+                    g_hash_table_add(used, it);
+                    break;
+                }
+            }
+            const char *tip = matched && matched->title && *matched->title ? matched->title : did;
+            char *nice_tip = NULL;
+            if (!matched) {
+                GDesktopAppInfo *di = g_desktop_app_info_new(did);
+                if (di) {
+                    nice_tip = g_strdup(g_app_info_get_display_name(G_APP_INFO(di)));
+                    g_object_unref(di);
+                }
+            }
+            gtk_box_append(GTK_BOX(d->box),
+                make_dock_button(d, did, did, matched, nice_tip ? nice_tip : tip));
+            g_free(nice_tip);
+            pinned_rendered++;
+        }
+    }
+
+    gboolean sep_added = FALSE;
     for (guint i = 0; i < d->items->len; i++) {
         ToplevelItem *it = d->items->pdata[i];
-        GtkWidget *btn = gtk_button_new();
-        gtk_widget_add_css_class(btn, "plume-dock-item");
-        if (it->active && !it->minimized) gtk_widget_add_css_class(btn, "active");
-        if (it->minimized) gtk_widget_add_css_class(btn, "minimized");
-
-        GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
-        gtk_box_append(GTK_BOX(vbox), make_icon_for_app(it->app_id));
-
-        GtkWidget *dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-        gtk_widget_add_css_class(dot, "plume-dock-dot");
-        gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
-        gtk_box_append(GTK_BOX(vbox), dot);
-
-        gtk_button_set_child(GTK_BUTTON(btn), vbox);
-        if (it->title && *it->title) {
-            gtk_widget_set_tooltip_text(btn, it->title);
-        } else if (it->app_id && *it->app_id) {
-            gtk_widget_set_tooltip_text(btn, it->app_id);
+        if (g_hash_table_contains(used, it)) continue;
+        if (pinned_rendered > 0 && !sep_added) {
+            GtkWidget *sep = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+            gtk_widget_add_css_class(sep, "plume-dock-sep");
+            gtk_box_append(GTK_BOX(d->box), sep);
+            sep_added = TRUE;
         }
-        g_signal_connect(btn, "clicked", G_CALLBACK(on_item_clicked), it);
-        it->btn = btn;
-        gtk_box_append(GTK_BOX(d->box), btn);
+        const char *tip = (it->title && *it->title) ? it->title : it->app_id;
+        gtk_box_append(GTK_BOX(d->box),
+            make_dock_button(d, it->app_id, NULL, it, tip));
     }
+    g_hash_table_destroy(used);
 
     sync_visibility(d);
 }
@@ -413,8 +668,20 @@ static void apply_dock_theme(DockState *d) {
         "}"
         "button.plume-dock-item.active box.plume-dock-dot {"
         "  min-width: 12px; background-color: %s;"
-        "}",
-        bg, (opacity * 255 + 50) / 100, border, hover_bg, hover_bd, hover_bg, accent, dot_dim, accent
+        "}"
+        "box.plume-dock-sep {"
+        "  min-width: 1px; min-height: 22px; margin: 4px 3px; background-color: %s;"
+        "}"
+        "popover.background > contents {"
+        "  background: %s; color: %s; border: 1px solid %s; border-radius: 8px; padding: 6px;"
+        "}"
+        "button.plume-dock-ctx-btn {"
+        "  background: transparent; border: 1px solid transparent; border-radius: 5px;"
+        "  padding: 5px 10px; box-shadow: none;"
+        "}"
+        "button.plume-dock-ctx-btn:hover { background: %s; border-color: %s; }",
+        bg, (opacity * 255 + 50) / 100, border, hover_bg, hover_bd, hover_bg, accent, dot_dim, accent,
+        border, bg, light ? "#171c26" : "#edf0f5", border, hover_bg, hover_bd
     );
     gtk_css_provider_load_from_string(d->css_provider, css);
     g_free(css);
@@ -428,6 +695,8 @@ static void on_theme_file_changed(GFileMonitor *mon, GFile *file, GFile *other,
         ev == G_FILE_MONITOR_EVENT_CREATED ||
         ev == G_FILE_MONITOR_EVENT_MOVED_IN) {
         apply_dock_theme((DockState *)user_data);
+        load_pinned((DockState *)user_data);
+        rebuild_dock_ui((DockState *)user_data);
     }
 }
 
@@ -435,6 +704,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     DockState *d = user_data;
     d->app = app;
     d->items = g_ptr_array_new_with_free_func(free_item);
+    load_pinned(d);
 
     d->css_provider = gtk_css_provider_new();
     gtk_style_context_add_provider_for_display(
@@ -486,7 +756,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     }
 
     rebuild_dock_ui(d);
-    if (d->items->len == 0) {
+    if (d->items->len == 0 && (!d->pinned || d->pinned->len == 0)) {
         gtk_widget_set_visible(d->win, FALSE);
     }
 }
@@ -497,6 +767,7 @@ int main(int argc, char **argv) {
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &d);
     int status = g_application_run(G_APPLICATION(app), argc, argv);
     if (d.items) g_ptr_array_unref(d.items);
+    if (d.pinned) g_ptr_array_unref(d.pinned);
     g_object_unref(app);
     return status;
 }

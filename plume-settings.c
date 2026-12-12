@@ -1411,6 +1411,157 @@ static GtkWidget *make_network_row(const char *icon_text, const char *title,
     return row;
 }
 
+static void on_wifi_connect_finished(GObject *source, GAsyncResult *result,
+    gpointer user_data) {
+    State *st = user_data;
+    char *out = NULL, *err = NULL;
+    GError *error = NULL;
+    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source),
+        result, &out, &err, &error);
+    if (!ok || !g_subprocess_get_successful(G_SUBPROCESS(source))) {
+        const char *msg = (err && *err) ? g_strstrip(err) : "Не удалось подключиться к сети";
+        if (st->wifi_status_lbl) gtk_label_set_text(GTK_LABEL(st->wifi_status_lbl), msg);
+    } else {
+        if (st->wifi_status_lbl) gtk_label_set_text(GTK_LABEL(st->wifi_status_lbl), "Подключено");
+    }
+    g_clear_error(&error);
+    g_free(out);
+    g_free(err);
+    refresh_wifi(st);
+}
+
+static void wifi_connect_async(State *st, const char *ssid, const char *password) {
+    if (st->wifi_status_lbl) {
+        char *msg = g_strdup_printf("Подключение к %s…", ssid);
+        gtk_label_set_text(GTK_LABEL(st->wifi_status_lbl), msg);
+        g_free(msg);
+    }
+    GError *error = NULL;
+    GSubprocess *proc = NULL;
+    if (password && *password) {
+        proc = g_subprocess_new(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
+            &error, "nmcli", "dev", "wifi", "connect", ssid,
+            "password", password, NULL);
+    } else {
+        proc = g_subprocess_new(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
+            &error, "nmcli", "dev", "wifi", "connect", ssid, NULL);
+    }
+    if (!proc) {
+        if (st->wifi_status_lbl)
+            gtk_label_set_text(GTK_LABEL(st->wifi_status_lbl), "Ошибка запуска nmcli");
+        g_clear_error(&error);
+        return;
+    }
+    g_subprocess_communicate_utf8_async(proc, NULL, NULL,
+        on_wifi_connect_finished, st);
+    g_object_unref(proc);
+}
+
+static void on_modal_cancel(GtkButton *button, gpointer user_data);
+
+static void on_wifi_pwd_confirm(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    GtkWidget *win = GTK_WIDGET(user_data);
+    State *st = g_object_get_data(G_OBJECT(win), "state");
+    const char *ssid = g_object_get_data(G_OBJECT(win), "wifi-ssid");
+    GtkEditable *entry = g_object_get_data(G_OBJECT(win), "pwd-entry");
+    char *pwd = g_strdup(gtk_editable_get_text(entry));
+    char *ssid_copy = g_strdup(ssid);
+    gtk_window_destroy(GTK_WINDOW(win));
+    if (st && ssid_copy) wifi_connect_async(st, ssid_copy, pwd);
+    g_free(pwd);
+    g_free(ssid_copy);
+}
+
+static void on_wifi_pwd_activate(GtkEntry *entry, gpointer user_data) {
+    (void)entry;
+    on_wifi_pwd_confirm(NULL, user_data);
+}
+
+static gboolean wifi_has_saved_profile(const char *ssid) {
+    char *argv[] = { "nmcli", "-t", "-f", "NAME", "connection", "show", NULL };
+    char *out = run_command_capture(argv);
+    gboolean found = FALSE;
+    char **lines = g_strsplit(out ? out : "", "\n", -1);
+    for (guint i = 0; lines[i]; i++) {
+        if (g_strcmp0(lines[i], ssid) == 0) {
+            found = TRUE;
+            break;
+        }
+    }
+    g_strfreev(lines);
+    g_free(out);
+    return found;
+}
+
+static void on_wifi_disconnect_clicked(GtkButton *btn, gpointer user_data) {
+    State *st = user_data;
+    const char *ssid = g_object_get_data(G_OBJECT(btn), "wifi-ssid");
+    if (!ssid) return;
+    char *argv[] = { "nmcli", "connection", "down", "id", (char *)ssid, NULL };
+    char *ignored = run_command_capture(argv);
+    g_free(ignored);
+    refresh_wifi(st);
+}
+
+static void on_wifi_connect_clicked(GtkButton *btn, gpointer user_data) {
+    State *st = user_data;
+    const char *ssid = g_object_get_data(G_OBJECT(btn), "wifi-ssid");
+    gboolean open = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "wifi-open"));
+    if (!ssid || !*ssid) return;
+    if (open || wifi_has_saved_profile(ssid)) {
+        wifi_connect_async(st, ssid, NULL);
+        return;
+    }
+
+    GtkWidget *win = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(win), "Подключение к Wi-Fi");
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(st->win));
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(win), 400, -1);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+
+    char *hdr = g_strdup_printf("Пароль для сети «%s»", ssid);
+    GtkWidget *title = gtk_label_new(hdr);
+    g_free(hdr);
+    gtk_widget_add_css_class(title, "ps-card-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+
+    GtkWidget *pwd = gtk_password_entry_new();
+    gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(pwd), TRUE);
+    gtk_widget_add_css_class(pwd, "ps-entry");
+    g_object_set(pwd, "placeholder-text", "Введи пароль Wi-Fi", NULL);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    GtkWidget *cancel = gtk_button_new_with_label("Отмена");
+    gtk_widget_add_css_class(cancel, "ps-btn");
+    GtkWidget *ok = gtk_button_new_with_label("Подключиться");
+    gtk_widget_add_css_class(ok, "ps-btn-primary");
+    gtk_box_append(GTK_BOX(actions), cancel);
+    gtk_box_append(GTK_BOX(actions), ok);
+
+    gtk_box_append(GTK_BOX(box), title);
+    gtk_box_append(GTK_BOX(box), pwd);
+    gtk_box_append(GTK_BOX(box), actions);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+
+    g_object_set_data(G_OBJECT(win), "state", st);
+    g_object_set_data_full(G_OBJECT(win), "wifi-ssid", g_strdup(ssid), g_free);
+    g_object_set_data(G_OBJECT(win), "pwd-entry", pwd);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(on_modal_cancel), win);
+    g_signal_connect(ok, "clicked", G_CALLBACK(on_wifi_pwd_confirm), win);
+    g_signal_connect(pwd, "activate", G_CALLBACK(on_wifi_pwd_activate), win);
+    gtk_window_present(GTK_WINDOW(win));
+}
+
 static void wifi_list_finished(GObject *source, GAsyncResult *result,
     gpointer user_data) {
     State *st = user_data;
@@ -1443,12 +1594,24 @@ static void wifi_list_finished(GObject *source, GAsyncResult *result,
             continue;
         }
         gboolean active = (g_strcmp0(fields[0], "*") == 0);
-        const char *ssid = fields[1][0] ? fields[1] : "Скрытая сеть";
+        gboolean has_ssid = (fields[1][0] != '\0');
+        const char *ssid = has_ssid ? fields[1] : "Скрытая сеть";
         const char *signal = fields[2] ? fields[2] : "?";
-        const char *security = (fields[3] && fields[3][0]) ? fields[3] : "Открытая сеть";
+        gboolean is_open = !(fields[3] && fields[3][0]);
+        const char *security = !is_open ? fields[3] : "Открытая сеть";
         char *details = g_strdup_printf("Сигнал: %s%% · %s", signal, security);
-        gtk_box_append(GTK_BOX(st->wifi_list),
-            make_network_row(active ? "󰤨" : "󰤯", ssid, details, active));
+        GtkWidget *row = make_network_row(active ? "󰤨" : "󰤯", ssid, details, active);
+        if (has_ssid) {
+            GtkWidget *btn = gtk_button_new_with_label(active ? "Отключить" : "Подключиться");
+            gtk_widget_add_css_class(btn, active ? "ps-btn" : "ps-btn-primary");
+            gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
+            g_object_set_data_full(G_OBJECT(btn), "wifi-ssid", g_strdup(ssid), g_free);
+            g_object_set_data(G_OBJECT(btn), "wifi-open", GINT_TO_POINTER(is_open ? 1 : 0));
+            g_signal_connect(btn, "clicked",
+                G_CALLBACK(active ? on_wifi_disconnect_clicked : on_wifi_connect_clicked), st);
+            gtk_box_append(GTK_BOX(row), btn);
+        }
+        gtk_box_append(GTK_BOX(st->wifi_list), row);
         g_free(details);
         g_strfreev(fields);
         count++;

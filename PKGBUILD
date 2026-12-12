@@ -8,7 +8,6 @@ url='https://github.com/etern4llyfunny/plume'
 license=('GPL-3.0-or-later')
 depends=(
   'wayfire'
-  'plume-gtkdecor'
   'wlr-randr'
   'waybar'
   'mako'
@@ -16,7 +15,6 @@ depends=(
   'gtk4'
   'gtk4-layer-shell'
   'python'
-  'thunar'
   'swaylock'
   'swayidle'
   'pacman-contrib'
@@ -51,7 +49,4 @@ build() {
 package() {
   cd "${srcdir}/${pkgname}-${_tag#v}"
   make DESTDIR="${pkgdir}" PREFIX=/usr install
-  # The beta1 archive predates the desktop-entry fix in Makefile.
-  install -Dm644 share/applications/plume-settings.desktop \
-    "${pkgdir}/usr/share/applications/plume-settings.desktop"
 }

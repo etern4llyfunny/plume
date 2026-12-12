@@ -15,6 +15,9 @@ typedef struct {
     GtkWidget *status;
     AudioGroup *output;
     AudioGroup *input;
+    GtkWidget *bright_box;
+    GtkWidget *bright_scale;
+    GtkWidget *bright_value;
     gboolean updating;
 } State;
 
@@ -346,9 +349,49 @@ static AudioGroup *make_group(State *state, GtkWidget *parent,
     return group;
 }
 
+static void refresh_brightness(State *state) {
+    if (!state->bright_box) return;
+    const char *const argv[] = { "brightnessctl", "-m", NULL };
+    gboolean ok = FALSE;
+    char *out = pactl_capture(argv, &ok);
+    if (!ok || !out || !*out) {
+        gtk_widget_set_visible(state->bright_box, FALSE);
+        g_free(out);
+        return;
+    }
+    int pct = -1;
+    char **parts = g_strsplit(out, ",", -1);
+    if (parts[0] && parts[1] && parts[2] && parts[3]) pct = atoi(parts[3]);
+    g_strfreev(parts);
+    g_free(out);
+    if (pct < 0) {
+        gtk_widget_set_visible(state->bright_box, FALSE);
+        return;
+    }
+    state->updating = TRUE;
+    gtk_range_set_value(GTK_RANGE(state->bright_scale), CLAMP(pct, 1, 100));
+    char buf[16];
+    g_snprintf(buf, sizeof(buf), "%d%%", CLAMP(pct, 1, 100));
+    gtk_label_set_text(GTK_LABEL(state->bright_value), buf);
+    state->updating = FALSE;
+    gtk_widget_set_visible(state->bright_box, TRUE);
+}
+
+static void on_brightness_changed(GtkRange *range, gpointer user_data) {
+    State *state = user_data;
+    if (state->updating) return;
+    int val = (int)gtk_range_get_value(range);
+    char val_str[16];
+    g_snprintf(val_str, sizeof(val_str), "%d%%", val);
+    gtk_label_set_text(GTK_LABEL(state->bright_value), val_str);
+    const char *const argv[] = { "brightnessctl", "set", val_str, NULL };
+    pactl_run(argv);
+}
+
 static void refresh_audio(State *state) {
     refresh_group(state->output);
     refresh_group(state->input);
+    refresh_brightness(state);
     if (!state->output->items && !state->input->items)
         set_status(state, "Звуковая служба недоступна.");
     else set_status(state, NULL);
@@ -526,6 +569,27 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_refresh_clicked), state);
     state->output = make_group(state, card, FALSE);
     state->input = make_group(state, card, TRUE);
+
+    state->bright_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(state->bright_box, "audio-section");
+    GtkWidget *b_title = gtk_label_new("Яркость экрана");
+    gtk_widget_add_css_class(b_title, "audio-title");
+    gtk_label_set_xalign(GTK_LABEL(b_title), 0.0f);
+    GtkWidget *b_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    state->bright_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1, 100, 1);
+    gtk_widget_add_css_class(state->bright_scale, "audio-volume");
+    gtk_widget_set_hexpand(state->bright_scale, TRUE);
+    gtk_scale_set_draw_value(GTK_SCALE(state->bright_scale), FALSE);
+    g_signal_connect(state->bright_scale, "value-changed",
+        G_CALLBACK(on_brightness_changed), state);
+    state->bright_value = gtk_label_new("100%");
+    gtk_widget_add_css_class(state->bright_value, "audio-value");
+    gtk_label_set_xalign(GTK_LABEL(state->bright_value), 1.0f);
+    gtk_box_append(GTK_BOX(b_row), state->bright_scale);
+    gtk_box_append(GTK_BOX(b_row), state->bright_value);
+    gtk_box_append(GTK_BOX(state->bright_box), b_title);
+    gtk_box_append(GTK_BOX(state->bright_box), b_row);
+    gtk_box_append(GTK_BOX(card), state->bright_box);
     state->status = gtk_label_new(NULL);
     gtk_widget_add_css_class(state->status, "audio-status");
     gtk_label_set_xalign(GTK_LABEL(state->status), 0.0f);

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Системный монитор Plume
+Comment=Нагрузка процессора, памяти и процессы
+Exec=plume-monitor
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+Terminal=false

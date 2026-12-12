@@ -55,17 +55,21 @@ window#waybar {
 #tray > .needs-attention {
   -gtk-icon-effect: highlight;
 }
-#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power {
+#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power, #custom-kbd {
   padding: 0 10px;
   margin: 5px 2px;
   color: #cfd5df;
   border: 1px solid transparent;
   border-radius: 6px;
 }
-#pulseaudio:hover, #clock:hover, #network:hover, #battery:hover, #custom-settings:hover {
+#pulseaudio:hover, #clock:hover, #network:hover, #battery:hover, #custom-settings:hover, #custom-kbd:hover {
   background: #1c212b;
   border-color: #2b3342;
   color: #edf0f5;
+}
+#custom-kbd {
+  font-size: 13px;
+  font-weight: 600;
 }
 #pulseaudio.muted {
   color: #7c8798;

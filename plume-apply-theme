@@ -180,17 +180,24 @@ window#waybar {{
 #tray > .needs-attention {{
   -gtk-icon-effect: highlight;
 }}
-#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power {{
+#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power, #custom-kbd {{
   padding: 0 10px;
   margin: 5px 2px;
   color: {p['fg_dim']};
   border: 1px solid transparent;
   border-radius: 6px;
 }}
-#pulseaudio:hover, #clock:hover, #network:hover, #battery:hover, #custom-settings:hover {{
+#pulseaudio:hover, #clock:hover, #network:hover, #battery:hover, #custom-settings:hover, #custom-kbd:hover {{
   background: {p['bg_hover']};
   border-color: {p['border_strong']};
   color: {p['fg']};
+}}
+#custom-kbd {{
+  font-size: 13px;
+  font-weight: 600;
+}}
+#custom-kbd.caps {{
+  color: {p['accent']};
 }}
 #pulseaudio.muted {{
   color: {p['muted']};

@@ -13,13 +13,25 @@
 #include <wayfire/matcher.hpp>
 #include <wayfire/txn/transaction-manager.hpp>
 #include <wayfire/plugins/common/cairo-util.hpp>
+#include <wayfire/plugins/common/shared-core-data.hpp>
+#include <wayfire/plugins/ipc/ipc-method-repository.hpp>
+#include <wayfire/seat.hpp>
+#include <wayfire/util.hpp>
+extern "C" {
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_keyboard.h>
+}
 
 #include <linux/input-event-codes.h>
+#include <xkbcommon/xkbcommon.h>
 #include <cairo.h>
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -688,14 +700,105 @@ struct ViewDecoratorData : public wf::custom_data_t {
 
 static const std::string DATA_KEY = "plume-flat-decorator";
 
+static std::string short_layout_code(const std::string& name) {
+    std::string lower = name;
+    for (char& ch : lower) ch = (char)std::tolower((unsigned char)ch);
+    if (lower.find("english") != std::string::npos || lower == "us" || lower == "gb") return "EN";
+    if (lower.find("russian") != std::string::npos || lower == "ru") return "RU";
+    if (lower.find("ukrainian") != std::string::npos || lower == "ua" || lower == "uk") return "UK";
+    if (lower.find("german") != std::string::npos || lower == "de") return "DE";
+    if (lower.find("french") != std::string::npos || lower == "fr") return "FR";
+    if (lower.find("spanish") != std::string::npos || lower == "es") return "ES";
+    if (lower.find("italian") != std::string::npos || lower == "it") return "IT";
+    if (lower.find("polish") != std::string::npos || lower == "pl") return "PL";
+    if (lower.find("belarus") != std::string::npos || lower == "by") return "BE";
+    if (lower.find("kazakh") != std::string::npos || lower == "kz") return "KK";
+    std::string code;
+    for (char ch : name) {
+        if (std::isalpha((unsigned char)ch)) {
+            code.push_back((char)std::toupper((unsigned char)ch));
+            if (code.size() == 2) break;
+        }
+    }
+    return code.empty() ? "??" : code;
+}
+
 class PlumeDecorPlugin : public wf::plugin_interface_t {
     DecorOptions opts;
     wf::view_matcher_t ignore_views{"plumedecor/ignore_views"};
     wf::view_matcher_t forced_views{"plumedecor/forced_views"};
 
+    wf::shared_data::ref_ptr_t<wf::ipc::method_repository_t> ipc_repo;
+    wf::wl_timer<true> kbd_timer;
+    int last_kbd_group = -1;
+    int last_caps_state = -1;
+
     wf::signal::connection_t<wf::txn::new_transaction_signal> on_new_tx;
     wf::signal::connection_t<wf::view_decoration_state_updated_signal> on_deco_state;
     wf::signal::connection_t<wf::view_tiled_signal> on_view_tiled;
+
+    struct KbdInfo {
+        uint32_t group = 0;
+        uint32_t count = 1;
+        std::string name = "English (US)";
+        std::string code = "EN";
+        bool caps = false;
+    };
+
+    KbdInfo query_kbd_info() {
+        KbdInfo info;
+        xkb_state *state = wf::get_core().seat ? wf::get_core().seat->get_xkb_state() : nullptr;
+        wlr_keyboard *kbd = (wf::get_core().seat && wf::get_core().seat->seat)
+            ? wlr_seat_get_keyboard(wf::get_core().seat->seat) : nullptr;
+        xkb_keymap *keymap = kbd ? kbd->keymap : (state ? xkb_state_get_keymap(state) : nullptr);
+        if (keymap) {
+            info.count = std::max<uint32_t>(1, xkb_keymap_num_layouts(keymap));
+            if (state) {
+                info.group = xkb_state_serialize_layout(state, XKB_STATE_LAYOUT_EFFECTIVE);
+                info.caps = xkb_state_led_name_is_active(state, XKB_LED_NAME_CAPS) > 0;
+            } else if (kbd) {
+                info.group = kbd->modifiers.group;
+            }
+            if (info.group >= info.count) info.group = 0;
+            const char *lname = xkb_keymap_layout_get_name(keymap, info.group);
+            if (lname && *lname) {
+                info.name = lname;
+                info.code = short_layout_code(info.name);
+            }
+        }
+        return info;
+    }
+
+    void sync_kbd_runtime_and_signal(bool trigger_caps_osd) {
+        KbdInfo info = query_kbd_info();
+        const bool group_changed = ((int)info.group != last_kbd_group);
+        const bool caps_changed = ((int)info.caps != last_caps_state);
+        if (!group_changed && !caps_changed) return;
+
+        if (group_changed) {
+            last_kbd_group = (int)info.group;
+            const char *rt = std::getenv("PLUME_RUNTIME");
+            if (rt && *rt) {
+                std::ofstream out(std::string(rt) + "/kbd_layout.json", std::ios::trunc);
+                if (out) {
+                    out << "{\"group\":" << info.group
+                        << ",\"count\":" << info.count
+                        << ",\"code\":\"" << info.code << "\""
+                        << ",\"name\":\"" << info.name << "\""
+                        << ",\"caps\":" << (info.caps ? "true" : "false") << "}\n";
+                }
+            }
+            std::system("pkill -RTMIN+9 -x waybar >/dev/null 2>&1");
+        }
+        if (caps_changed) {
+            bool first_init = (last_caps_state == -1);
+            last_caps_state = (int)info.caps;
+            if (!first_init && trigger_caps_osd) {
+                std::string cmd = std::string("plume-osd caps ") + (info.caps ? "on" : "off") + " >/dev/null 2>&1 &";
+                std::system(cmd.c_str());
+            }
+        }
+    }
 
     bool wants_decoration(wayfire_toplevel_view view) {
         if (ignore_views.matches(view)) return false;
@@ -812,9 +915,54 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
                 update_view_decoration(tv);
             }
         }
+
+        ipc_repo->register_method("plume/get-keyboard", [this] (wf::json_t) {
+            KbdInfo info = query_kbd_info();
+            wf::json_t res;
+            res["group"] = (int)info.group;
+            res["count"] = (int)info.count;
+            res["code"] = info.code;
+            res["name"] = info.name;
+            res["caps"] = info.caps;
+            return res;
+        });
+
+        ipc_repo->register_method("plume/next-layout", [this] (wf::json_t) {
+            wlr_keyboard *kbd = (wf::get_core().seat && wf::get_core().seat->seat)
+                ? wlr_seat_get_keyboard(wf::get_core().seat->seat) : nullptr;
+            if (kbd && kbd->keymap) {
+                uint32_t count = std::max<uint32_t>(1, xkb_keymap_num_layouts(kbd->keymap));
+                uint32_t next = (kbd->modifiers.group + 1) % count;
+                kbd->modifiers.group = next;
+                if (kbd->xkb_state) {
+                    xkb_state_update_mask(kbd->xkb_state,
+                        kbd->modifiers.depressed,
+                        kbd->modifiers.latched,
+                        kbd->modifiers.locked,
+                        0, 0, next);
+                }
+                wlr_seat_keyboard_notify_modifiers(wf::get_core().seat->seat, &kbd->modifiers);
+            }
+            sync_kbd_runtime_and_signal(false);
+            KbdInfo info = query_kbd_info();
+            wf::json_t res;
+            res["group"] = (int)info.group;
+            res["code"] = info.code;
+            res["name"] = info.name;
+            return res;
+        });
+
+        sync_kbd_runtime_and_signal(false);
+        kbd_timer.set_timeout(200, [this] () {
+            sync_kbd_runtime_and_signal(true);
+            return true;
+        });
     }
 
     void fini() override {
+        kbd_timer.disconnect();
+        ipc_repo->unregister_method("plume/get-keyboard");
+        ipc_repo->unregister_method("plume/next-layout");
         for (auto& v : wf::get_core().get_all_views()) {
             auto tv = wf::toplevel_cast(v);
             if (!tv || !tv->toplevel()) continue;

@@ -1,2 +1,80 @@
 #!/bin/sh
-exec swaylock -f   -c 13161c   --indicator-idle-visible   --indicator-radius 58   --indicator-thickness 5   --show-failed-attempts   --inside-color 171a21   --inside-clear-color 1c212b   --inside-ver-color 171a21   --inside-wrong-color 2a1b1e   --ring-color 2f7fe6   --ring-clear-color 5aa0f5   --ring-ver-color 2f7fe6   --ring-wrong-color e04f3e   --key-hl-color 5aa0f5   --bs-hl-color e04f3e   --text-color edf0f5   --text-clear-color edf0f5   --text-ver-color edf0f5   --text-wrong-color edf0f5   --line-color 00000000   --separator-color 00000000
+ROOT="${PLUME_ROOT:-/usr/share/plume}"
+THEME_FILE="$HOME/.config/plume/theme.ini"
+WALL_FILE="$HOME/.config/plume/wallpaper"
+
+MODE="dark"
+ACCENT="2f7fe6"
+if [ -f "$THEME_FILE" ]; then
+  M="$(sed -n 's/^mode=//p' "$THEME_FILE" | tail -n 1 | tr -d ' ')"
+  [ "$M" = "light" ] && MODE="light"
+  A="$(sed -n 's/^accent=#//p' "$THEME_FILE" | tail -n 1 | tr -d ' ')"
+  if [ "${#A}" = "6" ]; then
+    ACCENT="$A"
+  fi
+fi
+
+WALL=""
+[ -f "$WALL_FILE" ] && WALL="$(cat "$WALL_FILE" 2>/dev/null || true)"
+if [ -z "$WALL" ] || [ ! -f "$WALL" ]; then
+  if [ "$MODE" = "light" ]; then
+    WALL="$ROOT/assets/wallpaper-light.png"
+  else
+    WALL="$ROOT/assets/wallpaper.png"
+  fi
+fi
+
+if [ "$MODE" = "light" ]; then
+  BG="e8ecf3"
+  INSIDE="f3f5f9e6"
+  INSIDE_CLEAR="dce2ece6"
+  INSIDE_WRONG="f8d8d5e6"
+  TEXT="171c26"
+  LAYOUT_BG="f3f5f9e6"
+  LAYOUT_BORDER="cdd5e2"
+else
+  BG="13161c"
+  INSIDE="171a21e6"
+  INSIDE_CLEAR="1c212be6"
+  INSIDE_WRONG="2a1b1ee6"
+  TEXT="edf0f5"
+  LAYOUT_BG="171a21e6"
+  LAYOUT_BORDER="2b3342"
+fi
+
+set -- swaylock -f -c "$BG" \
+  --indicator-idle-visible \
+  --indicator-radius 58 \
+  --indicator-thickness 5 \
+  --show-failed-attempts \
+  --show-keyboard-layout \
+  --indicator-caps-lock \
+  --font "Onest" \
+  --inside-color "$INSIDE" \
+  --inside-clear-color "$INSIDE_CLEAR" \
+  --inside-ver-color "$INSIDE" \
+  --inside-wrong-color "$INSIDE_WRONG" \
+  --inside-caps-lock-color "$INSIDE" \
+  --ring-color "$ACCENT" \
+  --ring-clear-color "$ACCENT" \
+  --ring-ver-color "$ACCENT" \
+  --ring-wrong-color e04f3e \
+  --ring-caps-lock-color "$ACCENT" \
+  --key-hl-color "$ACCENT" \
+  --bs-hl-color e04f3e \
+  --text-color "$TEXT" \
+  --text-clear-color "$TEXT" \
+  --text-ver-color "$TEXT" \
+  --text-wrong-color "$TEXT" \
+  --text-caps-lock-color "$TEXT" \
+  --layout-bg-color "$LAYOUT_BG" \
+  --layout-border-color "$LAYOUT_BORDER" \
+  --layout-text-color "$TEXT" \
+  --line-color 00000000 \
+  --separator-color 00000000
+
+if [ -n "$WALL" ] && [ -f "$WALL" ]; then
+  set -- "$@" -i "$WALL" -s fill
+fi
+
+exec "$@"

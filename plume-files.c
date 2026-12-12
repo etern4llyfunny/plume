@@ -1,6 +1,7 @@
 #include <gtk/gtk.h>
 #include <gio/gio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 typedef struct FileApp FileApp;
 typedef struct FileTab FileTab;
@@ -84,6 +85,7 @@ struct FileApp {
     gboolean clipboard_cut;
     guint active_jobs;
     GVolumeMonitor *volumes;
+    GHashTable *thumb_cache;
     gboolean actions_ready;
     ViewMode default_view_mode;
     SortMode default_sort_mode;
@@ -350,13 +352,57 @@ static void list_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gtk_list_item_set_child(item, row);
 }
 
+static void bind_file_icon(FileTab *tab, GtkImage *image, GFileInfo *info, int px) {
+    const char *ctype = g_file_info_get_content_type(info);
+    if (tab && tab->location && ctype && g_str_has_prefix(ctype, "image/") &&
+        !is_directory(info) && g_file_info_get_size(info) <= 25 * 1024 * 1024) {
+        GFile *child = g_file_get_child(tab->location, g_file_info_get_name(info));
+        char *path = g_file_get_path(child);
+        g_object_unref(child);
+        if (path) {
+            GdkTexture *tex = tab->app->thumb_cache
+                ? g_hash_table_lookup(tab->app->thumb_cache, path) : NULL;
+            if (!tex) {
+                GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(
+                    path, px > 40 ? px : 64, px > 40 ? px : 64, TRUE, NULL);
+                if (pb) {
+                    gboolean has_alpha = gdk_pixbuf_get_has_alpha(pb);
+                    GBytes *bytes = g_bytes_new(gdk_pixbuf_get_pixels(pb),
+                        (gsize)gdk_pixbuf_get_height(pb) * gdk_pixbuf_get_rowstride(pb));
+                    tex = gdk_memory_texture_new(
+                        gdk_pixbuf_get_width(pb),
+                        gdk_pixbuf_get_height(pb),
+                        has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8,
+                        bytes,
+                        (gsize)gdk_pixbuf_get_rowstride(pb));
+                    g_bytes_unref(bytes);
+                    g_object_unref(pb);
+                    if (tex && tab->app->thumb_cache) {
+                        g_hash_table_insert(tab->app->thumb_cache,
+                            g_strdup(path), g_object_ref(tex));
+                    }
+                }
+            } else {
+                g_object_ref(tex);
+            }
+            g_free(path);
+            if (tex) {
+                gtk_image_set_from_paintable(image, GDK_PAINTABLE(tex));
+                g_object_unref(tex);
+                return;
+            }
+        }
+    }
+    gtk_image_set_from_gicon(image, g_file_info_get_icon(info));
+}
+
 static void list_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
     gpointer user_data) {
-    (void)factory; (void)user_data;
+    (void)factory;
+    FileTab *tab = user_data;
     GtkWidget *row = gtk_list_item_get_child(item);
     GFileInfo *info = gtk_list_item_get_item(item);
-    gtk_image_set_from_gicon(GTK_IMAGE(g_object_get_data(G_OBJECT(row), "icon")),
-        g_file_info_get_icon(info));
+    bind_file_icon(tab, GTK_IMAGE(g_object_get_data(G_OBJECT(row), "icon")), info, 24);
     gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(row), "name")),
         g_file_info_get_display_name(info));
     char *size = is_directory(info) ? g_strdup("—") :
@@ -398,11 +444,12 @@ static void grid_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
 
 static void grid_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
     gpointer user_data) {
-    (void)factory; (void)user_data;
+    (void)factory;
+    FileTab *tab = user_data;
     GtkWidget *box = gtk_list_item_get_child(item);
     GFileInfo *info = gtk_list_item_get_item(item);
-    gtk_image_set_from_gicon(GTK_IMAGE(g_object_get_data(G_OBJECT(box), "icon")),
-        g_file_info_get_icon(info));
+    int px = (tab && tab->app) ? tab->app->icon_size : 48;
+    bind_file_icon(tab, GTK_IMAGE(g_object_get_data(G_OBJECT(box), "icon")), info, px);
     gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(box), "name")),
         g_file_info_get_display_name(info));
 }
@@ -1096,7 +1143,8 @@ static gboolean archive_files(FileJob *job, GError **error) {
             "Архивы можно создавать только в локальной папке.");
         return FALSE;
     }
-    GFile *base = g_file_get_child(job->destination, "Архив.zip");
+    const char *archive_name = (job->name && *job->name) ? job->name : "Архив.zip";
+    GFile *base = g_file_get_child(job->destination, archive_name);
     GFile *archive = unique_destination(job->destination, base);
     if (!archive) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
@@ -1611,6 +1659,73 @@ static void ask_name(FileApp *app, JobKind kind) {
     g_free(initial);
 }
 
+static void count_dir_size_recursive(GFile *dir, guint64 *total_size,
+    guint *file_count, guint *dir_count, guint depth) {
+    if (depth > 16) return;
+    GFileEnumerator *en = g_file_enumerate_children(dir,
+        "standard::name,standard::type,standard::size",
+        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    if (!en) return;
+    GFileInfo *ci;
+    while ((ci = g_file_enumerator_next_file(en, NULL, NULL)) != NULL) {
+        if (g_file_info_get_file_type(ci) == G_FILE_TYPE_DIRECTORY) {
+            (*dir_count)++;
+            GFile *sub = g_file_get_child(dir, g_file_info_get_name(ci));
+            count_dir_size_recursive(sub, total_size, file_count, dir_count, depth + 1);
+            g_object_unref(sub);
+        } else {
+            (*file_count)++;
+            *total_size += (guint64)g_file_info_get_size(ci);
+        }
+        g_object_unref(ci);
+    }
+    g_object_unref(en);
+}
+
+static void format_unix_mode(guint32 mode, char out[11]) {
+    const char *rwx = "rwx";
+    out[0] = S_ISDIR(mode) ? 'd' : (S_ISLNK(mode) ? 'l' : '-');
+    for (int i = 0; i < 9; i++) {
+        out[1 + i] = (mode & (1u << (8 - i))) ? rwx[i % 3] : '-';
+    }
+    out[10] = '\0';
+}
+
+static void on_prop_exec_toggled(GtkCheckButton *cb, gpointer user_data) {
+    const char *path = user_data;
+    if (!path) return;
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    mode_t mode = st.st_mode & 07777;
+    if (gtk_check_button_get_active(cb)) mode |= 0111;
+    else mode &= ~((mode_t)0111);
+    chmod(path, mode);
+    GtkWidget *lbl = g_object_get_data(G_OBJECT(cb), "perm-label");
+    if (lbl) {
+        char perms[11];
+        format_unix_mode((guint32)mode, perms);
+        char *txt = g_strdup_printf("%s (%04o)", perms, (unsigned)(mode & 0777));
+        gtk_label_set_text(GTK_LABEL(lbl), txt);
+        g_free(txt);
+    }
+}
+
+static GtkWidget *make_prop_row(const char *key, const char *val) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *k = gtk_label_new(key);
+    gtk_label_set_xalign(GTK_LABEL(k), 0.0f);
+    gtk_widget_set_size_request(k, 110, -1);
+    gtk_widget_set_opacity(k, 0.72);
+    GtkWidget *v = gtk_label_new(val);
+    gtk_label_set_xalign(GTK_LABEL(v), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(v), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(v), TRUE);
+    gtk_widget_set_hexpand(v, TRUE);
+    gtk_box_append(GTK_BOX(row), k);
+    gtk_box_append(GTK_BOX(row), v);
+    return row;
+}
+
 static void show_properties(FileApp *app) {
     if (!app->active) return;
     GPtrArray *files = selected_files(app->active);
@@ -1619,8 +1734,20 @@ static void show_properties(FileApp *app) {
         return;
     }
     if (files->len > 1) {
-        char *message = g_strdup_printf("Выбрано файлов: %u", files->len);
+        guint64 sum = 0;
+        for (guint i = 0; i < files->len; i++) {
+            GFileInfo *fi = g_file_query_info(g_ptr_array_index(files, i),
+                "standard::size", G_FILE_QUERY_INFO_NONE, NULL, NULL);
+            if (fi) {
+                sum += (guint64)g_file_info_get_size(fi);
+                g_object_unref(fi);
+            }
+        }
+        char *sz = g_format_size(sum);
+        char *message = g_strdup_printf("Выбрано объектов: %u\nСуммарный размер файлов: %s",
+            files->len, sz);
         show_message(app, message);
+        g_free(sz);
         g_free(message);
         g_ptr_array_unref(files);
         return;
@@ -1628,7 +1755,7 @@ static void show_properties(FileApp *app) {
     GFile *file = g_ptr_array_index(files, 0);
     GError *error = NULL;
     GFileInfo *info = g_file_query_info(file,
-        "standard::display-name,standard::content-type,standard::size,time::modified",
+        "standard::display-name,standard::content-type,standard::size,standard::type,time::modified,unix::mode,standard::icon",
         G_FILE_QUERY_INFO_NONE, NULL, &error);
     if (!info) {
         show_message(app, error->message);
@@ -1636,19 +1763,101 @@ static void show_properties(FileApp *app) {
         g_ptr_array_unref(files);
         return;
     }
+
     char *path = g_file_get_parse_name(file);
-    char *size = g_format_size(g_file_info_get_size(info));
+    char *local_path = g_file_get_path(file);
+    gboolean is_dir = (g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY);
+    char *size_str = NULL;
+    if (is_dir) {
+        guint64 total = 0;
+        guint fc = 0, dc = 0;
+        count_dir_size_recursive(file, &total, &fc, &dc, 0);
+        char *fmt = g_format_size(total);
+        size_str = g_strdup_printf("%s (%u файлов, %u папок)", fmt, fc, dc);
+        g_free(fmt);
+    } else {
+        size_str = g_format_size(g_file_info_get_size(info));
+    }
+
     char *modified = format_modified(info);
-    char *type = g_content_type_get_description(
-        g_file_info_get_content_type(info) ?
-        g_file_info_get_content_type(info) : "application/octet-stream");
-    char *message = g_strdup_printf("%s\n\nТип: %s\nРазмер: %s\nИзменён: %s\nПуть: %s",
-        g_file_info_get_display_name(info), type, size, modified, path);
-    show_message(app, message);
-    g_free(message);
+    const char *ctype = g_file_info_get_content_type(info);
+    char *type = g_content_type_get_description(ctype ? ctype : "application/octet-stream");
+    guint32 umode = g_file_info_has_attribute(info, "unix::mode")
+        ? g_file_info_get_attribute_uint32(info, "unix::mode") : 0;
+    char perms[11];
+    format_unix_mode(umode, perms);
+    char *perm_str = g_strdup_printf("%s (%04o)", perms, (unsigned)(umode & 0777));
+
+    GtkWidget *win = gtk_window_new();
+    gtk_widget_add_css_class(win, "pf-dialog");
+    gtk_window_set_title(GTK_WINDOW(win), "Свойства");
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(app->window));
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(win), 460, -1);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_top(box, 18);
+    gtk_widget_set_margin_bottom(box, 18);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_widget_set_margin_end(box, 18);
+
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GIcon *gico = g_file_info_get_icon(info);
+    GtkWidget *ico = gico ? gtk_image_new_from_gicon(gico)
+                          : gtk_image_new_from_icon_name("text-x-generic");
+    gtk_image_set_pixel_size(GTK_IMAGE(ico), 40);
+    GtkWidget *name_lbl = gtk_label_new(g_file_info_get_display_name(info));
+    gtk_label_set_xalign(GTK_LABEL(name_lbl), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(name_lbl), TRUE);
+    gtk_widget_set_hexpand(name_lbl, TRUE);
+    gtk_box_append(GTK_BOX(head), ico);
+    gtk_box_append(GTK_BOX(head), name_lbl);
+    gtk_box_append(GTK_BOX(box), head);
+
+    gtk_box_append(GTK_BOX(box), make_prop_row("Тип:", type));
+    gtk_box_append(GTK_BOX(box), make_prop_row("Размер:", size_str));
+    gtk_box_append(GTK_BOX(box), make_prop_row("Изменён:", modified));
+
+    GtkWidget *perm_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *pk = gtk_label_new("Права:");
+    gtk_label_set_xalign(GTK_LABEL(pk), 0.0f);
+    gtk_widget_set_size_request(pk, 110, -1);
+    gtk_widget_set_opacity(pk, 0.72);
+    GtkWidget *pv = gtk_label_new(perm_str);
+    gtk_label_set_xalign(GTK_LABEL(pv), 0.0f);
+    gtk_box_append(GTK_BOX(perm_row), pk);
+    gtk_box_append(GTK_BOX(perm_row), pv);
+    gtk_box_append(GTK_BOX(box), perm_row);
+
+    gtk_box_append(GTK_BOX(box), make_prop_row("Путь:", path));
+
+    if (!is_dir && local_path) {
+        GtkWidget *exec_cb = gtk_check_button_new_with_label(
+            "Разрешить запуск как программы");
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(exec_cb), (umode & 0111) != 0);
+        g_object_set_data(G_OBJECT(exec_cb), "perm-label", pv);
+        g_object_set_data_full(G_OBJECT(exec_cb), "local-path",
+            g_strdup(local_path), g_free);
+        g_signal_connect(exec_cb, "toggled",
+            G_CALLBACK(on_prop_exec_toggled),
+            g_object_get_data(G_OBJECT(exec_cb), "local-path"));
+        gtk_box_append(GTK_BOX(box), exec_cb);
+    }
+
+    GtkWidget *close_btn = gtk_button_new_with_label("Закрыть");
+    gtk_widget_set_halign(close_btn, GTK_ALIGN_END);
+    g_signal_connect_swapped(close_btn, "clicked",
+        G_CALLBACK(gtk_window_destroy), win);
+    gtk_box_append(GTK_BOX(box), close_btn);
+
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    gtk_window_present(GTK_WINDOW(win));
+
+    g_free(perm_str);
     g_free(type);
     g_free(modified);
-    g_free(size);
+    g_free(size_str);
+    g_free(local_path);
     g_free(path);
     g_object_unref(info);
     g_ptr_array_unref(files);
@@ -1657,12 +1866,15 @@ static void show_properties(FileApp *app) {
 typedef struct {
     FileApp *app;
     GtkWidget *window;
+    GtkWidget *set_default;
+    char *content_type;
     GFile *file;
 } OpenWithRequest;
 
 static void on_open_with_destroy(GtkWidget *window, gpointer user_data) {
     (void)window;
     OpenWithRequest *request = user_data;
+    g_free(request->content_type);
     g_object_unref(request->file);
     g_free(request);
 }
@@ -1670,6 +1882,10 @@ static void on_open_with_destroy(GtkWidget *window, gpointer user_data) {
 static void on_open_with_clicked(GtkButton *button, gpointer user_data) {
     OpenWithRequest *request = user_data;
     GAppInfo *info = g_object_get_data(G_OBJECT(button), "app-info");
+    if (request->set_default && request->content_type &&
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(request->set_default))) {
+        g_app_info_set_as_default_for_type(info, request->content_type, NULL);
+    }
     GList files = { request->file, NULL, NULL };
     GError *error = NULL;
     if (!g_app_info_launch(info, &files, NULL, &error)) {
@@ -1700,32 +1916,31 @@ static void show_open_with(FileApp *app) {
     }
     const char *content_type = g_file_info_get_content_type(file_info);
     GList *apps = content_type ? g_app_info_get_all_for_type(content_type) : NULL;
-    g_object_unref(file_info);
-    if (!apps) {
-        show_message(app, "Для этого файла нет подходящих приложений.");
-        g_ptr_array_unref(files);
-        return;
-    }
+    if (!apps) apps = g_app_info_get_all();
     OpenWithRequest *request = g_new0(OpenWithRequest, 1);
     request->app = app;
     request->file = g_object_ref(file);
+    request->content_type = g_strdup(content_type);
+    g_object_unref(file_info);
     request->window = gtk_window_new();
     gtk_widget_add_css_class(request->window, "pf-dialog");
     gtk_window_set_title(GTK_WINDOW(request->window), "Открыть с помощью");
     gtk_window_set_transient_for(GTK_WINDOW(request->window), GTK_WINDOW(app->window));
     gtk_window_set_modal(GTK_WINDOW(request->window), TRUE);
-    gtk_window_set_default_size(GTK_WINDOW(request->window), 420, 360);
+    gtk_window_set_default_size(GTK_WINDOW(request->window), 420, 400);
     g_signal_connect(request->window, "destroy", G_CALLBACK(on_open_with_destroy), request);
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_top(outer, 12);
+    gtk_widget_set_margin_bottom(outer, 12);
+    gtk_widget_set_margin_start(outer, 12);
+    gtk_widget_set_margin_end(outer, 12);
     GtkWidget *scroll = gtk_scrolled_window_new();
-    gtk_window_set_child(GTK_WINDOW(request->window), scroll);
+    gtk_widget_set_vexpand(scroll, TRUE);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-    gtk_widget_set_margin_top(box, 12);
-    gtk_widget_set_margin_bottom(box, 12);
-    gtk_widget_set_margin_start(box, 12);
-    gtk_widget_set_margin_end(box, 12);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
     for (GList *item = apps; item; item = item->next) {
         GAppInfo *info = G_APP_INFO(item->data);
+        if (!g_app_info_should_show(info)) continue;
         GtkWidget *button = gtk_button_new();
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
         GIcon *icon = g_app_info_get_icon(info);
@@ -1741,6 +1956,11 @@ static void show_open_with(FileApp *app) {
         g_signal_connect(button, "clicked", G_CALLBACK(on_open_with_clicked), request);
         gtk_box_append(GTK_BOX(box), button);
     }
+    request->set_default = gtk_check_button_new_with_label(
+        "Всегда открывать такие файлы выбранной программой");
+    gtk_box_append(GTK_BOX(outer), scroll);
+    gtk_box_append(GTK_BOX(outer), request->set_default);
+    gtk_window_set_child(GTK_WINDOW(request->window), outer);
     g_list_free_full(apps, g_object_unref);
     g_ptr_array_unref(files);
     gtk_window_present(GTK_WINDOW(request->window));
@@ -1764,7 +1984,7 @@ static void duplicate_selected(FileApp *app) {
     start_job(app, JOB_COPY, files, app->active->location, NULL);
 }
 
-static void archive_selected(FileApp *app, gboolean extract) {
+static void archive_selected(FileApp *app, gboolean extract, const char *name) {
     if (!app->active) return;
     GPtrArray *files = selected_files(app->active);
     if (!files->len) {
@@ -1773,7 +1993,7 @@ static void archive_selected(FileApp *app, gboolean extract) {
         return;
     }
     start_job(app, extract ? JOB_EXTRACT : JOB_ARCHIVE, files,
-        app->active->location, NULL);
+        app->active->location, name);
 }
 
 static void show_path_entry(FileApp *app) {
@@ -2140,8 +2360,9 @@ static void on_action(GSimpleAction *action, GVariant *parameter, gpointer user_
     else if (g_str_equal(name, "cut")) copy_selection(app, TRUE);
     else if (g_str_equal(name, "paste")) paste_files(app);
     else if (g_str_equal(name, "duplicate")) duplicate_selected(app);
-    else if (g_str_equal(name, "archive")) archive_selected(app, FALSE);
-    else if (g_str_equal(name, "extract")) archive_selected(app, TRUE);
+    else if (g_str_equal(name, "archive")) archive_selected(app, FALSE, "Архив.zip");
+    else if (g_str_equal(name, "archive-tar")) archive_selected(app, FALSE, "Архив.tar.gz");
+    else if (g_str_equal(name, "extract")) archive_selected(app, TRUE, NULL);
     else if (g_str_equal(name, "trash")) delete_selection(app, FALSE);
     else if (g_str_equal(name, "delete")) delete_selection(app, TRUE);
     else if (g_str_equal(name, "restore")) restore_selection(app);
@@ -2191,6 +2412,7 @@ static const GActionEntry actions[] = {
     { .name = "paste", .activate = on_action },
     { .name = "duplicate", .activate = on_action },
     { .name = "archive", .activate = on_action },
+    { .name = "archive-tar", .activate = on_action },
     { .name = "extract", .activate = on_action },
     { .name = "trash", .activate = on_action },
     { .name = "delete", .activate = on_action },
@@ -2254,7 +2476,8 @@ static GMenuModel *create_menu(void) {
     g_menu_append(section, "Вырезать", "app.cut");
     g_menu_append(section, "Вставить", "app.paste");
     g_menu_append(section, "Создать копию", "app.duplicate");
-    g_menu_append(section, "Создать ZIP-архив", "app.archive");
+    g_menu_append(section, "Запаковать в .zip", "app.archive");
+    g_menu_append(section, "Запаковать в .tar.gz", "app.archive-tar");
     g_menu_append(section, "Распаковать сюда", "app.extract");
     g_menu_append(section, "В корзину", "app.trash");
     g_menu_append(section, "Удалить навсегда", "app.delete");
@@ -2678,6 +2901,7 @@ static void on_window_destroy(GtkWidget *window, gpointer user_data) {
         g_signal_handlers_disconnect_by_data(app->volumes, app);
         g_clear_object(&app->volumes);
     }
+    g_clear_pointer(&app->thumb_cache, g_hash_table_unref);
 }
 
 static void on_window_minimize(GtkButton *button, gpointer user_data) {
@@ -2705,6 +2929,7 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     }
     app->application = application;
     app->tabs = g_ptr_array_new();
+    app->thumb_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     load_view_settings(app);
     apply_theme_css(app);
     watch_theme(app);

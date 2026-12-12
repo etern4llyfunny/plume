@@ -4,6 +4,15 @@ plume-power
 plume-settings
 plume-audio
 plume-files
+plume-net
+plume-calendar
+plume-osd
+plume-desktop
+plume-image
+plume-text
+plume-monitor
+plume-screenshot-ui
+plume-clip
 libplumedecor.so
 
 # Артефакты сборки пакета
