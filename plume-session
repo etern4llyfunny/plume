@@ -32,6 +32,9 @@ cleanup() {
     done < "$RT_DIR/pids"
   fi
   rm -rf "$RT_DIR"
+  if [ -n "${PLUME_NESTED_CFG:-}" ] && [ -d "$PLUME_NESTED_CFG" ]; then
+    rm -rf "$PLUME_NESTED_CFG"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -114,6 +117,33 @@ ACCESS_LARGE_TEXT="$(read_plume_pref "$ACCESS_CFG" large_text false)"
 ACCESS_REDUCE_MOTION="$(read_plume_pref "$ACCESS_CFG" reduce_motion false)"
 ACCESS_CURSOR_SIZE="$(read_plume_pref "$ACCESS_CFG" cursor_size 24)"
 set_input_option cursor_size "$ACCESS_CURSOR_SIZE"
+
+has_cursor_theme() {
+  theme="$1"
+  [ -n "$theme" ] || return 1
+  for base in "$HOME/.local/share/icons" "$HOME/.icons" "/usr/local/share/icons" "/usr/share/icons"; do
+    if [ -d "$base/$theme/cursors" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+CURSOR_THEME="${XCURSOR_THEME:-}"
+if ! has_cursor_theme "$CURSOR_THEME"; then
+  if has_cursor_theme "Adwaita"; then
+    CURSOR_THEME="Adwaita"
+  else
+    CURSOR_THEME="default"
+  fi
+fi
+export XCURSOR_THEME="$CURSOR_THEME"
+export XCURSOR_SIZE="$ACCESS_CURSOR_SIZE"
+set_input_option cursor_theme "$CURSOR_THEME"
+
+if [ "$PLUME_NESTED" = "1" ] || [ -d /sys/module/nvidia_drm ]; then
+  export WLR_NO_HARDWARE_CURSORS="${WLR_NO_HARDWARE_CURSORS:-1}"
+fi
 if [ "$ACCESS_REDUCE_MOTION" = "true" ]; then
   sed -i -E \
     -e 's|^duration[[:space:]]*=.*$|duration = 0ms linear|' \
@@ -156,7 +186,13 @@ if command -v gsettings >/dev/null 2>&1 &&
   fi
 fi
 export GTK_THEME="Plume"
-export GSK_RENDERER="gl"
+if [ -z "${GSK_RENDERER:-}" ]; then
+  if [ "$PLUME_NESTED" = "1" ]; then
+    export GSK_RENDERER="cairo"
+  else
+    export GSK_RENDERER="gl"
+  fi
+fi
 unset GDMSESSION GNOME_DESKTOP_SESSION_ID
 
 plume-apply-theme --no-reload

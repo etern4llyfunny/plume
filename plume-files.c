@@ -59,6 +59,8 @@ struct FileTab {
 struct FileApp {
     GtkApplication *application;
     GtkWidget *window;
+    GtkWidget *header;
+    GtkWidget *toolbar;
     GtkWidget *tabs_box;
     GtkWidget *pages;
     GtkWidget *breadcrumbs;
@@ -72,6 +74,9 @@ struct FileApp {
     GtkWidget *list_button;
     GtkWidget *grid_button;
     GtkWidget *sidebar;
+    GtkCssProvider *css_provider;
+    GFileMonitor *theme_monitor;
+    guint theme_timer;
     GPtrArray *tabs;
     FileTab *active;
     GPtrArray *clipboard_files;
@@ -111,6 +116,24 @@ static GPtrArray *selected_files(FileTab *tab);
 static void save_view_settings(FileApp *app);
 static void update_view_actions(FileApp *app);
 static void set_view_mode(FileApp *app, ViewMode mode);
+static void update_sidebar_active(FileApp *app);
+static void queue_window_redraw(FileApp *app);
+
+static char *display_title_for_file(GFile *file) {
+    if (!file) return g_strdup("Файлы");
+    GFile *parent = g_file_get_parent(file);
+    if (!parent) {
+        if (g_file_has_uri_scheme(file, "trash")) return g_strdup("Корзина");
+        if (g_file_has_uri_scheme(file, "network")) return g_strdup("Сеть");
+    }
+    g_clear_object(&parent);
+    char *name = g_file_get_basename(file);
+    if (!name || !*name) {
+        g_free(name);
+        return g_strdup("/");
+    }
+    return name;
+}
 
 static const char *view_mode_name(ViewMode mode) {
     return mode == VIEW_ICONS ? "icons" : mode == VIEW_COMPACT ? "compact" : "list";
@@ -499,7 +522,10 @@ static void on_items_changed(GListModel *model, guint position, guint removed,
     guint added, gpointer user_data) {
     (void)model; (void)position; (void)removed; (void)added;
     FileTab *tab = user_data;
-    if (tab->app->active == tab) update_status(tab->app);
+    if (tab->app->active == tab) {
+        update_status(tab->app);
+        if (tab->page) gtk_widget_queue_draw(tab->page);
+    }
 }
 
 static void on_selection_changed(GtkSelectionModel *model, guint position,
@@ -512,7 +538,10 @@ static void on_selection_changed(GtkSelectionModel *model, guint position,
 static void on_loading_changed(GObject *object, GParamSpec *pspec, gpointer user_data) {
     (void)object; (void)pspec;
     FileTab *tab = user_data;
-    if (tab->app->active == tab) update_status(tab->app);
+    if (tab->app->active == tab) {
+        update_status(tab->app);
+        queue_window_redraw(tab->app);
+    }
 }
 
 static void on_breadcrumb(GtkButton *button, gpointer user_data) {
@@ -527,11 +556,36 @@ static void clear_box(GtkWidget *box) {
         gtk_box_remove(GTK_BOX(box), child);
 }
 
+static void queue_window_redraw(FileApp *app) {
+    if (!app || !app->window) return;
+    if (app->header) gtk_widget_queue_draw(app->header);
+    if (app->toolbar) gtk_widget_queue_draw(app->toolbar);
+    if (app->path_stack) gtk_widget_queue_draw(app->path_stack);
+    if (app->breadcrumbs) gtk_widget_queue_draw(app->breadcrumbs);
+    if (app->pages) gtk_widget_queue_draw(app->pages);
+    if (app->active && app->active->page) gtk_widget_queue_draw(app->active->page);
+    gtk_widget_queue_draw(app->window);
+}
+
+static void update_sidebar_active(FileApp *app) {
+    if (!app || !app->sidebar) return;
+    GFile *current = app->active ? app->active->location : NULL;
+    for (GtkWidget *child = gtk_widget_get_first_child(app->sidebar); child;
+         child = gtk_widget_get_next_sibling(child)) {
+        if (!GTK_IS_BUTTON(child)) continue;
+        GFile *file = g_object_get_data(G_OBJECT(child), "file");
+        if (current && file && g_file_equal(current, file))
+            gtk_widget_add_css_class(child, "pf-active");
+        else
+            gtk_widget_remove_css_class(child, "pf-active");
+    }
+}
+
 static void update_location(FileApp *app) {
     FileTab *tab = app->active;
     if (!tab) return;
-    char *name = g_file_get_basename(tab->location);
-    gtk_window_set_title(GTK_WINDOW(app->window), name ? name : "Файлы");
+    char *name = display_title_for_file(tab->location);
+    gtk_window_set_title(GTK_WINDOW(app->window), name);
     g_free(name);
     gtk_widget_set_sensitive(app->back_button, tab->history_index > 0);
     gtk_widget_set_sensitive(app->forward_button,
@@ -548,8 +602,8 @@ static void update_location(FileApp *app) {
     }
     for (guint i = parts->len; i > 0; i--) {
         GFile *file = g_ptr_array_index(parts, i - 1);
-        char *label = g_file_get_basename(file);
-        GtkWidget *button = gtk_button_new_with_label(label ? label : "/");
+        char *label = display_title_for_file(file);
+        GtkWidget *button = gtk_button_new_with_label(label);
         gtk_widget_add_css_class(button, "pf-crumb");
         g_object_set_data_full(G_OBJECT(button), "file", g_object_ref(file), g_object_unref);
         g_signal_connect(button, "clicked", G_CALLBACK(on_breadcrumb), app);
@@ -567,8 +621,10 @@ static void update_location(FileApp *app) {
     g_free(path);
     gtk_editable_set_text(GTK_EDITABLE(app->search_entry), tab->search ? tab->search : "");
     gtk_stack_set_visible_child_name(GTK_STACK(app->path_stack), "crumbs");
+    update_sidebar_active(app);
     update_view_actions(app);
     update_status(app);
+    queue_window_redraw(app);
 }
 
 static void navigate(FileTab *tab, GFile *file, gboolean add_history) {
@@ -582,12 +638,12 @@ static void navigate(FileTab *tab, GFile *file, gboolean add_history) {
     }
     g_set_object(&tab->location, file);
     gtk_directory_list_set_file(tab->directory, file);
-    gtk_widget_queue_draw(tab->page);
     request_free_space(tab);
-    char *name = g_file_get_basename(file);
-    gtk_label_set_text(GTK_LABEL(tab->tab_label), name ? name : "Файлы");
+    char *name = display_title_for_file(file);
+    gtk_label_set_text(GTK_LABEL(tab->tab_label), name);
     g_free(name);
     if (tab->app->active == tab) update_location(tab->app);
+    else queue_window_redraw(tab->app);
 }
 
 static void open_file(FileTab *tab, GFile *file, gboolean in_new_tab) {
@@ -620,12 +676,15 @@ static void on_activate_item(GtkWidget *view, guint position, gpointer user_data
 static void set_active_tab(FileApp *app, FileTab *tab) {
     app->active = tab;
     gtk_stack_set_visible_child(GTK_STACK(app->pages), tab->page);
-    gtk_widget_queue_draw(app->pages);
     for (guint i = 0; i < app->tabs->len; i++) {
         FileTab *item = g_ptr_array_index(app->tabs, i);
+        GtkWidget *holder = g_object_get_data(G_OBJECT(item->tab_button), "holder");
         gtk_widget_remove_css_class(item->tab_button, "pf-tab-active");
+        if (holder) gtk_widget_remove_css_class(holder, "pf-tab-active");
     }
+    GtkWidget *active_holder = g_object_get_data(G_OBJECT(tab->tab_button), "holder");
     gtk_widget_add_css_class(tab->tab_button, "pf-tab-active");
+    if (active_holder) gtk_widget_add_css_class(active_holder, "pf-tab-active");
     update_location(app);
 }
 
@@ -775,6 +834,7 @@ static void new_tab(FileApp *app, GFile *file) {
     add_context_menu(list);
     add_drop_target(list, tab);
     GtkWidget *list_area = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(list_area, "pf-list-area");
     GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(head, "pf-list-head");
     GtkWidget *name_head = sort_button("Имя", SORT_NAME, tab);
@@ -788,6 +848,7 @@ static void new_tab(FileApp *app, GFile *file) {
     gtk_box_append(GTK_BOX(head), date_head);
     gtk_box_append(GTK_BOX(list_area), head);
     GtkWidget *list_scroll = gtk_scrolled_window_new();
+    gtk_widget_add_css_class(list_scroll, "pf-scroll");
     gtk_widget_set_vexpand(list_scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(list_scroll), list);
     gtk_box_append(GTK_BOX(list_area), list_scroll);
@@ -805,6 +866,7 @@ static void new_tab(FileApp *app, GFile *file) {
     add_context_menu(grid);
     add_drop_target(grid, tab);
     GtkWidget *grid_scroll = gtk_scrolled_window_new();
+    gtk_widget_add_css_class(grid_scroll, "pf-scroll");
     gtk_widget_set_vexpand(grid_scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(grid_scroll), grid);
 
@@ -820,10 +882,12 @@ static void new_tab(FileApp *app, GFile *file) {
     add_context_menu(compact);
     add_drop_target(compact, tab);
     GtkWidget *compact_scroll = gtk_scrolled_window_new();
+    gtk_widget_add_css_class(compact_scroll, "pf-scroll");
     gtk_widget_set_vexpand(compact_scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(compact_scroll), compact);
 
     tab->view_stack = gtk_stack_new();
+    gtk_widget_add_css_class(tab->view_stack, "pf-view-stack");
     gtk_stack_add_named(GTK_STACK(tab->view_stack), list_area, "list");
     gtk_stack_add_named(GTK_STACK(tab->view_stack), grid_scroll, "icons");
     gtk_stack_add_named(GTK_STACK(tab->view_stack), compact_scroll, "compact");
@@ -839,8 +903,8 @@ static void new_tab(FileApp *app, GFile *file) {
     gtk_widget_add_css_class(button, "pf-tab");
     GtkWidget *tab_icon = gtk_image_new_from_icon_name("folder-symbolic");
     gtk_box_append(GTK_BOX(tab_box), tab_icon);
-    char *name = g_file_get_basename(file);
-    tab->tab_label = gtk_label_new(name ? name : "Файлы");
+    char *name = display_title_for_file(file);
+    tab->tab_label = gtk_label_new(name);
     gtk_label_set_ellipsize(GTK_LABEL(tab->tab_label), PANGO_ELLIPSIZE_END);
     gtk_widget_set_size_request(tab->tab_label, 70, -1);
     gtk_box_append(GTK_BOX(tab_box), tab->tab_label);
@@ -849,6 +913,7 @@ static void new_tab(FileApp *app, GFile *file) {
     g_signal_connect(button, "clicked", G_CALLBACK(on_tab_clicked), tab);
     tab->tab_button = button;
     GtkWidget *holder = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(holder, "pf-tab-holder");
     gtk_box_append(GTK_BOX(holder), button);
     GtkWidget *close = icon_button("window-close-symbolic", "Закрыть вкладку");
     gtk_widget_add_css_class(close, "pf-tab-close");
@@ -1508,6 +1573,7 @@ static void ask_name(FileApp *app, JobKind kind) {
     request->files = files;
     request->directory = g_object_ref(app->active->location);
     GtkWidget *window = gtk_window_new();
+    gtk_widget_add_css_class(window, "pf-dialog");
     request->window = window;
     g_signal_connect(window, "destroy", G_CALLBACK(on_name_destroy), request);
     gtk_window_set_title(GTK_WINDOW(window),
@@ -1644,6 +1710,7 @@ static void show_open_with(FileApp *app) {
     request->app = app;
     request->file = g_object_ref(file);
     request->window = gtk_window_new();
+    gtk_widget_add_css_class(request->window, "pf-dialog");
     gtk_window_set_title(GTK_WINDOW(request->window), "Открыть с помощью");
     gtk_window_set_transient_for(GTK_WINDOW(request->window), GTK_WINDOW(app->window));
     gtk_window_set_modal(GTK_WINDOW(request->window), TRUE);
@@ -1943,6 +2010,7 @@ static void build_sidebar(FileApp *app) {
     GFile *network = g_file_new_for_uri("network:///");
     add_place(app, "Сеть", "network-workgroup-symbolic", network);
     g_object_unref(network);
+    update_sidebar_active(app);
 }
 
 static void on_mount_changed(GVolumeMonitor *monitor, gpointer item,
@@ -2264,77 +2332,342 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
     return FALSE;
 }
 
-static void load_css(void) {
-    const char *css =
-        "window { background-color: #141820; background-image: none; }"
-        "window.pf-window { background: #141820; color: #edf0f5;"
-        " border-radius: 0; box-shadow: none; }"
-        "popover.pf-menu, popover.pf-menu > contents { background-color: #1b2029;"
-        " background-image: none; box-shadow: none; opacity: 1; }"
-        "popover.pf-menu > arrow { background-color: #1b2029; }"
-        "window.pf-window headerbar { background: #12161d; background-image: none;"
-        " border-bottom: 1px solid #2d3541; border-radius: 0; box-shadow: none;"
-        " min-height: 34px; }"
-        "window.pf-window headerbar button { background: #12161d;"
-        " background-image: none; border: 0; border-radius: 0; box-shadow: none;"
-        " outline: none; text-shadow: none; transition: none; }"
-        "window.pf-window headerbar button:hover { background: #263242; }"
-        "window.pf-window headerbar button.pf-tab-active { background: #20364f; }"
+static void blend_hex(const char *base_hex, const char *accent_hex, int weight,
+    char out[16]) {
+    unsigned int br = 23, bg = 26, bb = 33;
+    unsigned int ar = 47, ag = 127, ab = 230;
+    if (base_hex && base_hex[0] == '#' && strlen(base_hex) == 7)
+        sscanf(base_hex + 1, "%02x%02x%02x", &br, &bg, &bb);
+    if (accent_hex && accent_hex[0] == '#' && strlen(accent_hex) == 7)
+        sscanf(accent_hex + 1, "%02x%02x%02x", &ar, &ag, &ab);
+    int r = (int)((br * (100 - weight) + ar * weight) / 100);
+    int g = (int)((bg * (100 - weight) + ag * weight) / 100);
+    int b = (int)((bb * (100 - weight) + ab * weight) / 100);
+    g_snprintf(out, 16, "#%02x%02x%02x", CLAMP(r, 0, 255), CLAMP(g, 0, 255),
+        CLAMP(b, 0, 255));
+}
+
+static void apply_theme_css(FileApp *app) {
+    gboolean light = FALSE;
+    char accent[16] = "#2f7fe6";
+    char *path = g_build_filename(g_get_user_config_dir(), "plume", "theme.ini", NULL);
+    char *content = NULL;
+    if (g_file_get_contents(path, &content, NULL, NULL)) {
+        char **lines = g_strsplit(content, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            char *eq = strchr(lines[i], '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *key = g_strstrip(lines[i]);
+            char *val = g_strstrip(eq + 1);
+            if (strcmp(key, "mode") == 0) {
+                light = strcmp(val, "light") == 0;
+            } else if (strcmp(key, "accent") == 0 && strlen(val) == 7 && val[0] == '#') {
+                gboolean ok = TRUE;
+                for (guint j = 1; ok && j < 7; j++) ok = g_ascii_isxdigit(val[j]);
+                if (ok) g_strlcpy(accent, val, sizeof(accent));
+            }
+        }
+        g_strfreev(lines);
+    }
+    g_free(content);
+    g_free(path);
+
+    const char *bg        = light ? "#f3f5f9" : "#171a21";
+    const char *bg_alt    = light ? "#e8ecf3" : "#13161c";
+    const char *bg_hover  = light ? "#dce2ec" : "#1c212b";
+    const char *border    = light ? "#cdd5e2" : "#252b37";
+    const char *border_s  = light ? "#b8c3d4" : "#2b3342";
+    const char *fg        = light ? "#171c26" : "#edf0f5";
+    const char *fg_dim    = light ? "#434d5e" : "#cfd5df";
+    const char *muted     = light ? "#667185" : "#8b96a8";
+
+    char sel_bg[16];
+    char sel_hover[16];
+    blend_hex(bg, accent, light ? 20 : 28, sel_bg);
+    blend_hex(bg, accent, light ? 28 : 36, sel_hover);
+
+    if (!app->css_provider) {
+        app->css_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+            GTK_STYLE_PROVIDER(app->css_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
+    }
+
+    char *css = g_strdup_printf(
+        "window.pf-window, window.pf-window.background, window.pf-window.csd,"
+        " window.pf-dialog, window.pf-dialog.background, window.pf-dialog.csd {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border-radius: 0; box-shadow: none;"
+        "  font-family: 'Onest', 'Sora', sans-serif;"
+        "}"
+        "window.pf-dialog button {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid %s; border-radius: 6px; padding: 5px 12px;"
+        "  box-shadow: none; transition: none;"
+        "}"
+        "window.pf-dialog button:hover { border-color: %s; }"
+        "window.pf-dialog button.suggested-action {"
+        "  background-color: %s; border-color: %s; color: #ffffff;"
+        "}"
+        "window.pf-dialog entry {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid %s; border-radius: 6px;"
+        "}"
+        "window.pf-dialog entry:focus-within { border-color: %s; }"
+        "popover.pf-menu, popover.pf-menu > contents {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid %s; border-radius: 6px; box-shadow: none; opacity: 1;"
+        "}"
+        "popover.pf-menu > arrow { background-color: %s; border-color: %s; }"
+        "popover.pf-menu modelbutton { color: %s; border-radius: 4px; transition: none; }"
+        "popover.pf-menu modelbutton:hover { background-color: %s; color: #ffffff; }"
+        "window.pf-window headerbar {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border-bottom: 1px solid %s; border-radius: 0; box-shadow: none;"
+        "  min-height: 36px; padding: 0 4px;"
+        "}"
+        "window.pf-window headerbar windowhandle,"
+        " window.pf-window headerbar windowhandle > box,"
+        " .pf-tabs-title, scrolledwindow.pf-tabs-scroll,"
+        " scrolledwindow.pf-tabs-scroll > viewport, .pf-tab-strip {"
+        "  background-color: %s; background-image: none; border: 0; box-shadow: none;"
+        "}"
+        ".pf-tab-holder {"
+        "  background-color: %s; background-image: none;"
+        "  border-radius: 6px 6px 0 0; margin: 3px 2px 0 0; padding: 0 2px 0 0;"
+        "}"
+        ".pf-tab-holder.pf-tab-active {"
+        "  background-color: %s; box-shadow: inset 0 -2px %s;"
+        "}"
+        "window.pf-window headerbar button {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid transparent; border-radius: 5px; box-shadow: none;"
+        "  outline: none; transition: none;"
+        "}"
+        "window.pf-window headerbar button:hover {"
+        "  background-color: %s; border-color: %s;"
+        "}"
+        "window.pf-window headerbar .pf-tab-holder > button {"
+        "  background-color: transparent; border: 0; border-radius: 5px;"
+        "}"
+        "window.pf-window headerbar .pf-tab-holder.pf-tab-active > button {"
+        "  background-color: %s; color: %s;"
+        "}"
+        "window.pf-window headerbar .pf-tab-holder.pf-tab-active > button:hover {"
+        "  background-color: %s;"
+        "}"
         "window.pf-window headerbar button.pf-window-close:hover {"
-        " background: #b43f3f; color: white; }"
-        ".pf-tab-strip { background: transparent; }"
-        "button.pf-tab { background: transparent; border: 0; border-radius: 6px 6px 0 0;"
-        " min-width: 120px; min-height: 30px; padding: 2px 9px; box-shadow: none; }"
-        "button.pf-tab-active { background: #20364f; color: #f4f7fb; }"
-        "button.pf-tab-close { background: transparent; border: 0; padding: 2px;"
-        " min-width: 24px; min-height: 24px; box-shadow: none; }"
-        "button.pf-icon-button { background: transparent; border: 0; border-radius: 6px;"
-        " min-width: 30px; min-height: 30px; padding: 4px; box-shadow: none; }"
-        "button.pf-icon-button:hover, button.pf-place:hover, button.pf-crumb:hover {"
-        " background: #263242; }"
-        "button.pf-window-close:hover { background: #b43f3f; color: white; }"
-        "button.pf-active { background: #25415e; color: #dceaff; }"
-        ".pf-toolbar { background: #1a2029; border-bottom: 1px solid #303845;"
-        " padding: 5px 9px; }"
-        ".pf-path { background: #212a36; border: 1px solid #303c4c;"
-        " border-radius: 6px; padding: 1px 6px; }"
-        "button.pf-crumb { background: transparent; border: 0; padding: 3px 5px;"
-        " box-shadow: none; }"
-        ".pf-search { min-width: 170px; }"
-        ".pf-sidebar { background: #1a2029; border-right: 1px solid #303845;"
-        " padding: 9px 7px; min-width: 155px; }"
-        ".pf-section-label { color: #8d9aae; font-size: 11px; margin: 7px 8px 4px; }"
-        "button.pf-place { background: transparent; border: 0; box-shadow: none;"
-        " padding: 5px 8px; border-radius: 5px; }"
-        ".pf-list, .pf-grid, .pf-compact { background: #141820; }"
-        ".pf-list-head { background: #1b222c; border-bottom: 1px solid #313b48; }"
-        "button.pf-sort-button { background: transparent; border: 0; border-radius: 0;"
-        " box-shadow: none; color: #9daabc; min-height: 29px; }"
+        "  background-color: #e04f3e; border-color: #e04f3e; color: #ffffff;"
+        "}"
+        "button.pf-tab {"
+        "  min-width: 112px; min-height: 28px; padding: 2px 8px; box-shadow: none;"
+        "}"
+        "button.pf-tab-close {"
+        "  padding: 2px; min-width: 24px; min-height: 24px; box-shadow: none;"
+        "}"
+        ".pf-toolbar {"
+        "  background-color: %s; background-image: none;"
+        "  border-bottom: 1px solid %s; padding: 5px 9px;"
+        "}"
+        ".pf-toolbar button, .pf-toolbar menubutton > button {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid transparent; border-radius: 6px;"
+        "  min-width: 30px; min-height: 30px; padding: 4px;"
+        "  box-shadow: none; transition: none;"
+        "}"
+        ".pf-toolbar button:hover, .pf-toolbar menubutton > button:hover {"
+        "  background-color: %s; border-color: %s;"
+        "}"
+        ".pf-toolbar button:disabled { opacity: 0.4; }"
+        ".pf-toolbar button.pf-active {"
+        "  background-color: %s; border-color: %s; color: %s;"
+        "}"
+        ".pf-path {"
+        "  background-color: %s; background-image: none;"
+        "  border: 1px solid %s; border-radius: 6px; padding: 1px 6px;"
+        "}"
+        ".pf-breadcrumbs {"
+        "  background-color: %s; background-image: none;"
+        "}"
+        ".pf-path button.pf-crumb {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid transparent; border-radius: 5px;"
+        "  min-width: 0; min-height: 26px; padding: 2px 6px;"
+        "  box-shadow: none; transition: none;"
+        "}"
+        ".pf-path button.pf-crumb:hover {"
+        "  background-color: %s; border-color: %s;"
+        "}"
+        ".pf-path entry, entry.pf-search {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid %s; border-radius: 6px; box-shadow: none;"
+        "}"
+        ".pf-path entry { border: 0; }"
+        "entry.pf-search { min-width: 175px; }"
+        "entry.pf-search:focus-within { border-color: %s; }"
+        "scrolledwindow.pf-sidebar-scroll,"
+        " scrolledwindow.pf-sidebar-scroll > viewport, .pf-sidebar {"
+        "  background-color: %s; background-image: none;"
+        "}"
+        ".pf-sidebar {"
+        "  border-right: 1px solid %s; padding: 9px 7px; min-width: 165px;"
+        "}"
+        ".pf-section-label {"
+        "  color: %s; font-size: 11px; font-weight: 600; margin: 7px 8px 4px;"
+        "}"
+        "button.pf-place {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid transparent; border-radius: 6px;"
+        "  padding: 5px 8px; box-shadow: none; transition: none;"
+        "}"
+        "button.pf-place:hover {"
+        "  background-color: %s; color: %s; border-color: %s;"
+        "}"
+        "button.pf-place.pf-active {"
+        "  background-color: %s; color: %s; border-color: %s;"
+        "}"
+        "stack.pf-pages, stack.pf-view-stack, box.pf-list-area,"
+        " scrolledwindow.pf-scroll, scrolledwindow.pf-scroll > viewport,"
+        " listview.pf-list, gridview.pf-grid, gridview.pf-compact {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "}"
+        ".pf-list-head {"
+        "  background-color: %s; background-image: none;"
+        "  border-bottom: 1px solid %s;"
+        "}"
+        "button.pf-sort-button {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 0; border-radius: 0; box-shadow: none; min-height: 30px;"
+        "  transition: none;"
+        "}"
+        "button.pf-sort-button:hover { background-color: %s; color: %s; }"
         "button.pf-sort-button:first-child { padding-left: 45px; }"
-        "listview.pf-list row { background: #141820; color: #edf0f5; }"
-        "listview.pf-list row:hover { background: #202a37; }"
-        "listview.pf-list row:selected { background: #24415f; }"
-        ".pf-file-row { min-height: 35px; border-bottom: 1px solid #242b35;"
-        " padding: 0 9px; }"
+        "listview.pf-list > row {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  padding: 0; margin: 0; transition: none;"
+        "}"
+        "listview.pf-list > row:hover { background-color: %s; }"
+        "listview.pf-list > row:selected, listview.pf-list > row:selected:hover {"
+        "  background-color: %s; color: %s;"
+        "}"
+        ".pf-file-row {"
+        "  min-height: 35px; border-bottom: 1px solid %s; padding: 0 9px;"
+        "}"
         ".pf-file-icon { margin-right: 11px; }"
-        ".pf-detail, .pf-muted { color: #9daabc; }"
+        ".pf-detail, .pf-muted { color: %s; }"
         ".pf-grid-item { min-width: 110px; min-height: 94px; padding: 12px 8px; }"
         ".pf-compact-item { min-width: 155px; min-height: 34px; padding: 3px 8px; }"
-        ".pf-grid child:selected, .pf-compact child:selected { background: #24415f; }"
-        ".pf-status { background: #1a2029; border-top: 1px solid #303845;"
-        " color: #9daabc; padding: 4px 12px; font-size: 11px; }"
-        ".pf-list row:selected, .pf-grid flowboxchild:selected { background: #24415f; }";
-    GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_string(provider, css);
-    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-        GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
-    g_object_unref(provider);
+        "gridview.pf-grid > child, gridview.pf-compact > child {"
+        "  background-color: %s; background-image: none; color: %s;"
+        "  border: 1px solid transparent; border-radius: 6px; transition: none;"
+        "}"
+        "gridview.pf-grid > child:hover, gridview.pf-compact > child:hover {"
+        "  background-color: %s; border-color: %s;"
+        "}"
+        "gridview.pf-grid > child:selected, gridview.pf-compact > child:selected {"
+        "  background-color: %s; border-color: %s; color: %s;"
+        "}"
+        ".pf-status {"
+        "  background-color: %s; background-image: none;"
+        "  border-top: 1px solid %s; color: %s;"
+        "  padding: 5px 12px; font-size: 11px;"
+        "}",
+        bg, fg,
+        bg_hover, fg, border_s,
+        accent,
+        accent, accent,
+        bg_alt, fg, border_s,
+        accent,
+        bg, fg, border_s,
+        bg, border_s,
+        fg,
+        accent,
+        bg_alt, fg, border,
+        bg_alt,
+        bg_alt,
+        sel_bg, accent,
+        bg_alt, fg,
+        bg_hover, border_s,
+        sel_bg, fg,
+        sel_hover,
+        bg, border,
+        bg, fg,
+        bg_hover, border_s,
+        sel_bg, accent, fg,
+        bg_alt, border_s,
+        bg_alt,
+        bg_alt, fg,
+        bg_hover, border_s,
+        bg_alt, fg, border_s,
+        accent,
+        bg_alt,
+        border,
+        muted,
+        bg_alt, fg_dim,
+        bg_hover, fg, border_s,
+        sel_bg, fg, accent,
+        bg, fg,
+        bg_alt, border,
+        bg_alt, muted,
+        bg_hover, fg,
+        bg, fg,
+        bg_hover,
+        sel_bg, fg,
+        border,
+        muted,
+        bg, fg,
+        bg_hover, border_s,
+        sel_bg, accent, fg,
+        bg_alt, border, muted);
+    gtk_css_provider_load_from_string(app->css_provider, css);
+    g_free(css);
+    queue_window_redraw(app);
+}
+
+static gboolean refresh_theme_cb(gpointer user_data) {
+    FileApp *app = user_data;
+    app->theme_timer = 0;
+    apply_theme_css(app);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_theme_changed(GFileMonitor *monitor, GFile *file,
+    GFile *other_file, GFileMonitorEvent event, gpointer user_data) {
+    (void)monitor; (void)event;
+    FileApp *app = user_data;
+    char *name = file ? g_file_get_basename(file) : NULL;
+    char *other = other_file ? g_file_get_basename(other_file) : NULL;
+    gboolean relevant = g_strcmp0(name, "theme.ini") == 0 ||
+        g_strcmp0(other, "theme.ini") == 0;
+    g_free(name);
+    g_free(other);
+    if (!relevant) return;
+    if (app->theme_timer) g_source_remove(app->theme_timer);
+    app->theme_timer = g_timeout_add(80, refresh_theme_cb, app);
+}
+
+static void watch_theme(FileApp *app) {
+    if (app->theme_monitor) return;
+    char *dir = g_build_filename(g_get_user_config_dir(), "plume", NULL);
+    if (g_mkdir_with_parents(dir, 0700) == 0) {
+        GFile *file = g_file_new_for_path(dir);
+        app->theme_monitor = g_file_monitor_directory(file,
+            G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+        if (app->theme_monitor)
+            g_signal_connect(app->theme_monitor, "changed",
+                G_CALLBACK(on_theme_changed), app);
+        g_object_unref(file);
+    }
+    g_free(dir);
 }
 
 static void on_window_destroy(GtkWidget *window, gpointer user_data) {
     (void)window;
     FileApp *app = user_data;
     app->window = NULL;
+    app->header = NULL;
+    app->toolbar = NULL;
     app->active = NULL;
     if (app->tabs) {
         for (guint i = 0; i < app->tabs->len; i++)
@@ -2373,7 +2706,8 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     app->application = application;
     app->tabs = g_ptr_array_new();
     load_view_settings(app);
-    load_css();
+    apply_theme_css(app);
+    watch_theme(app);
     if (!app->actions_ready) {
         g_action_map_add_action_entries(G_ACTION_MAP(application), actions,
             G_N_ELEMENTS(actions), app);
@@ -2390,12 +2724,21 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_window_set_title(GTK_WINDOW(app->window), "Файлы");
     gtk_window_set_default_size(GTK_WINDOW(app->window), 950, 620);
     GtkWidget *header = gtk_header_bar_new();
+    app->header = header;
     gtk_header_bar_set_show_title_buttons(GTK_HEADER_BAR(header), FALSE);
     gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
     app->tabs_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(app->tabs_box, "pf-tab-strip");
+    GtkWidget *tabs_scroll = gtk_scrolled_window_new();
+    gtk_widget_add_css_class(tabs_scroll, "pf-tabs-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(tabs_scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(tabs_scroll), TRUE);
+    gtk_scrolled_window_set_max_content_width(GTK_SCROLLED_WINDOW(tabs_scroll), 680);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(tabs_scroll), app->tabs_box);
     GtkWidget *tabs_title = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    gtk_box_append(GTK_BOX(tabs_title), app->tabs_box);
+    gtk_widget_add_css_class(tabs_title, "pf-tabs-title");
+    gtk_box_append(GTK_BOX(tabs_title), tabs_scroll);
     GtkWidget *add_tab = icon_button("list-add-symbolic", "Новая вкладка");
     g_signal_connect(add_tab, "clicked", G_CALLBACK(on_add_tab), app);
     gtk_box_append(GTK_BOX(tabs_title), add_tab);
@@ -2415,6 +2758,7 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_window_set_child(GTK_WINDOW(app->window), main_box);
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    app->toolbar = toolbar;
     gtk_widget_add_css_class(toolbar, "pf-toolbar");
     app->back_button = icon_button("go-previous-symbolic", "Назад");
     app->forward_button = icon_button("go-next-symbolic", "Вперёд");
@@ -2429,9 +2773,13 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(toolbar), app->up_button);
     gtk_box_append(GTK_BOX(toolbar), refresh);
     app->path_stack = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(app->path_stack),
+        GTK_STACK_TRANSITION_TYPE_NONE);
     gtk_widget_set_hexpand(app->path_stack, TRUE);
     gtk_widget_add_css_class(app->path_stack, "pf-path");
     app->breadcrumbs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    gtk_widget_set_hexpand(app->breadcrumbs, TRUE);
+    gtk_widget_add_css_class(app->breadcrumbs, "pf-breadcrumbs");
     gtk_stack_add_named(GTK_STACK(app->path_stack), app->breadcrumbs, "crumbs");
     app->path_entry = gtk_entry_new();
     g_signal_connect(app->path_entry, "activate", G_CALLBACK(on_path_activate), app);
@@ -2463,11 +2811,13 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     app->sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
     gtk_widget_add_css_class(app->sidebar, "pf-sidebar");
     GtkWidget *sidebar_scroll = gtk_scrolled_window_new();
+    gtk_widget_add_css_class(sidebar_scroll, "pf-sidebar-scroll");
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sidebar_scroll),
         GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sidebar_scroll), app->sidebar);
     gtk_box_append(GTK_BOX(content), sidebar_scroll);
     app->pages = gtk_stack_new();
+    gtk_widget_add_css_class(app->pages, "pf-pages");
     gtk_stack_set_transition_type(GTK_STACK(app->pages),
         GTK_STACK_TRANSITION_TYPE_NONE);
     gtk_widget_set_hexpand(app->pages, TRUE);
@@ -2511,6 +2861,9 @@ int main(int argc, char **argv) {
     g_signal_connect(application, "activate", G_CALLBACK(on_activate), &app);
     g_signal_connect(application, "open", G_CALLBACK(on_open), &app);
     int status = g_application_run(G_APPLICATION(application), argc, argv);
+    if (app.theme_timer) g_source_remove(app.theme_timer);
+    g_clear_object(&app.theme_monitor);
+    g_clear_object(&app.css_provider);
     g_clear_pointer(&app.clipboard_files, g_ptr_array_unref);
     g_clear_object(&app.clipboard_provider);
     g_clear_object(&app.volumes);
