@@ -17,8 +17,8 @@
 @define-color accent_fg_color #ffffff;
 @define-color accent_color #5aa0f5;
 
-* {
-  font-family: "Onest", "Sora", sans-serif;
+window, tooltip {
+  font-family: "Adwaita Sans", sans-serif;
 }
 
 window,

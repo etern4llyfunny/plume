@@ -4,6 +4,10 @@ plume-power
 plume-settings
 plume-audio
 plume-files
+plume-transfer.o
+plume-terminal
+plume-terminal-settings.o
+plume-terminal-input.o
 plume-net
 plume-calendar
 plume-osd
@@ -13,7 +17,21 @@ plume-text
 plume-monitor
 plume-screenshot-ui
 plume-clip
+plume-autostart
+plume-control
+plume-ui.o
+plume-popup.o
+plume-display-settings.o
+plume-notifications.o
+plume-history.o
+plume-startup.o
+plume-network.o
+plume-bluetooth.o
+plume-sound.o
+plume-mixer.o
+plume-brightness.o
 libplumedecor.so
+__pycache__/
 
 # Артефакты сборки пакета
 /pkg/

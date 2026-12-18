@@ -1,57 +1,21 @@
 #!/usr/bin/env python3
-import glob
 import json
-import os
-import socket
-import struct
-import subprocess
 import sys
 
-
-def get_sock() -> str | None:
-    env = os.environ.get("WAYFIRE_SOCKET")
-    if env and os.path.exists(env):
-        return env
-    rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-    socks = sorted(glob.glob(f"{rt}/wayfire-wayland-*.socket"))
-    return socks[-1] if socks else None
-
-
-def call(method: str, data: dict | None = None) -> dict:
-    sock = get_sock()
-    if not sock:
-        return {}
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(1.0)
-    try:
-        s.connect(sock)
-        payload = json.dumps({"method": method, "data": data or {}}).encode()
-        s.sendall(struct.pack("<I", len(payload)) + payload)
-        raw = s.recv(4)
-        if len(raw) < 4:
-            return {}
-        n = struct.unpack("<I", raw)[0]
-        resp = b""
-        while len(resp) < n:
-            chunk = s.recv(n - len(resp))
-            if not chunk:
-                break
-            resp += chunk
-        return json.loads(resp.decode())
-    except OSError:
-        return {}
-    finally:
-        s.close()
+from plume_runtime import call, request
 
 
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "get"
     if cmd == "next":
         call("plume/next-layout")
-        subprocess.run(["pkill", "-RTMIN+9", "-x", "waybar"], check=False)
+        request("keyboard")
         return
 
-    info = call("plume/get-keyboard")
+    try:
+        info = call("plume/get-keyboard")
+    except (OSError, ValueError):
+        info = {}
     code = info.get("code")
     name = info.get("name")
     caps = bool(info.get("caps", False))

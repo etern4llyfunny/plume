@@ -504,8 +504,9 @@ class PlumeDecorationNode : public wf::scene::node_t,
         if (!title.empty() && title_max_w > 16.0) {
             PangoLayout *layout = pango_cairo_create_layout(cr);
             std::string font_str = (std::string)opts->font;
-            if (font_str.empty()) font_str = "Onest";
-            PangoFontDescription *desc = pango_font_description_from_string(font_str.c_str());
+            if (font_str.empty()) font_str = "Adwaita Sans";
+            PangoFontDescription *desc = pango_font_description_new();
+            pango_font_description_set_family(desc, font_str.c_str());
             pango_font_description_set_weight(desc, PANGO_WEIGHT_SEMIBOLD);
             pango_font_description_set_absolute_size(desc,
                 std::max(9, (int)opts->font_size) * PANGO_SCALE);
@@ -775,7 +776,7 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         const bool caps_changed = ((int)info.caps != last_caps_state);
         if (!group_changed && !caps_changed) return;
 
-        if (group_changed) {
+        if (group_changed || caps_changed) {
             last_kbd_group = (int)info.group;
             const char *rt = std::getenv("PLUME_RUNTIME");
             if (rt && *rt) {
@@ -788,7 +789,8 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
                         << ",\"caps\":" << (info.caps ? "true" : "false") << "}\n";
                 }
             }
-            std::system("pkill -RTMIN+9 -x waybar >/dev/null 2>&1");
+            if (rt && *rt && last_caps_state != -1)
+                wf::get_core().run("plume-services keyboard");
         }
         if (caps_changed) {
             bool first_init = (last_caps_state == -1);

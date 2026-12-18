@@ -1,284 +1,117 @@
 #!/usr/bin/env python3
+import fcntl
 import os
 import json
+import locale
 import re
-import signal
 import subprocess
 import sys
 from pathlib import Path
 
-
-def clamp(v: int) -> int:
-    return max(0, min(255, v))
-
-
-def parse_hex(c: str) -> tuple[int, int, int]:
-    c = c.strip().lstrip("#")
-    if len(c) != 6:
-        return (47, 127, 230)
-    try:
-        return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
-    except ValueError:
-        return (47, 127, 230)
-
-
-def shift_hex(c: str, delta: int) -> str:
-    r, g, b = parse_hex(c)
-    return f"#{clamp(r + delta):02x}{clamp(g + delta):02x}{clamp(b + delta):02x}"
+from plume_runtime import ROOT, call, preferences, request, write_changed
+from plume_wayfire import configure_wayfire
 
 
 def load_theme() -> tuple[str, str]:
-    mode = "dark"
-    accent = "#2f7fe6"
-    ini = Path.home() / ".config" / "plume" / "theme.ini"
-    if ini.is_file():
-        for line in ini.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-            if k == "mode" and v in ("dark", "light"):
-                mode = v
-            elif k == "accent" and re.fullmatch(r"#[0-9a-fA-F]{6}", v):
-                accent = v.lower()
-    return mode, accent
+    values = preferences("theme.ini")
+    mode = "light" if values.get("mode") == "light" else "dark"
+    accent = values.get("accent", "").lower()
+    return mode, accent if re.fullmatch(r"#[0-9a-f]{6}", accent) else "#2f7fe6"
 
 
 def load_panel() -> dict[str, int | str]:
-    panel: dict[str, int | str] = {"position": "top", "scale": 100,
-        "opacity": 100, "dock_opacity": 100}
-    path = Path.home() / ".config" / "plume" / "panel.ini"
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            key, sep, value = line.partition("=")
-            if not sep or key not in panel:
-                continue
-            if key == "position" and value in ("top", "bottom", "left", "right"):
-                panel[key] = value
-            elif key != "position" and value.isdecimal():
-                number = int(value)
-                limits = (75, 150) if key == "scale" else (20, 100)
-                panel[key] = max(limits[0], min(limits[1], number))
-    return panel
+    panel = preferences("panel.ini")
+    position = panel.get("position", "top")
+    if position not in ("top", "bottom", "left", "right"):
+        position = "top"
+
+    def percent(key, low, high):
+        value = panel.get(key, "")
+        if not re.fullmatch(r"[0-9]{1,9}", value):
+            return 100
+        return max(low, min(high, int(value)))
+
+    return {"position": position, "scale": percent("scale", 75, 150),
+            "show_memory": panel.get("show_memory") != "false",
+            "opacity": percent("opacity", 20, 100), "dock_opacity": percent("dock_opacity", 20, 100)}
+
+
+def interface_font() -> str:
+    families = (ROOT / "config/gtk/fonts.list").read_text(encoding="utf-8").splitlines()
+    selected = preferences("typography.ini").get("family")
+    try:
+        names = subprocess.check_output(["fc-list", ":lang=ru", "-f", "%{family[0]}\\n"],
+                                        text=True, timeout=2).splitlines()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return families[0]
+    if selected in families and selected in names:
+        return selected
+    return next((name for name in families if name in names), "Sans")
+
+
+def compact_panel(panel, pixels):
+    """Reserve room on both sides of the centred clock, including a tray."""
+    if not os.environ.get("WAYFIRE_SOCKET"):
+        return False
+    try:
+        outputs = call("window-rules/list-outputs")
+        vertical = panel["position"] in ("left", "right")
+        axis = "height" if vertical else "width"
+        length = min(o["geometry"][axis] for o in outputs if o["geometry"][axis] > 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    # Waybar uses logical pixels. The panel and text scale independently.
+    normal = (330 + 12 * pixels) if vertical else (270 + 37 * pixels)
+    if panel["show_memory"]:
+        normal += (5 if vertical else 12) * pixels
+    return length < normal * panel["scale"] / 100
+
+
+def selection_text(accent: str) -> str:
+    # Relative luminance selects the more legible text on a custom accent.
+    def linear(value):
+        c = int(value, 16) / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(accent[i:i + 2]) for i in (1, 3, 5))
+    return "#000000" if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 else "#ffffff"
 
 
 def palette(mode: str, accent: str) -> dict[str, str]:
-    acc_hover = shift_hex(accent, 18 if mode == "dark" else -16)
-    if mode == "light":
-        return {
-            "mode": "light",
-            "bg": "#f3f5f9",
-            "bg_alt": "#e8ecf3",
-            "bg_hover": "#dce2ec",
-            "border": "#cdd5e2",
-            "border_strong": "#b8c3d4",
-            "fg": "#171c26",
-            "fg_dim": "#434d5e",
-            "muted": "#667185",
-            "accent": accent,
-            "accent_hover": acc_hover,
-            "wf_active": "#e8ecf3ff",
-            "wf_inactive": "#dce2ecff",
-            "wf_border": "#cdd5e2ff",
-            "wf_font": "#171c26ff",
-            "wf_bg": "#e8ecf3ff",
-            "gtk3_base": "resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained.css",
-            "gtk4_base": "resource:///org/gtk/libgtk/theme/Default/Default-light.css",
-            "power_hover_bg": "#f8d8d5",
-        }
-    return {
-        "mode": "dark",
-        "bg": "#171a21",
-        "bg_alt": "#13161c",
-        "bg_hover": "#1c212b",
-        "border": "#252b37",
-        "border_strong": "#2b3342",
-        "fg": "#edf0f5",
-        "fg_dim": "#cfd5df",
-        "muted": "#8b96a8",
-        "accent": accent,
-        "accent_hover": acc_hover,
-        "wf_active": "#171a21ff",
-        "wf_inactive": "#13161cff",
-        "wf_border": "#252b37ff",
-        "wf_font": "#edf0f5ff",
-        "wf_bg": "#13161cff",
-        "gtk3_base": "resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css",
-        "gtk4_base": "resource:///org/gtk/libgtk/theme/Default/Default-dark.css",
-        "power_hover_bg": "#2a1b1e",
-    }
+    css = (ROOT / f"config/gtk/{mode}.css").read_text(encoding="utf-8")
+    colors = dict(re.findall(r"@define-color plume_(\w+) (#[a-f0-9]{6});", css))
+    large = preferences("accessibility.ini").get("large_text") == "true"
+    gtk = "resource:///org/gtk/libgtk/theme"
+    variant = "-dark" if mode == "dark" else ""
+    return dict(colors, mode=mode, accent=accent, on_accent=selection_text(accent),
+                family=interface_font(),
+                size="13" if large else "10.5", pixels="18" if large else "14",
+                gtk3_base=f"{gtk}/Adwaita/gtk-contained{variant}.css",
+                gtk4_base=f"{gtk}/Default/Default-{mode}.css")
 
 
-def write_waybar_css(rt: Path, p: dict[str, str], panel: dict[str, int | str]) -> None:
+def write_waybar_css(rt: Path, p: dict[str, str], panel: dict[str, int | str]) -> bool:
     d = rt / "waybar"
     d.mkdir(parents=True, exist_ok=True)
-    vertical = panel["position"] in ("left", "right")
-    css = f"""* {{
-  font-family: "Onest", "Sora", "JetBrainsMono Nerd Font", "Symbols Nerd Font", sans-serif;
-  font-size: {round(16 * int(panel['scale']) / 100)}px;
-  border: none;
-  border-radius: 0;
-  min-height: 0;
-}}
-window#waybar {{
-  background: {p['bg_alt']}{round(255 * int(panel['opacity']) / 100):02x};
-  color: {p['fg']};
-  border-bottom: 1px solid {p['border']};
-}}
-#image {{
-  padding: 4px 6px;
-  margin: 4px 2px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-}}
-#image:hover {{
-  background: {p['bg_hover']};
-  border-color: {p['border_strong']};
-}}
-#image.plume {{
-  padding: 4px 8px;
-  margin: 4px 4px 4px 8px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-}}
-#image.plume:hover {{
-  background: {p['bg_hover']};
-  border-color: {p['accent']};
-}}
-#workspaces button, #custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4, #custom-ws5 {{
-  color: {p['muted']};
-  padding: 0 10px;
-  margin: 5px 2px;
-  border-radius: 6px;
-}}
-#workspaces button:hover {{
-  background: {p['bg_hover']};
-  color: {p['fg']};
-}}
-#workspaces button.active, #custom-ws1.active, #custom-ws2.active, #custom-ws3.active, #custom-ws4.active, #custom-ws5.active,
-#workspaces button.focused {{
-  background: {p['accent']};
-  color: #ffffff;
-}}
-#taskbar button {{
-  color: {p['fg_dim']};
-  padding: 0 10px;
-  margin: 5px 2px;
-  border-radius: 6px;
-}}
-#taskbar button.active {{
-  background: {p['bg_hover']};
-  border: 1px solid {p['border_strong']};
-}}
-#tray {{
-  padding: 0 8px;
-  margin: 5px 2px;
-}}
-#tray > .passive {{
-  -gtk-icon-effect: dim;
-}}
-#tray > .needs-attention {{
-  -gtk-icon-effect: highlight;
-}}
-#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power, #custom-kbd {{
-  padding: 0 10px;
-  margin: 5px 2px;
-  color: {p['fg_dim']};
-  border: 1px solid transparent;
-  border-radius: 6px;
-}}
-#pulseaudio:hover, #clock:hover, #network:hover, #battery:hover, #custom-settings:hover, #custom-kbd:hover {{
-  background: {p['bg_hover']};
-  border-color: {p['border_strong']};
-  color: {p['fg']};
-}}
-#custom-kbd {{
-  font-size: 13px;
-  font-weight: 600;
-}}
-#custom-kbd.caps {{
-  color: {p['accent']};
-}}
-#pulseaudio.muted {{
-  color: {p['muted']};
-}}
-#clock {{
-  font-weight: 500;
-  color: {p['fg']};
-}}
-#network, #custom-settings, #custom-power {{
-  font-size: 18px;
-  padding: 0 12px;
-  min-width: 32px;
-}}
-#pulseaudio {{
-  font-size: 14px;
-}}
-#custom-power {{
-  margin-right: 8px;
-  color: {p['fg_dim']};
-}}
-#custom-power:hover {{
-  background: {p['power_hover_bg']};
-  border-color: #e04f3e;
-  color: #e04f3e;
-}}
-"""
-    if vertical:
-        tile_size = round(36 * int(panel["scale"]) / 100)
-        side_margin = round(4 * int(panel["scale"]) / 100)
-        css += f"""
-window#waybar {{
-  border-bottom: none;
-  border-{'right' if panel['position'] == 'left' else 'left'}: 1px solid {p['border']};
-}}
-#image.plume {{
-  min-width: {tile_size - 8}px;
-  min-height: {tile_size - 8}px;
-  margin: 6px {side_margin}px 10px;
-  padding: 4px;
-  background: {p['bg_hover']};
-  border-color: {p['border']};
-}}
-#custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4, #custom-ws5 {{
-  min-width: {tile_size}px;
-  min-height: {tile_size}px;
-  margin: 3px {side_margin}px;
-  padding: 0;
-  background: {p['bg_hover']};
-  border: 1px solid {p['border']};
-}}
-#custom-ws1:hover, #custom-ws2:hover, #custom-ws3:hover,
-#custom-ws4:hover, #custom-ws5:hover {{
-  border-color: {p['accent']};
-}}
-#tray {{
-  margin: 10px {side_margin}px 0;
-  padding: 10px 0 0;
-  border-top: 1px solid {p['border']};
-}}
-#pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power {{
-  min-width: {tile_size}px;
-  min-height: {tile_size}px;
-  margin: 3px {side_margin}px;
-  padding: 0;
-  background: {p['bg_hover']};
-  border-color: {p['border']};
-}}
-#pulseaudio, #network, #battery {{
-  font-size: {round(18 * int(panel['scale']) / 100)}px;
-}}
-#clock {{
-  font-size: {round(12 * int(panel['scale']) / 100)}px;
-}}
-#custom-settings {{
-  margin-top: 12px;
-}}
-#custom-power {{
-  margin-bottom: 10px;
-}}
-"""
-    (d / "style.css").write_text(css, encoding="utf-8")
+    css = (ROOT / "config/waybar/style.css").read_text(encoding="utf-8")
+    colors = {
+        "base": p["base"] + f"{round(255 * int(panel['opacity']) / 100):02x}",
+        "border": p["border"], "hover": p["hover"], "text": p["fg"],
+        "muted": p["muted"], "accent": p["accent"],
+        "danger": p["danger"], "warning": "#925400" if p["mode"] == "light" else "#f1bf6a",
+    }
+    for name, color in colors.items():
+        css = re.sub(rf"@define-color {name} [^;]+;", f"@define-color {name} {color};", css)
+    if panel["position"] in ("left", "right"):
+        css = css.replace("window#waybar.vertical", "window#waybar")
+    if panel["compact"]:
+        orientation = "vertical" if panel["position"] in ("left", "right") else "horizontal"
+        css = css.replace(f"window#waybar.compact.{orientation}", "window#waybar")
+    css = css.replace('"Adwaita Sans"', f'"{p["family"]}"')
+    css = css.replace("font-size: 14px;", f"font-size: {p['pixels']}px;")
+    scale = int(panel["scale"]) / 100
+    css = re.sub(r"(\d+)px", lambda m: f"{max(1, round(int(m[1]) * scale))}px", css)
+    return write_changed(d / "style.css", css)
 
 
 def write_waybar_config(rt: Path, panel: dict[str, int | str]) -> bool:
@@ -288,10 +121,13 @@ def write_waybar_config(rt: Path, panel: dict[str, int | str]) -> bool:
     previous_raw = path.read_text(encoding="utf-8")
     config = json.loads(previous_raw)
     previous_normalized = json.dumps(config, ensure_ascii=False, indent=2)
+    config["image#plume"]["path"] = str(rt / "waybar/plume-logo.svg")
     config["position"] = panel["position"]
     vertical = panel["position"] in ("left", "right")
     left_modules = [module for module in config["modules-left"] if module != "tray"]
-    right_modules = [module for module in config["modules-right"] if module != "tray"]
+    right_modules = [module for module in config["modules-right"] if module not in ("tray", "memory")]
+    if panel["show_memory"]:
+        right_modules.insert(0, "memory")
     if vertical:
         left_modules.append("tray")
     else:
@@ -300,18 +136,27 @@ def write_waybar_config(rt: Path, panel: dict[str, int | str]) -> bool:
     config["modules-right"] = right_modules
     if panel["position"] in ("top", "bottom"):
         config.pop("width", None)
-        config["height"] = round(48 * int(panel["scale"]) / 100)
+        config["height"] = round(40 * int(panel["scale"]) / 100)
     else:
         config.pop("height", None)
         config["width"] = round(48 * int(panel["scale"]) / 100)
-    config["pulseaudio"]["format"] = "{icon}" if vertical else "{icon}  {volume}%"
-    config["clock"]["format"] = "{:%H:%M}" if vertical else "{:%d/%m/%Y  %H:%M}"
-    config["battery"]["format"] = "{icon}" if vertical else "{icon}  {capacity}%"
-    config["battery"]["format-charging"] = "󰂄" if vertical else "󰂄  {capacity}%"
-    config["image#plume"]["size"] = round((20 if vertical else 27) * int(panel["scale"]) / 100)
-    config["tray"]["icon-size"] = round(22 * int(panel["scale"]) / 100)
+    short = vertical or panel["compact"]
+    if "memory" in config:
+        config["memory"]["format"] = ("ОЗУ\n{percentage}%" if vertical else
+                                      "󰍛 {percentage}%" if short else "ОЗУ  {percentage}%")
+    config["pulseaudio"]["format"] = "{icon}" if short else "{icon}  {volume}%"
+    try:
+        config["clock"]["locale"] = locale.setlocale(locale.LC_TIME, "")
+    except locale.Error:
+        config["clock"].pop("locale", None)
+    config["clock"]["format"] = ("{:%H\n%M}" if vertical else
+                                 "{:%H:%M}" if short else "{:L%a, %e %b  %H:%M}")
+    config["battery"]["format"] = "{icon}" if short else "{icon}  {capacity}%"
+    config["battery"]["format-charging"] = "󰂄" if short else "󰂄  {capacity}%"
+    config["image#plume"]["size"] = round((22 if vertical else 24) * int(panel["scale"]) / 100)
+    config["tray"]["icon-size"] = round(18 * int(panel["scale"]) / 100)
     updated_text = json.dumps(config, ensure_ascii=False, indent=2)
-    path.write_text(updated_text, encoding="utf-8")
+    write_changed(path, updated_text)
     return updated_text != previous_normalized
 
 
@@ -327,13 +172,13 @@ def write_gtk_themes(rt: Path, p: dict[str, str]) -> None:
 @define-color theme_fg_color {p['fg']};
 @define-color theme_text_color {p['fg']};
 @define-color theme_selected_bg_color {p['accent']};
-@define-color theme_selected_fg_color #ffffff;
+@define-color theme_selected_fg_color {p['on_accent']};
 @define-color borders {p['border']};
-@define-color insensitive_bg_color {p['bg_alt']};
+@define-color insensitive_bg_color {p['base']};
 @define-color insensitive_fg_color {p['muted']};
 
-* {{
-  font-family: "Onest", "Sora", sans-serif;
+window, tooltip {{
+  font-family: "{p['family']}", sans-serif;
 }}
 window, .background {{
   background-color: {p['bg']};
@@ -344,15 +189,15 @@ window.csd .titlebar, window.csd .background {{
   border-radius: 0;
 }}
 menubar, toolbar, headerbar, .titlebar {{
-  background-color: {p['bg_alt']};
+  background-color: {p['base']};
   background-image: none;
   color: {p['fg']};
   border-color: {p['border']};
   box-shadow: none;
 }}
 .thunar .sidebar, .thunar .sidebar .view, .thunar treeview.sidebar {{
-  background-color: {p['bg_alt']};
-  color: {p['fg_dim']};
+  background-color: {p['base']};
+  color: {p['fg']};
 }}
 .thunar .standard-view .view, .thunar treeview.view, .thunar iconview.view {{
   background-color: {p['bg']};
@@ -360,12 +205,12 @@ menubar, toolbar, headerbar, .titlebar {{
 }}
 .thunar treeview.view:selected:focus, .thunar .sidebar .view:selected:focus {{
   background-color: {p['accent']};
-  color: #ffffff;
+  color: {p['on_accent']};
 }}
 entry {{
-  background-color: {p['bg_hover']};
+  background-color: {p['hover']};
   color: {p['fg']};
-  border: 1px solid {p['border_strong']};
+  border: 1px solid {p['border']};
   border-radius: 6px;
   box-shadow: none;
 }}
@@ -374,9 +219,9 @@ entry:focus {{
 }}
 button {{
   background-image: none;
-  background-color: {p['bg_hover']};
+  background-color: {p['hover']};
   color: {p['fg']};
-  border: 1px solid {p['border_strong']};
+  border: 1px solid {p['border']};
   border-radius: 6px;
   box-shadow: none;
 }}
@@ -393,8 +238,8 @@ headerbar button.titlebutton, .titlebar button.titlebutton {{
   color: {p['fg']};
 }}
 headerbar button.titlebutton:hover, .titlebar button.titlebutton:hover {{
-  background-color: {p['bg_hover']};
-  border-color: {p['border_strong']};
+  background-color: {p['hover']};
+  border-color: {p['border']};
 }}
 headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hover {{
   background-color: #e04f3e;
@@ -402,7 +247,7 @@ headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hov
   color: #ffffff;
 }}
 notebook > header {{
-  background-color: {p['bg_alt']};
+  background-color: {p['base']};
   border-color: {p['border']};
 }}
 notebook > header tab:checked {{
@@ -413,36 +258,36 @@ notebook > header tab:checked {{
 menu, .menu {{
   background-color: {p['bg']};
   color: {p['fg']};
-  border: 1px solid {p['border_strong']};
+  border: 1px solid {p['border']};
 }}
 menu menuitem:hover, .menu menuitem:hover {{
   background-color: {p['accent']};
-  color: #ffffff;
+  color: {p['on_accent']};
 }}
 """
-    (tdir / "gtk-3.0" / "gtk.css").write_text(gtk3, encoding="utf-8")
+    write_changed(tdir / "gtk-3.0/gtk.css", gtk3)
 
     gtk4 = f"""@import url("{p['gtk4_base']}");
 
 @define-color window_bg_color {p['bg']};
 @define-color window_fg_color {p['fg']};
-@define-color view_bg_color {p['bg_alt']};
+@define-color view_bg_color {p['base']};
 @define-color view_fg_color {p['fg']};
-@define-color headerbar_bg_color {p['bg_alt']};
+@define-color headerbar_bg_color {p['base']};
 @define-color headerbar_fg_color {p['fg']};
 @define-color headerbar_border_color {p['border']};
-@define-color card_bg_color {p['bg_alt']};
+@define-color card_bg_color {p['base']};
 @define-color card_fg_color {p['fg']};
 @define-color popover_bg_color {p['bg']};
 @define-color popover_fg_color {p['fg']};
 @define-color dialog_bg_color {p['bg']};
 @define-color dialog_fg_color {p['fg']};
 @define-color accent_bg_color {p['accent']};
-@define-color accent_fg_color #ffffff;
+@define-color accent_fg_color {p['on_accent']};
 @define-color accent_color {p['accent']};
 
-* {{
-  font-family: "Onest", "Sora", sans-serif;
+window, tooltip {{
+  font-family: "{p['family']}", sans-serif;
 }}
 window, window.background {{
   background-color: {p['bg']};
@@ -452,14 +297,14 @@ window.csd, window.csd headerbar, window.csd .titlebar {{
   border-radius: 0;
 }}
 headerbar, .titlebar {{
-  background-color: {p['bg_alt']};
+  background-color: {p['base']};
   background-image: none;
   color: {p['fg']};
   border-bottom: 1px solid {p['border']};
   box-shadow: none;
 }}
 notebook > header {{
-  background-color: {p['bg_alt']};
+  background-color: {p['base']};
   border-color: {p['border']};
 }}
 notebook > stack {{
@@ -468,13 +313,13 @@ notebook > stack {{
 popover > contents {{
   background-color: {p['bg']};
   color: {p['fg']};
-  border: 1px solid {p['border_strong']};
+  border: 1px solid {p['border']};
 }}
 button {{
   background-image: none;
-  background-color: {p['bg_hover']};
+  background-color: {p['hover']};
   color: {p['fg']};
-  border: 1px solid {p['border_strong']};
+  border: 1px solid {p['border']};
   box-shadow: none;
 }}
 button:hover {{
@@ -490,8 +335,8 @@ headerbar windowcontrols > button, .titlebar windowcontrols > button {{
   color: {p['fg']};
 }}
 headerbar windowcontrols > button:hover, .titlebar windowcontrols > button:hover {{
-  background-color: {p['bg_hover']};
-  border-color: {p['border_strong']};
+  background-color: {p['hover']};
+  border-color: {p['border']};
 }}
 headerbar windowcontrols > button.close:hover, .titlebar windowcontrols > button.close:hover {{
   background-color: #e04f3e;
@@ -499,75 +344,39 @@ headerbar windowcontrols > button.close:hover, .titlebar windowcontrols > button
   color: #ffffff;
 }}
 entry {{
-  background-color: {p['bg_alt']};
+  background-color: {p['base']};
   color: {p['fg']};
-  border: 1px solid {p['border_strong']};
+  border: 1px solid {p['border']};
 }}
 entry:focus-within {{
   border-color: {p['accent']};
 }}
 """
-    (tdir / "gtk-4.0" / "gtk.css").write_text(gtk4, encoding="utf-8")
+    write_changed(tdir / "gtk-4.0/gtk.css", gtk4)
 
 
-def write_mako(rt: Path, p: dict[str, str]) -> None:
+def write_mako(rt: Path, p: dict[str, str]) -> bool:
     d = rt / "mako"
     d.mkdir(parents=True, exist_ok=True)
-    cfg = f"""font=Onest 10
-background-color={p['bg']}
-text-color={p['fg']}
-border-color={p['accent']}
-border-size=1
-border-radius=8
-padding=12
-margin=10
-default-timeout=5000
-"""
-    (d / "config").write_text(cfg, encoding="utf-8")
+    cfg = (ROOT / "config/mako/config").read_text(encoding="utf-8")
+    fields = {"font": f"{p['family']} {p['size']}", "background-color": p["bg"],
+              "text-color": p["fg"], "border-color": p["border"]}
+    for key, value in fields.items():
+        cfg = re.sub(rf"^{key}=.*$", f"{key}={value}", cfg, flags=re.MULTILINE)
+    return write_changed(d / "config", cfg)
 
 
-def _wf_rgba(val: str) -> str:
-    s = val.strip()
-    if not s.startswith("#"):
-        return s
-    h = s.lstrip("#")
-    r = int(h[0:2], 16) / 255.0
-    g = int(h[2:4], 16) / 255.0
-    b = int(h[4:6], 16) / 255.0
-    a = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
-    return f"{r:.3f} {g:.3f} {b:.3f} {a:.3f}"
-
-
-def update_wayfire(rt: Path, p: dict[str, str]) -> None:
-    wf = rt / "wayfire" / "wayfire.ini"
-    if not wf.is_file():
-        return
-    txt = wf.read_text(encoding="utf-8")
-    subs = [
-        (r"^active_color\s*=.*$", f"active_color = {_wf_rgba(p['wf_active'])}"),
-        (r"^inactive_color\s*=.*$", f"inactive_color = {_wf_rgba(p['wf_inactive'])}"),
-        (r"^border_color\s*=.*$", f"border_color = {_wf_rgba(p['wf_border'])}"),
-        (r"^font_color\s*=.*$", f"font_color = {_wf_rgba(p['wf_font'])}"),
-        (r"^background_color\s*=.*$", f"background_color = {_wf_rgba(p['wf_bg'])}"),
-    ]
-    for pat, repl in subs:
-        txt = re.sub(pat, repl, txt, flags=re.MULTILINE)
-    wf.write_text(txt, encoding="utf-8")
-
-
-
-def write_logo(rt: Path, mode: str) -> None:
-    root = Path(os.environ.get("PLUME_ROOT") or "/usr/share/plume")
-    src = root / "assets" / "plume-logo-clean.svg"
+def write_logo(rt: Path, mode: str) -> bool:
+    src = ROOT / "assets" / "plume-logo-clean.svg"
     if not src.is_file():
-        return
+        return False
     svg = src.read_text(encoding="utf-8")
     if mode == "light":
         svg = re.sub(r"#[0-9a-fA-F]{6}\b", "#1c212b", svg)
         svg = re.sub(r"#[0-9a-fA-F]{3}\b", "#1c212b", svg)
     d = rt / "waybar"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "plume-logo.svg").write_text(svg, encoding="utf-8")
+    return write_changed(d / "plume-logo.svg", svg)
 
 
 def main() -> None:
@@ -576,39 +385,50 @@ def main() -> None:
     if not rt_env:
         return
     rt = Path(rt_env)
+    # Serialize sliders, quick settings and theme changes from different clients.
+    with (rt / "config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if "--input" in sys.argv:
+            configure_wayfire(rt)
+        else:
+            apply_theme(rt, no_reload)
+
+
+def apply_theme(rt: Path, no_reload: bool) -> None:
     mode, accent = load_theme()
     panel = load_panel()
     p = palette(mode, accent)
+    panel["compact"] = compact_panel(panel, int(p["pixels"]))
 
-    write_logo(rt, mode)
-    write_waybar_css(rt, p, panel)
-    waybar_cfg_changed = write_waybar_config(rt, panel)
+    logo_changed = write_logo(rt, mode)
+    css_changed = write_waybar_css(rt, p, panel)
+    config_changed = write_waybar_config(rt, panel)
+    if not no_reload and (config_changed or css_changed or logo_changed):
+        request("panel" if config_changed else "theme")
+    if "--panel" in sys.argv:
+        return
+
+    try:
+        subprocess.run(
+            ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme",
+             "prefer-light" if mode == "light" else "prefer-dark"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
     write_gtk_themes(rt, p)
-    write_mako(rt, p)
-    update_wayfire(rt, p)
+    mako_changed = write_mako(rt, p)
+    configure_wayfire(rt, p, update_input="--typography" in sys.argv)
 
-    if not no_reload:
-        if waybar_cfg_changed and subprocess.run(
-            ["pgrep", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
-        ).returncode == 0:
-            subprocess.run(["pkill", "-x", "waybar"], check=False)
-            env = os.environ.copy()
-            env["GDK_BACKEND"] = "wayland"
-            proc = subprocess.Popen(
-                ["waybar", "-c", str(rt / "waybar" / "config.jsonc"), "-s", str(rt / "waybar" / "style.css")],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            pids_path = rt / "pids"
-            if pids_path.is_file():
-                with pids_path.open("a", encoding="utf-8") as handle:
-                    handle.write(f"{proc.pid}\n")
-        else:
-            subprocess.run(["pkill", "-USR2", "-x", "waybar"], check=False)
-        subprocess.run(["pkill", "-USR2", "-x", "plume-dock"], check=False)
-        subprocess.run(["makoctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if no_reload:
+        return
+    if mako_changed and (rt / "control").is_socket():
+        try:
+            subprocess.run(["makoctl", "reload"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=3, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 if __name__ == "__main__":

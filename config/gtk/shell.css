@@ -1,0 +1,449 @@
+/* The same controls are used in Plume windows and layer-shell surfaces. */
+window.plume-app, window.pf-dialog, window.dialog {
+  background: @plume_bg;
+  color: @plume_fg;
+  border-radius: 12px;
+}
+window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen { border-radius: 0; }
+/* GtkAlertDialog has a separate title strip and action area. Their GTK
+ * theme may still be the one the process started with. */
+window.dialog.message .titlebar, window.dialog.message .dialog-vbox,
+window.dialog.message .dialog-action-box, window.dialog.message .dialog-action-area {
+  background: @plume_bg;
+  color: @plume_fg;
+  border: none;
+  box-shadow: none;
+}
+window.dialog.message .dialog-action-area {
+  padding: 8px 12px 12px;
+}
+window.dialog.message .dialog-action-area button {
+  background: @plume_control;
+  color: @plume_fg;
+  border: none;
+  border-radius: 8px;
+  margin: 0 4px;
+  padding: 8px 16px;
+  min-height: 20px;
+  box-shadow: none;
+}
+window.dialog.message .dialog-action-area button:hover { background: @plume_hover; }
+window.dialog.message .dialog-action-area button.default {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+window.dialog.message .dialog-action-area button.default:hover { background: @plume_accent_hover; }
+.plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
+  min-height: 44px;
+  padding: 0 8px;
+  background: @plume_base;
+  color: @plume_fg;
+  border-bottom: 1px solid @plume_line;
+  box-shadow: none;
+}
+headerbar .title, headerbar .plume-title { font-weight: 500; }
+headerbar windowcontrols > button {
+  color: @plume_fg;
+  min-width: 32px;
+  min-height: 32px;
+  border: none;
+  padding: 0;
+  margin: 0 2px;
+  border-radius: 8px;
+  box-shadow: none;
+  background: transparent;
+}
+headerbar windowcontrols > button > image {
+  background: transparent;
+  box-shadow: none;
+}
+headerbar windowcontrols > button:hover { background: @plume_hover; }
+headerbar windowcontrols > button.close:hover { background: #c93340; color: white; }
+window:backdrop headerbar windowcontrols, window:backdrop headerbar .title { opacity: 0.65; }
+button:focus-visible, row:focus-visible, switch:focus-visible, tab:focus-visible,
+scale:focus-visible slider, gridview > child:focus-visible {
+  outline: 2px solid @plume_highlight;
+  outline-offset: -2px;
+}
+entry, passwordentry, searchentry {
+  min-height: 26px;
+  padding: 4px 12px;
+  background: @plume_card;
+  color: @plume_fg;
+  border: 1px solid @plume_line;
+  border-radius: 8px;
+  outline: none;
+  box-shadow: none;
+}
+entry:focus-within, passwordentry:focus-within, searchentry:focus-within {
+  border-color: @plume_highlight;
+  box-shadow: 0 0 0 1px alpha(@plume_highlight, 0.18);
+}
+entry text, passwordentry text, searchentry text { outline: none; }
+entry placeholder, searchentry placeholder, searchentry image,
+entry image, entry text > placeholder, searchentry text > placeholder {
+  color: @plume_muted;
+  opacity: 1;
+}
+scrollbar { background: transparent; }
+scrollbar slider {
+  background: alpha(@plume_fg, 0.28);
+  border: 0;
+  min-width: 5px;
+  min-height: 5px;
+  border-radius: 6px;
+}
+scrollbar slider:hover { background: alpha(@plume_fg, 0.52); }
+searchentry image:first-child { margin-right: 8px; }
+entry selection, searchentry selection, label selection {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+tooltip, tooltip label { color: @plume_fg; }
+tooltip { background: @plume_card; border: 1px solid @plume_border; border-radius: 8px; }
+.plume-app popover > contents, popover.pf-menu > contents {
+  background: @plume_card;
+  color: @plume_fg;
+  border: 1px solid @plume_line;
+  border-radius: 12px;
+  padding: 4px;
+}
+.plume-app popover listview { background: transparent; color: @plume_fg; }
+.plume-app popover listview > row, .plume-app popover modelbutton {
+  min-height: 24px;
+  padding: 4px 12px;
+  border-radius: 8px;
+}
+.plume-app popover listview > row:hover, .plume-app popover modelbutton:hover {
+  background: @plume_hover;
+  color: @plume_fg;
+}
+.plume-app popover listview > row:selected { background: @plume_selection; color: @plume_fg; }
+
+
+window.plume-desktop-bg { background: @plume_base; }
+.desktop-item {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 10px;
+  padding: 8px 4px;
+  min-width: 100px;
+}
+.desktop-item:hover { background: alpha(@plume_bg, 0.35); }
+.desktop-item label {
+  padding: 3px 7px;
+  background: rgba(8, 12, 20, 0.6);
+  color: white;
+  border-radius: 5px;
+}
+window.plume-overlay, window.plume-dock-win {
+  background: transparent;
+  box-shadow: none;
+}
+.plume-surface, popover.plume-dmenu > contents, popover.dock-menu > contents {
+  background: @plume_bg;
+  color: @plume_fg;
+  border: 1px solid @plume_border;
+  border-radius: 16px;
+  padding: 16px;
+  box-shadow: 0 3px 9px rgba(0, 0, 0, 0.16);
+}
+.plume-surface separator, .plume-dmenu separator, .dock-menu separator {
+  background: @plume_border;
+  min-height: 1px;
+}
+.plume-surface list, .plume-surface listview, .plume-surface row {
+  background: transparent;
+  color: @plume_fg;
+}
+.plume-section, .net-section, .audio-section, .cal-section {
+  background: @plume_card;
+  color: @plume_fg;
+  border-radius: 12px;
+  padding: 12px;
+}
+.plume-heading, .net-heading, .audio-heading, .shot-title, .clip-title {
+  font-size: 1.21em;
+  font-weight: 600;
+}
+.plume-title, .net-title, .audio-title, .cal-title { font-weight: 500; }
+.plume-muted, .net-muted, .audio-status, .cal-muted, .clip-muted {
+  font-size: 0.93em;
+  color: @plume_muted;
+}
+.plume-surface button, button.plume-action, button.plume-icon,
+button.ps-btn, button.ps-btn-primary, button.ps-btn-danger, .ps-page dropdown > button,
+.ps-page menubutton > button, .plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
+window.pf-dialog button.text-button {
+  background: @plume_control;
+  color: @plume_fg;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 4px 12px;
+  box-shadow: none;
+  min-height: 26px;
+}
+button, .ps-nav row, .launcher list row, notebook tab {
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+.plume-surface button.plume-action, button.plume-action {
+  background: transparent;
+  border-color: transparent;
+  min-height: 26px;
+  padding: 4px 8px;
+}
+.plume-surface button.plume-icon, button.plume-icon {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px;
+  background: transparent;
+  border-color: transparent;
+}
+.plume-surface button:hover, button.plume-icon:hover, button.plume-action:hover,
+button.ps-btn:hover, .plume-app dropdown > button:hover, .ps-page menubutton > button:hover,
+button.pt-btn:hover, button.pi-btn:hover, window.pf-dialog button.text-button:hover {
+  background: alpha(@plume_fg, 0.13);
+}
+.plume-surface button:disabled, .plume-app button:disabled {
+  color: @plume_muted;
+  opacity: 0.70;
+}
+/* The base GTK theme dims both a disabled button and each of its images. */
+.plume-surface button:disabled, .plume-surface button:disabled image,
+.plume-app button:disabled, .plume-app button:disabled image { -gtk-icon-filter: none; }
+.plume-surface button.net-primary, .plume-surface button.primary, button.ps-btn-primary,
+button.pt-primary, window.pf-dialog button.suggested-action {
+  color: @plume_on_accent;
+  background: @plume_accent;
+  border-color: transparent;
+  font-weight: 600;
+}
+button.ps-btn-primary:hover, button.pt-primary:hover, .plume-surface button.primary:hover,
+window.pf-dialog button.suggested-action:hover {
+  background: @plume_accent_hover;
+}
+button.ps-btn-primary:disabled, button.pt-primary:disabled, .plume-surface button.primary:disabled {
+  color: @plume_muted;
+  background: @plume_control;
+}
+.plume-surface button.net-row-active, .plume-surface button.selected {
+  background: @plume_selection;
+  border-color: alpha(@plume_highlight, 0.20);
+}
+.plume-surface button.destructive { color: @plume_danger; }
+.plume-surface switch, .ps-page switch {
+  min-width: 38px;
+  min-height: 18px;
+  padding: 3px;
+  background: mix(@plume_border, @plume_muted, 0.5);
+  border: none;
+  border-radius: 14px;
+  box-shadow: none;
+}
+.plume-surface switch:checked, .ps-page switch:checked { background: @plume_accent; }
+.plume-surface switch slider, .ps-page switch slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: 0;
+  border: none;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px alpha(black, 0.25);
+}
+.plume-surface switch:disabled, .ps-page switch:disabled, .ps-page scale:disabled { opacity: 0.55; }
+.plume-surface scale trough, .ps-page scale trough,
+.plume-surface scale highlight, .ps-page scale highlight {
+  min-height: 5px;
+  min-width: 5px;
+  background: alpha(@plume_fg, 0.15);
+  border: none;
+  border-radius: 5px;
+  box-shadow: none;
+}
+.plume-surface scale highlight, .ps-page scale highlight { background: @plume_accent; }
+.plume-surface scale slider, .ps-page scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: -6px 0;
+  border-radius: 9px;
+  background: white;
+  border: 1px solid alpha(black, 0.18);
+  box-shadow: 0 1px 3px alpha(black, 0.16);
+}
+.ps-page scale value, .audio-value {
+  color: @plume_muted;
+  min-width: 48px;
+  font-feature-settings: "tnum";
+}
+.ps-page scale marks { color: @plume_muted; font-size: 0.93em; }
+.net-card { min-width: 25em; }
+.audio-card { min-width: 344px; }
+.device-row { min-height: 44px; padding: 4px 8px; border-radius: 8px; }
+.device-row.connected { background: @plume_selection; }
+.ps-page .error { color: @plume_danger; }
+.plume-surface button.plume-icon.muted, .ps-page button.plume-icon.muted {
+  color: @plume_danger;
+  background: alpha(@plume_danger, 0.12);
+}
+.audio-section dropdown > button {
+  background: mix(@plume_card, @plume_fg, 0.04);
+}
+.audio-section dropdown > button:hover { background: @plume_hover; }
+.audio-section dropdown:disabled > button { opacity: 1; }
+.audio-section dropdown popover contents {
+  background: @plume_bg;
+  color: @plume_fg;
+  border: 1px solid @plume_border;
+  padding: 4px;
+}
+.audio-section dropdown listview row { border-radius: 6px; padding: 6px; }
+.audio-section dropdown listview row:selected { background: @plume_selection; }
+.osd-card { min-width: 272px; padding: 12px 16px; box-shadow: none; }
+.osd-card image { color: @plume_highlight; }
+.osd-val { font-weight: 600; font-feature-settings: "tnum"; }
+.osd-bar trough, .osd-bar progress {
+  min-height: 6px;
+  border: 0;
+  border-radius: 4px;
+  box-shadow: none;
+  background: @plume_border;
+}
+.osd-bar progress { background: @plume_accent; }
+.shot-card { min-width: 312px; }
+.clip-card { min-width: 392px; }
+.clip-card button.clip-item { padding: 8px 12px; }
+.clip-card .clip-entry image { margin-right: 8px; color: @plume_muted; }
+popover.plume-dmenu > contents, popover.dock-menu > contents {
+  min-width: 224px;
+  padding: 4px;
+  border-radius: 12px;
+}
+.plume-dmenu separator { margin: 4px 8px; }
+
+.power-menu { min-width: 224px; padding: 12px; }
+.power-menu button.armed {
+  background: alpha(@plume_danger, 0.14);
+  color: @plume_danger;
+}
+.plume-surface .section-label {
+  font-weight: 500;
+  color: @plume_muted;
+  font-size: 0.93em;
+  padding: 0 8px;
+}
+.launcher { min-width: 26em; }
+.launcher entry { min-height: 30px; padding: 4px 8px; }
+.launcher entry image { color: @plume_muted; margin-right: 8px; }
+.launcher button.favorite {
+  min-width: 6em;
+  padding: 8px 2px;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+}
+.launcher button.favorite label { font-size: 0.93em; }
+.launcher button.favorite:hover { background: @plume_hover; }
+.launcher list row {
+  border-radius: 8px;
+  min-height: 32px;
+  padding: 4px 4px 4px 8px;
+}
+.launcher list row:hover { background: @plume_hover; }
+.launcher list row:selected { background: @plume_selection; }
+.launcher list row:selected:hover { background: mix(@plume_selection, @plume_highlight, 0.08); }
+.launcher button.pin { color: @plume_muted; opacity: 0; }
+.launcher button.pin.pinned { color: @plume_highlight; opacity: 1; }
+.launcher row:hover button.pin, .launcher row:selected button.pin, .launcher button.pin:focus { opacity: 1; }
+.plume-surface .error { color: @plume_danger; }
+.plume-surface.control { min-width: 352px; }
+.plume-surface button.control-tile {
+  background: @plume_card;
+  padding: 12px;
+  border-radius: 12px;
+  min-height: 38px;
+}
+.plume-surface button.control-tile:hover { background: @plume_hover; }
+.plume-surface button.control-tile:disabled {
+  background: transparent;
+  border-color: @plume_line;
+  color: @plume_muted;
+  opacity: 1;
+}
+.plume-surface button.control-tile image { color: @plume_muted; }
+.plume-surface button.control-tile:disabled image { opacity: 0.85; }
+.plume-surface button.control-tile.selected { background: @plume_selection; }
+.plume-surface button.control-tile.selected:hover {
+  background: mix(@plume_selection, @plume_accent, 0.16);
+}
+.plume-surface button.selected image { color: @plume_highlight; }
+.plume-surface button.selected .plume-muted { color: @plume_secondary; }
+.plume-surface .cal-time { font-size: 1.86em; font-weight: 500; font-feature-settings: "tnum"; }
+.plume-surface calendar {
+  background: transparent;
+  color: @plume_fg;
+  border: none;
+  font-feature-settings: "tnum";
+}
+.plume-surface calendar button {
+  min-height: 24px;
+  padding: 2px 4px;
+  background: transparent;
+  border: none;
+}
+.plume-surface calendar button:hover { background: @plume_hover; }
+.plume-surface calendar grid label {
+  min-height: 24px;
+  min-width: 28px;
+  padding: 2px;
+  border-radius: 8px;
+}
+.plume-surface calendar grid label.day-name,
+.plume-surface calendar grid label.other-month { color: @plume_muted; }
+.plume-surface calendar grid label.today { box-shadow: inset 0 0 0 1px @plume_accent; }
+.plume-surface calendar grid label.day-number:selected {
+  color: @plume_on_accent;
+  background: @plume_accent;
+  font-weight: 600;
+}
+.plume-surface .notice {
+  background: @plume_card;
+  border-radius: 12px;
+  padding: 12px;
+}
+.plume-surface .notice-body { font-size: 0.93em; color: @plume_secondary; }
+.plume-surface .notice button.plume-icon { min-width: 20px; min-height: 20px; }
+.plume-surface .notice image { color: @plume_muted; }
+
+.plume-dock-bar {
+  color: @plume_fg;
+  border: 1px solid @plume_border;
+  border-radius: 16px;
+  padding: 4px;
+}
+.plume-dock-bar separator { margin: 8px 4px; background: @plume_border; }
+.plume-dock-bar.vertical separator { margin: 4px 8px; }
+button.plume-dock-item {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 12px;
+  padding: 0;
+  color: @plume_fg;
+}
+button.plume-dock-item:hover { background: @plume_hover; }
+button.plume-dock-item.active { background: @plume_control; }
+button.plume-dock-item.active:hover { background: @plume_hover; }
+button.plume-dock-item.minimized image { opacity: 0.6; }
+.plume-dock-dot {
+  min-width: 5px;
+  min-height: 3px;
+  margin: 3px;
+  border-radius: 2px;
+  background: @plume_muted;
+}
+.active .plume-dock-dot { min-width: 16px; background: @plume_highlight; }
+.plume-dock-dot.side { min-width: 3px; min-height: 5px; }
+.active .plume-dock-dot.side { min-width: 3px; min-height: 16px; }

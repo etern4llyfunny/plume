@@ -5,107 +5,89 @@ SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 if [ -n "${PLUME_ROOT:-}" ] && [ -d "$PLUME_ROOT/config" ]; then
   ROOT="$PLUME_ROOT"
-elif [ -d "/usr/share/plume/config" ]; then
-  ROOT="/usr/share/plume"
-else
+elif [ -d "$SELF_DIR/config/wayfire" ]; then
   ROOT="$SELF_DIR"
+elif [ -d "$SELF_DIR/../share/plume/config" ]; then
+  ROOT="$(CDPATH= cd -- "$SELF_DIR/../share/plume" && pwd)"
+else
+  ROOT="/usr/share/plume"
+fi
+if [ ! -r "$ROOT/config/wayfire/wayfire.ini" ]; then
+  printf 'plume: конфигурация Wayfire не найдена в %s\n' "$ROOT" >&2
+  exit 1
 fi
 
-if [ -x "$SELF_DIR/plume-launcher" ]; then
-  export PATH="$SELF_DIR:$PATH"
+DATA_DIR="$ROOT/share"
+PLUGIN_DIR="$SELF_DIR"
+if [ ! -d "$DATA_DIR/wayfire/metadata" ]; then
+  DATA_DIR="$(dirname -- "$ROOT")"
+  PLUGIN_DIR="$(dirname -- "$DATA_DIR")/lib/wayfire"
 fi
 
-if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+# Do not mix an incomplete development build with an installed session.
+for app in plume-services plume-apply-theme plume-pinned plume-desktop plume-launcher plume-dock plume-power; do
+  if [ ! -x "$SELF_DIR/$app" ]; then
+    printf 'plume: не найден %s/%s. Проверь установку или выполни make на хосте.\n' "$SELF_DIR" "$app" >&2
+    exit 1
+  fi
+done
+export PATH="$SELF_DIR:$PATH"
+if ! command -v wayfire >/dev/null 2>&1; then
+  printf 'plume: для запуска нужен Wayfire\n' >&2
+  exit 1
+fi
+
+if [ "${PLUME_PRIVATE_DBUS:-0}" = 1 ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
   export PLUME_NESTED=1
 else
   export PLUME_NESTED=0
 fi
 
-RT_DIR="${XDG_RUNTIME_DIR:-/tmp}/plume-$$"
+RT_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/plume-XXXXXXXX")"
 mkdir -p "$RT_DIR/waybar" "$RT_DIR/wayfire" "$RT_DIR/mako" \
          "$RT_DIR/share/themes/Plume/gtk-3.0" "$RT_DIR/share/themes/Plume/gtk-4.0"
 
+SUPERVISOR=""
 cleanup() {
-  if [ -f "$RT_DIR/pids" ]; then
-    while read -r pid; do
-      kill "$pid" 2>/dev/null || true
-    done < "$RT_DIR/pids"
+  trap - EXIT INT TERM HUP
+  if [ -n "$SUPERVISOR" ]; then
+    kill -TERM "$SUPERVISOR" 2>/dev/null || true
+    wait "$SUPERVISOR" 2>/dev/null || true
   fi
-  rm -rf "$RT_DIR"
-  if [ -n "${PLUME_NESTED_CFG:-}" ] && [ -d "$PLUME_NESTED_CFG" ]; then
-    rm -rf "$PLUME_NESTED_CFG"
-  fi
+  rm -rf -- "$RT_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
-XKB_LAYOUT=""
-XKB_OPTIONS=""
-for envf in "$HOME/.config/plume/keyboard.env" "/etc/environment"; do
-  if [ -f "$envf" ]; then
-    [ -z "$XKB_LAYOUT" ] && XKB_LAYOUT="$(sed -n 's/^XKB_DEFAULT_LAYOUT=//p' "$envf" | head -n 1 | tr -d '"'\'' ')"
-    [ -z "$XKB_OPTIONS" ] && XKB_OPTIONS="$(sed -n 's/^XKB_DEFAULT_OPTIONS=//p' "$envf" | head -n 1 | tr -d '"'\'' ')"
+HOST_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+mkdir -p "$HOST_CFG/plume"
+if [ "${PLUME_PRIVATE_DBUS:-0}" = 1 ]; then
+  # Isolate theme overrides and dconf while keeping the user's Plume preferences.
+  export XDG_CONFIG_HOME="$RT_DIR/config"
+  mkdir -p "$XDG_CONFIG_HOME/gtk-3.0" "$XDG_CONFIG_HOME/gtk-4.0"
+  for item in plume user-dirs.dirs user-dirs.locale gtk-3.0/bookmarks; do
+    if [ -e "$HOST_CFG/$item" ]; then
+      ln -s "$HOST_CFG/$item" "$XDG_CONFIG_HOME/$item"
+    fi
+  done
+  if [ -f "$HOST_CFG/mimeapps.list" ]; then
+    cp "$HOST_CFG/mimeapps.list" "$XDG_CONFIG_HOME/mimeapps.list"
   fi
-done
-[ -n "$XKB_LAYOUT" ] || XKB_LAYOUT="us,ru"
-[ -n "$XKB_OPTIONS" ] || XKB_OPTIONS="grp:alt_shift_toggle"
-
-MOUSE_CFG="$HOME/.config/plume/mouse.ini"
-read_mouse_pref() {
-  key="$1"
-  fallback="$2"
-  value=""
-  if [ -f "$MOUSE_CFG" ]; then
-    value="$(sed -n "s/^${key}=//p" "$MOUSE_CFG" | head -n 1 | tr -d ' ')"
-  fi
-  [ -n "$value" ] || value="$fallback"
-  printf '%s' "$value"
-}
-
-MOUSE_CURSOR_SPEED="$(read_mouse_pref mouse_cursor_speed 0.0)"
-MOUSE_SCROLL_SPEED="$(read_mouse_pref mouse_scroll_speed 1.0)"
-TOUCHPAD_CURSOR_SPEED="$(read_mouse_pref touchpad_cursor_speed 0.0)"
-TOUCHPAD_SCROLL_SPEED="$(read_mouse_pref touchpad_scroll_speed 1.0)"
-NATURAL_SCROLL="$(read_mouse_pref natural_scroll false)"
-TAP_TO_CLICK="$(read_mouse_pref tap_to_click true)"
-DISABLE_TOUCHPAD_WHILE_TYPING="$(read_mouse_pref disable_touchpad_while_typing true)"
-
-sed \
-  -e "s|@XKB_LAYOUT@|$XKB_LAYOUT|g" \
-  -e "s|@XKB_OPTIONS@|$XKB_OPTIONS|g" \
-  -e "s|@MOUSE_CURSOR_SPEED@|$MOUSE_CURSOR_SPEED|g" \
-  -e "s|@TOUCHPAD_CURSOR_SPEED@|$TOUCHPAD_CURSOR_SPEED|g" \
-  -e "s|@NATURAL_SCROLL@|$NATURAL_SCROLL|g" \
-  -e "s|@TAP_TO_CLICK@|$TAP_TO_CLICK|g" \
-  -e "s|@DISABLE_TOUCHPAD_WHILE_TYPING@|$DISABLE_TOUCHPAD_WHILE_TYPING|g" \
-  -e "s|@AUTOSTART@|$ROOT/config/wayfire/autostart|g" \
-  "$ROOT/config/wayfire/wayfire.ini" > "$RT_DIR/wayfire/wayfire.ini"
-
-USE_SERVER_DECOR=1
-if [ -f "$SELF_DIR/libplumedecor.so" ] ||
-   [ -f /usr/lib/wayfire/libplumedecor.so ] ||
-   [ -f /usr/lib64/wayfire/libplumedecor.so ]; then
-  :
-elif [ -f /usr/lib/wayfire/libgtkdecor.so ] ||
-     [ -f /usr/lib64/wayfire/libgtkdecor.so ]; then
-  sed -i 's/ plumedecor / gtkdecor /' "$RT_DIR/wayfire/wayfire.ini"
-else
-  USE_SERVER_DECOR=0
-  sed -i 's/ plumedecor / decoration /' "$RT_DIR/wayfire/wayfire.ini"
-  sed -i 's/^preferred_decoration_mode[[:space:]]*=.*/preferred_decoration_mode = client/' "$RT_DIR/wayfire/wayfire.ini"
 fi
+CFG="$HOST_CFG/plume"
 
-set_input_option() {
-  key="$1"
-  value="$2"
-  file="$RT_DIR/wayfire/wayfire.ini"
-  if grep -q "^${key}[[:space:]]*=" "$file"; then
-    sed -i -E "s|^${key}[[:space:]]*=.*$|${key} = ${value}|" "$file"
+PLUME_DECORATOR=plumedecor
+if [ ! -f "$PLUGIN_DIR/libplumedecor.so" ] &&
+   [ ! -f /usr/lib/wayfire/libplumedecor.so ] &&
+   [ ! -f /usr/lib64/wayfire/libplumedecor.so ]; then
+  if [ -f /usr/lib/wayfire/libgtkdecor.so ] ||
+     [ -f /usr/lib64/wayfire/libgtkdecor.so ]; then
+    PLUME_DECORATOR=gtkdecor
   else
-    sed -i "/^\[input\]$/a ${key} = ${value}" "$file"
+    PLUME_DECORATOR=decoration
   fi
-}
-set_input_option mouse_scroll_speed "$MOUSE_SCROLL_SPEED"
-set_input_option touchpad_scroll_speed "$TOUCHPAD_SCROLL_SPEED"
+fi
+export PLUME_DECORATOR
 
 read_plume_pref() {
   file="$1"
@@ -119,11 +101,14 @@ read_plume_pref() {
   printf '%s' "$value"
 }
 
-ACCESS_CFG="$HOME/.config/plume/accessibility.ini"
+ACCESS_CFG="$CFG/accessibility.ini"
 ACCESS_LARGE_TEXT="$(read_plume_pref "$ACCESS_CFG" large_text false)"
 ACCESS_REDUCE_MOTION="$(read_plume_pref "$ACCESS_CFG" reduce_motion false)"
 ACCESS_CURSOR_SIZE="$(read_plume_pref "$ACCESS_CFG" cursor_size 24)"
-set_input_option cursor_size "$ACCESS_CURSOR_SIZE"
+case "$ACCESS_CURSOR_SIZE" in
+  1[6-9]|[2-5][0-9]|6[0-4]) ;;
+  *) ACCESS_CURSOR_SIZE=24 ;;
+esac
 
 has_cursor_theme() {
   theme="$1"
@@ -146,35 +131,35 @@ if ! has_cursor_theme "$CURSOR_THEME"; then
 fi
 export XCURSOR_THEME="$CURSOR_THEME"
 export XCURSOR_SIZE="$ACCESS_CURSOR_SIZE"
-set_input_option cursor_theme "$CURSOR_THEME"
 
 if [ "$PLUME_NESTED" = "1" ] || [ -d /sys/module/nvidia_drm ]; then
   export WLR_NO_HARDWARE_CURSORS="${WLR_NO_HARDWARE_CURSORS:-1}"
 fi
-if [ "$ACCESS_REDUCE_MOTION" = "true" ]; then
-  sed -i -E \
-    -e 's|^duration[[:space:]]*=.*$|duration = 0ms linear|' \
-    -e 's|^zoom_duration[[:space:]]*=.*$|zoom_duration = 0ms linear|' \
-    -e 's|^fade_duration[[:space:]]*=.*$|fade_duration = 0ms linear|' \
-    -e 's|^squeezimize_duration[[:space:]]*=.*$|squeezimize_duration = 0ms linear|' \
-    "$RT_DIR/wayfire/wayfire.ini"
-fi
-
-sed -e "s|/usr/share/plume/assets/plume-logo-clean.svg|$RT_DIR/waybar/plume-logo.svg|g" -e "s|/usr/share/plume|$ROOT|g" "$ROOT/config/waybar/config.jsonc" > "$RT_DIR/waybar/config.jsonc"
+cp "$ROOT/config/waybar/config.jsonc" "$RT_DIR/waybar/config.jsonc"
 
 export PLUME_ROOT="$ROOT"
 export PLUME_RUNTIME="$RT_DIR"
-export XDG_DATA_DIRS="$RT_DIR/share:$ROOT/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+# A source checkout or staging prefix has no distribution-managed MIME cache.
+# Index only our desktop files, in this session's private data directory.
+if [ "$DATA_DIR" != /usr/share ] && command -v update-desktop-database >/dev/null 2>&1; then
+  apps="$RT_DIR/share/applications"
+  mkdir -p "$apps"
+  for entry in "$DATA_DIR"/applications/plume-*.desktop; do
+    [ -f "$entry" ] && ln -s "$entry" "$apps/"
+  done
+  update-desktop-database -q "$apps" || true
+fi
+export XDG_DATA_DIRS="$RT_DIR/share:$DATA_DIR:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export XDG_CONFIG_DIRS="$ROOT/config:${XDG_CONFIG_DIRS:-/etc/xdg}"
 export XDG_CURRENT_DESKTOP="Plume:wayfire:wlroots"
 export XDG_SESSION_DESKTOP="Plume"
 export DESKTOP_SESSION="plume"
 export XDG_SESSION_TYPE="wayland"
-export WAYFIRE_PLUGIN_PATH="$SELF_DIR:/usr/lib/wayfire:/usr/lib64/wayfire${WAYFIRE_PLUGIN_PATH:+:$WAYFIRE_PLUGIN_PATH}"
-export WAYFIRE_PLUGIN_XML_PATH="$ROOT/share/wayfire/metadata:/usr/share/wayfire/metadata${WAYFIRE_PLUGIN_XML_PATH:+:$WAYFIRE_PLUGIN_XML_PATH}"
+export WAYFIRE_PLUGIN_PATH="$PLUGIN_DIR:/usr/lib/wayfire:/usr/lib64/wayfire${WAYFIRE_PLUGIN_PATH:+:$WAYFIRE_PLUGIN_PATH}"
+export WAYFIRE_PLUGIN_XML_PATH="$DATA_DIR/wayfire/metadata:/usr/share/wayfire/metadata${WAYFIRE_PLUGIN_XML_PATH:+:$WAYFIRE_PLUGIN_XML_PATH}"
 # Let Plume's flat Wayfire decorator draw unified rectangular controls for regular
 # windows; avoid falling back to Wayfire's circular default buttons for GTK apps.
-if [ "$USE_SERVER_DECOR" = "1" ]; then
+if [ "$PLUME_DECORATOR" != "decoration" ]; then
   export GTK_CSD=0
 fi
 # Keep GTK button layout scoped to Plume, without changing GNOME's dconf.
@@ -207,9 +192,11 @@ fi
 unset GDMSESSION GNOME_DESKTOP_SESSION_ID
 
 plume-apply-theme --no-reload
-plume-pinned apply-runtime "$RT_DIR"
+plume-pinned init
 
-wayfire -c "$RT_DIR/wayfire/wayfire.ini" &
-WM_PID=$!
-echo "$WM_PID" > "$RT_DIR/wm.pid"
-wait "$WM_PID"
+plume-services run &
+SUPERVISOR=$!
+status=0
+wait "$SUPERVISOR" || status=$?
+SUPERVISOR=""
+exit "$status"

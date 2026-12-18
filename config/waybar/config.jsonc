@@ -1,8 +1,8 @@
 {
   "layer": "top",
   "position": "top",
-  "height": 48,
-  "spacing": 4,
+  "height": 40,
+  "spacing": 2,
   "modules-left": [
     "image#plume",
     "custom/ws1",
@@ -11,20 +11,20 @@
     "custom/ws4",
     "custom/ws5"
   ],
-  "modules-center": [],
+  "modules-center": ["clock"],
   "modules-right": [
     "tray",
+    "memory",
     "custom/kbd",
-    "pulseaudio",
-    "clock",
     "network",
+    "pulseaudio",
     "battery",
     "custom/settings",
     "custom/power"
   ],
   "image#plume": {
     "path": "/usr/share/plume/assets/plume-logo-clean.svg",
-    "size": 27,
+    "size": 24,
     "on-click": "plume-launcher",
     "tooltip": false
   },
@@ -34,8 +34,16 @@
     "tooltip": false
   },
   "tray": {
-    "icon-size": 22,
+    "icon-size": 18,
     "spacing": 8
+  },
+  "memory": {
+    "interval": 3,
+    "format": "ОЗУ  {percentage}%",
+    "justify": "center",
+    "tooltip-format": "Оперативная память\nЗанято {used:.1f} из {total:.1f} ГиБ\nДоступно {avail:.1f} ГиБ",
+    "states": { "warning": 80, "critical": 95 },
+    "on-click": "plume-monitor --memory"
   },
   "pulseaudio": {
     "format": "{icon}  {volume}%",
@@ -46,14 +54,16 @@
       "󰕾"
     ],
     "on-click": "plume-audio",
-    "on-click-right": "pactl set-sink-mute @DEFAULT_SINK@ toggle",
-    "scroll-step": 5,
+    "on-click-right": "plume-osd volume mute",
+    "on-scroll-up": "plume-osd volume up",
+    "on-scroll-down": "plume-osd volume down",
     "tooltip-format": "{desc} ({volume}%)"
   },
   "clock": {
-    "format": "{:%d/%m/%Y  %H:%M}",
-    "tooltip-format": "{:%A, %d %B %Y}",
-    "on-click": "plume-calendar"
+    "format": "{:L%a, %e %b  %H:%M}",
+    "tooltip-format": "{:L%A, %d %B %Y}",
+    "on-click": "plume-calendar",
+    "on-click-right": "plume-settings --page=notifications"
   },
   "network": {
     "format-wifi": "󰤨",
@@ -68,12 +78,14 @@
     "exec": "plume-kbd get",
     "return-type": "json",
     "signal": 9,
-    "interval": 2,
+    "interval": 90,
     "on-click": "plume-kbd next"
   },
   "battery": {
     "format": "{icon}  {capacity}%",
     "format-charging": "󰂄  {capacity}%",
+    "on-click": "plume-settings --page=power",
+    "states": { "warning": 25, "critical": 10 },
     "format-icons": [
       "󰁺",
       "󰁼",
@@ -84,19 +96,20 @@
   },
   "custom/settings": {
     "format": "󰒓",
-    "on-click": "plume-settings",
-    "tooltip": false
+    "on-click": "plume-control",
+    "on-click-right": "plume-settings",
+    "tooltip-format": "Быстрые настройки  ·  Super+A"
   },
   "custom/power": {
     "format": "󰐥",
     "on-click": "plume-power",
-    "tooltip": false
+    "tooltip-format": "Сеанс и питание"
   },
   "custom/ws1": {
     "exec": "plume-ws get 1",
     "return-type": "json",
     "signal": 8,
-    "interval": 2,
+    "interval": 90,
     "on-click": "plume-ws set 1",
     "tooltip": false
   },
@@ -104,7 +117,7 @@
     "exec": "plume-ws get 2",
     "return-type": "json",
     "signal": 8,
-    "interval": 2,
+    "interval": 90,
     "on-click": "plume-ws set 2",
     "tooltip": false
   },
@@ -112,7 +125,7 @@
     "exec": "plume-ws get 3",
     "return-type": "json",
     "signal": 8,
-    "interval": 2,
+    "interval": 90,
     "on-click": "plume-ws set 3",
     "tooltip": false
   },
@@ -120,7 +133,7 @@
     "exec": "plume-ws get 4",
     "return-type": "json",
     "signal": 8,
-    "interval": 2,
+    "interval": 90,
     "on-click": "plume-ws set 4",
     "tooltip": false
   },
@@ -128,7 +141,7 @@
     "exec": "plume-ws get 5",
     "return-type": "json",
     "signal": 8,
-    "interval": 2,
+    "interval": 90,
     "on-click": "plume-ws set 5",
     "tooltip": false
   }

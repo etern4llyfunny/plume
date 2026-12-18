@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Терминал Plume
+GenericName=Эмулятор терминала
+Comment=Командная строка с вкладками и настройкой оформления
+Exec=plume-terminal
+Icon=plume-terminal
+StartupWMClass=org.plume.Terminal
+Keywords=терминал;консоль;оболочка;terminal;console;shell;bash;
+Categories=System;TerminalEmulator;
+Terminal=false
+StartupNotify=true
+X-TerminalArgExec=-e
+X-TerminalArgDir=--directory
+X-TerminalArgTitle=--title
+X-TerminalArgHold=--hold
+Actions=NewWindow;Preferences;
+
+[Desktop Action NewWindow]
+Name=Новое окно
+Exec=plume-terminal
+
+[Desktop Action Preferences]
+Name=Настройки терминала
+Exec=plume-terminal --preferences

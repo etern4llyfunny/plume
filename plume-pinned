@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
 import json
+import shlex
 import os
 import sys
 from pathlib import Path
 
-PIN_FILE = Path.home() / ".config" / "plume" / "pinned"
+from plume_runtime import CONFIG, request
+
+PIN_FILE = CONFIG / "pinned"
+
+
+def init_pins() -> None:
+    """An explicitly empty file means the user unpinned everything."""
+    PIN_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with PIN_FILE.open("x", encoding="utf-8") as stream:
+            stream.write("plume-files.desktop\nplume-terminal.desktop\nplume-text.desktop\nplume-settings.desktop\n")
+    except FileExistsError:
+        pass
 
 
 def read_pins() -> list[str]:
@@ -96,7 +109,7 @@ def find_icon_and_exec(desktop_id: str) -> tuple[str, str, str]:
         elif s.startswith("Name=") and name == desktop_id.removesuffix(".desktop"):
             name = s.split("=", 1)[1].strip()
 
-    return (resolve_icon_path(icon), exec_cmd or desktop_id, name)
+    return (resolve_icon_path(icon), shlex.join(["gio", "launch", str(path)]), name)
 
 
 def apply_to_runtime(rt: Path) -> None:
@@ -153,17 +166,17 @@ def toggle(desktop_id: str) -> None:
     else:
         pins.append(desktop_id)
     write_pins(pins)
-    rt = os.environ.get("PLUME_RUNTIME")
-    if rt and Path(rt).is_dir():
-        apply_to_runtime(Path(rt))
-        os.system("pkill -USR2 -x waybar 2>/dev/null || true")
+
 
 
 def main() -> None:
-    if len(sys.argv) >= 3 and sys.argv[1] == "toggle":
+    if sys.argv[1:] == ["init"]:
+        init_pins()
+    elif len(sys.argv) >= 3 and sys.argv[1] == "toggle":
         toggle(sys.argv[2])
     elif len(sys.argv) >= 3 and sys.argv[1] == "apply-runtime":
         apply_to_runtime(Path(sys.argv[2]))
+        request("panel")
 
 
 if __name__ == "__main__":

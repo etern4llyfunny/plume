@@ -3,16 +3,30 @@ set -e
 DIR="$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")"
 [ -d "$DIR" ] || DIR="$HOME"
 mkdir -p "$DIR/Screenshots"
-FILE="$DIR/Screenshots/plume-$(date +%Y%m%d-%H%M%S).png"
+if [ "${1:-}" = open ]; then
+  exec plume-files "$DIR/Screenshots"
+fi
 
 if [ "${1:-full}" = "area" ]; then
   GEOM="$(slurp -b '#13161c99' -c '#2f7fe6ff' -w 1)" || exit 0
-  grim -g "$GEOM" "$FILE"
+  set -- -g "$GEOM"
 else
-  grim "$FILE"
+  set --
 fi
 
-wl-copy < "$FILE"
-if command -v notify-send >/dev/null 2>&1; then
-  notify-send "Plume" "Скриншот сохранён и скопирован: $(basename "$FILE")"
+FILE="$(mktemp --suffix=.png "$DIR/Screenshots/plume-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
+if ! grim "$@" "$FILE"; then
+  rm -f -- "$FILE"
+  exit 1
+fi
+
+if wl-copy --type image/png < "$FILE"; then
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "Plume" "Скриншот сохранён и скопирован: $(basename "$FILE")"
+  fi
+else
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "Plume" "Скриншот сохранён, но не скопирован в буфер: $(basename "$FILE")"
+  fi
+  exit 1
 fi

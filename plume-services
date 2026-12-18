@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Own Wayfire and the child processes of one Plume session."""
+
+import json
+import os
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+from plume_runtime import (preferences, receive_message, request,
+                           runtime, send_message, wayfire_socket)
+
+
+def log(message):
+    print(f"plume: {message}", file=sys.stderr, flush=True)
+
+
+def idle_command():
+    if os.environ.get("PLUME_NESTED") == "1":
+        return None
+    privacy = preferences("privacy.ini")
+    # logind lock requests also apply to sessions without an idle timeout.
+    argv = ["swayidle", "-w", "lock", "plume-lock"]
+    if privacy.get("lock_on_suspend") != "false":
+        argv += ["before-sleep", "plume-lock"]
+    if privacy.get("auto_lock") == "true":
+        try:
+            delay = max(30, min(86400, int(privacy.get("lock_delay", "300"))))
+        except ValueError:
+            delay = 300
+        argv += ["timeout", str(delay), "plume-lock"]
+    return argv
+
+
+@dataclass
+class Component:
+    argv: list[str]
+    process: subprocess.Popen | None = None
+    failures: int = 0
+    started: float = 0
+    retry: float = 0
+
+    def start(self):
+        try:
+            self.started = time.monotonic()
+            self.process = subprocess.Popen(self.argv)
+        except OSError as error:
+            log(f"{self.argv[0]}: {error}")
+            self.retry = self.started + 60
+
+    def check(self, now):
+        if self.process is not None and self.process.poll() is not None:
+            self.failures = 0 if now - self.started > 30 else min(self.failures + 1, 6)
+            self.retry = now + 2 ** self.failures
+            log(f"{self.argv[0]} завершился ({self.process.returncode}), "
+                f"повтор через {2 ** self.failures} с")
+            self.process = None
+        if self.process is None and now >= self.retry:
+            self.start()
+
+    def notify(self, sig):
+        if self.process is not None and self.process.poll() is None:
+            self.process.send_signal(sig)
+
+
+def stop_all(processes):
+    # Signal every component before waiting, with one shared shutdown deadline.
+    processes = [process for process in processes if process and process.poll() is None]
+    for process in processes:
+        process.terminate()
+    deadline = time.monotonic() + 2
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+class Session:
+    def __init__(self):
+        self.components = {}
+        self.tasks = []
+        self.started = False
+        self.stopping = False
+        self.events = None
+        self.retry_watch = 0
+        self.refresh_at = None
+        self.panel_at = None
+        self.selector = selectors.DefaultSelector()
+
+    def replace(self, name, argv):
+        previous = self.components.pop(name, None)
+        if previous:
+            stop_all([previous.process])
+        if argv:
+            self.components[name] = Component(argv)
+            self.components[name].start()
+
+    def clipboard(self):
+        enabled = preferences("privacy.ini").get("clipboard_history", "true") == "true"
+        for mime, option in (("text", "--store"), ("image/png", "--store-image")):
+            cmd = ["wl-paste", "--no-newline", "--type", mime, "--watch", "plume-clip", option]
+            self.replace(mime, cmd if enabled else None)
+
+    def start_desktop(self, environment):
+        if self.started or not isinstance(environment, dict):
+            return
+        display = {k: v for k, v in environment.items() if k in DISPLAY_ENV}
+        if not display.get("WAYLAND_DISPLAY") or not all(
+                isinstance(value, str) and "\0" not in value for value in display.values()):
+            return
+        try:
+            for value in display.values():
+                os.fsencode(value)
+        except UnicodeError:
+            return
+        os.environ.update(display)
+        self.started = True
+        os.environ["GDK_BACKEND"] = "wayland"
+        rt = runtime()
+        self.replace("desktop", ["plume-desktop"])
+        self.replace("waybar", ["waybar", "-c", str(rt / "waybar/config.jsonc"),
+                                "-s", str(rt / "waybar/style.css")])
+        # The initial theme is prepared before Wayfire exposes output sizes.
+        self.once("plume-apply-theme", "--panel")
+        self.replace("mako", ["mako", "-c", str(rt / "mako/config")])
+        self.replace("idle", idle_command())
+        self.replace("launcher", ["plume-launcher", "--daemon"])
+        self.replace("power", ["plume-power", "--daemon"])
+        self.replace("dock", ["plume-dock"])
+        self.clipboard()
+        if os.environ.get("PLUME_NESTED") != "1":
+            for directory in ("/usr/lib/polkit-gnome", "/usr/libexec/polkit-gnome"):
+                agent = directory + "/polkit-gnome-authentication-agent-1"
+                if os.access(agent, os.X_OK):
+                    self.replace("polkit", [agent])
+                    break
+            self.once("plume-displays", "restore")
+            self.once("plume-autostart")
+            if preferences("privacy.ini").get("microphone_blocked") == "true":
+                self.once("wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1")
+            color = preferences("color.ini")
+            if color.get("warm") == "true" and color.get("temperature", "").isdigit():
+                self.once("gammastep", "-P", "-O", color["temperature"])
+
+    def once(self, *argv):
+        if shutil.which(argv[0]):
+            try:
+                self.tasks.append(subprocess.Popen(argv))
+            except OSError as error:
+                log(str(error))
+
+    def watch_workspaces(self):
+        # Only refresh Waybar on a real change, including keyboard shortcuts.
+        try:
+            self.events = wayfire_socket()
+            send_message(self.events, "window-rules/events/watch",
+                         {"events": ["wset-workspace-changed", "output-gain-focus",
+                                     "output-wset-changed", "output-layout-changed"]})
+            self.selector.register(self.events, selectors.EVENT_READ, self.workspace_event)
+        except OSError:
+            self.disconnect()
+
+    def disconnect(self):
+        if self.events:
+            try:
+                self.selector.unregister(self.events)
+            except KeyError:
+                pass
+            self.events.close()
+            self.events = None
+        self.retry_watch = time.monotonic() + 10
+
+    def workspace_event(self, connection):
+        try:
+            event = receive_message(connection)
+            if isinstance(event, dict) and "event" in event:
+                self.refresh_at = time.monotonic() + 0.05
+                if event["event"] == "output-layout-changed":
+                    self.panel_at = time.monotonic() + 0.15
+        except (OSError, ValueError):
+            self.disconnect()
+
+    def command(self, connection):
+        try:
+            message = json.loads(connection.recv(16384))
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(message, dict):
+            return
+        action = message.get("action")
+        if action == "ready":
+            self.start_desktop(message.get("environment", {}))
+        elif action == "logout":
+            self.stopping = True
+        elif self.started:
+            if action == "panel":
+                self.replace("waybar", self.components["waybar"].argv)
+            elif action == "theme":
+                self.components["waybar"].notify(signal.SIGUSR2)
+            elif action == "idle":
+                self.replace("idle", idle_command())
+            elif action == "clipboard":
+                self.clipboard()
+            elif action == "keyboard":
+                self.components["waybar"].notify(signal.SIGRTMIN + 9)
+            elif action == "workspace":
+                self.refresh_at = time.monotonic() + 0.05
+
+    def stop(self, *_):
+        self.stopping = True
+
+    def run(self):
+        rt = runtime()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+            control.bind(str(rt / "control"))
+            self.selector.register(control, selectors.EVENT_READ, self.command)
+            signal.signal(signal.SIGTERM, self.stop)
+            signal.signal(signal.SIGINT, self.stop)
+            signal.signal(signal.SIGHUP, self.stop)
+            wm = subprocess.Popen(["wayfire", "-c", str(rt / "wayfire/wayfire.ini")])
+            try:
+                (rt / "wm.pid").write_text(f"{wm.pid}\n")
+                while not self.stopping and wm.poll() is None:
+                    now = time.monotonic()
+                    self.tasks = [task for task in self.tasks if task.poll() is None]
+                    for component in self.components.values():
+                        component.check(now)
+                    if self.started and not self.events and now >= self.retry_watch:
+                        self.watch_workspaces()
+                    timeout = 0.5
+                    if self.refresh_at is not None:
+                        if now >= self.refresh_at:
+                            self.components["waybar"].notify(signal.SIGRTMIN + 8)
+                            self.refresh_at = None
+                        else:
+                            timeout = self.refresh_at - now
+                    if self.panel_at is not None:
+                        if now >= self.panel_at:
+                            self.once("plume-apply-theme", "--panel")
+                            self.panel_at = None
+                        else:
+                            timeout = min(timeout, self.panel_at - now)
+                    for key, _ in self.selector.select(timeout):
+                        key.data(key.fileobj)
+            finally:
+                self.disconnect()
+                self.selector.close()
+                stop_all([*(item.process for item in self.components.values()), *self.tasks])
+                stop_all([wm])
+        return 0 if self.stopping or wm.returncode == -signal.SIGTERM else wm.returncode
+
+
+DISPLAY_ENV = ("WAYLAND_DISPLAY", "WAYFIRE_SOCKET", "DISPLAY", "XAUTHORITY")
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) == 2 else ""
+    if action == "run":
+        return Session().run()
+    if action == "ready":
+        env = {k: os.environ[k] for k in DISPLAY_ENV if k in os.environ}
+        sent = request(action, environment=env)
+    elif action in ("logout", "workspace", "keyboard", "idle", "clipboard"):
+        sent = request(action)
+    else:
+        return 2
+    if not sent:
+        log("Нет связи с диспетчером сессии")
+    return 0 if sent else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

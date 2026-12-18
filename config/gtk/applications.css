@@ -1,0 +1,204 @@
+/* GTK applications. Reuse the palette of the running session. */
+.pi-status, .pt-status, .pf-status {
+  background: @plume_base;
+  border-top: 1px solid @plume_line;
+  color: @plume_muted;
+  padding: 8px 12px;
+  font-size: 0.93em;
+  font-feature-settings: "tnum";
+}
+.pf-detail, .pf-muted, .pi-muted, .pm-muted { color: @plume_muted; }
+
+/* Tabs in Files live in the header bar. Text and Terminal use a GtkNotebook. */
+.plume-app notebook > header {
+  background: @plume_base;
+  border-bottom: 1px solid @plume_line;
+}
+.plume-app notebook > header tab {
+  padding: 4px 8px 4px 12px;
+  margin: 2px;
+  border-radius: 8px;
+  box-shadow: none;
+  background: transparent;
+  color: @plume_muted;
+}
+.plume-app notebook > header tab:hover { color: @plume_fg; background-color: @plume_control; }
+.plume-app notebook tab button.plume-icon {
+  min-width: 22px;
+  min-height: 22px;
+  color: @plume_muted;
+}
+.plume-app notebook tab button.plume-icon:hover { color: @plume_fg; }
+.plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
+  background-color: @plume_control;
+  background-image: image(@plume_highlight);
+  background-repeat: no-repeat;
+  background-position: center bottom;
+  background-size: 16px 3px;
+  color: @plume_fg;
+}
+
+/* Files */
+.plume-app popover.pf-menu modelbutton {
+  min-height: 24px;
+  padding: 4px 12px;
+}
+.pf-tabs-title, .pf-tabs-scroll, .pf-tabs-scroll viewport, .pf-tab-strip { background: transparent; }
+.pf-tab-holder {
+  border-radius: 8px;
+  margin: 4px 2px;
+  padding-right: 4px;
+}
+.pf-window headerbar .pf-tab-holder button,
+.pf-tabs-title > button, .pf-toolbar button, .pf-toolbar menubutton > button {
+  background: transparent;
+  color: @plume_fg;
+  border: none;
+  border-radius: 8px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 4px;
+  box-shadow: none;
+}
+.pf-window headerbar .pf-tab-holder button.pf-tab {
+  min-width: 100px;
+  padding: 4px 12px;
+  color: @plume_muted;
+}
+.pf-window headerbar .pf-tab-holder button.pf-tab-close {
+  padding: 0;
+  min-width: 24px;
+  color: @plume_muted;
+}
+.pf-window headerbar .pf-tab-holder button.pf-tab-active { color: @plume_fg; }
+.pf-window headerbar .pf-tab-holder button:hover { color: @plume_fg; background: @plume_control; }
+.pf-tabs-title > button:hover,
+.pf-toolbar button:hover, .pf-toolbar menubutton > button:hover { background: @plume_hover; }
+.pf-toolbar {
+  background: @plume_bg;
+  border-bottom: 1px solid @plume_line;
+  padding: 8px 12px;
+}
+.pf-toolbar button:disabled { opacity: 0.38; }
+.pf-toolbar button.pf-active { background: @plume_selection; color: @plume_highlight; }
+.pf-path {
+  background: @plume_card;
+  border: 1px solid @plume_border;
+  border-radius: 8px;
+  padding: 0 4px;
+}
+.pf-breadcrumbs { background: transparent; }
+.pf-path button.pf-crumb { min-width: 0; min-height: 24px; padding: 2px 6px; }
+.pf-path button.pf-crumb:last-child { font-weight: 600; }
+.pf-path entry { padding: 2px 4px; border: none; }
+.pf-path:focus-within { border-color: @plume_highlight; }
+.pf-search { min-width: 148px; }
+.pf-sidebar-scroll, .pf-sidebar-scroll > viewport, .pf-sidebar { background: @plume_base; }
+.pf-sidebar { border-right: 1px solid @plume_line; padding: 8px 12px; min-width: 176px; }
+.pf-section-label { color: @plume_muted; font-size: 0.93em; font-weight: 500; margin: 16px 12px 4px; }
+.pf-section-label:first-child { margin-top: 8px; }
+button.pf-place {
+  background: transparent;
+  color: @plume_secondary;
+  border: none;
+  border-radius: 8px;
+  min-height: 28px;
+  padding: 4px 12px;
+  box-shadow: none;
+}
+button.pf-place image { color: @plume_muted; }
+button.pf-place:hover { background: @plume_hover; color: @plume_fg; }
+button.pf-place.pf-active { background: @plume_selection; color: @plume_fg; font-weight: 500; }
+button.pf-place.pf-active image { color: @plume_highlight; }
+.pf-pages, .pf-view-stack, .pf-list-area, .pf-scroll, .pf-scroll > viewport,
+.pf-list, .pf-grid, .pf-compact { background: @plume_bg; color: @plume_fg; }
+.pf-list-head { border-bottom: 1px solid @plume_line; }
+button.pf-sort-button {
+  background: transparent;
+  color: @plume_muted;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  min-height: 24px;
+  padding: 4px 12px 4px 0;
+  font-size: 0.93em;
+}
+button.pf-sort-button:hover { background: @plume_hover; color: @plume_fg; }
+button.pf-sort-button:first-child { padding-left: 48px; }
+.pf-list > row, .pf-grid > child, .pf-compact > child {
+  background: transparent;
+  color: @plume_fg;
+  margin: 1px 4px;
+  padding: 0;
+  border-radius: 8px;
+}
+.pf-list > row:hover, .pf-grid > child:hover, .pf-compact > child:hover { background: @plume_hover; }
+.pf-list > row:selected, .pf-grid > child:selected, .pf-compact > child:selected {
+  background: @plume_selection;
+  color: @plume_fg;
+}
+.pf-file-row { min-height: 38px; padding: 0 8px; }
+.pf-file-icon { margin-right: 12px; }
+.pf-detail { font-size: 0.93em; font-feature-settings: "tnum"; }
+.pf-grid-item { min-width: 108px; min-height: 88px; padding: 12px 8px; }
+.pf-compact-item { min-width: 144px; min-height: 32px; padding: 4px 8px; }
+.pf-empty image { color: @plume_muted; margin-bottom: 8px; }
+.pf-empty .plume-heading { font-size: 1.2em; }
+
+/* Text editor */
+textview.pt-editor, textview.pt-editor text {
+  background: @plume_bg;
+  color: @plume_fg;
+  font-family: "Adwaita Mono", monospace;
+  padding: 8px;
+}
+.pt-findbar {
+  background: @plume_base;
+  border-bottom: 1px solid @plume_line;
+  padding: 8px 12px;
+}
+.pt-findbar entry.error { border-color: @plume_danger; }
+.pt-win textview.pt-editor text selection {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+
+/* System monitor */
+.pm-card, .pm-processes {
+  background: @plume_card;
+  border: 1px solid @plume_line;
+  border-radius: 12px;
+  padding: 12px 16px;
+}
+.pm-processes { padding: 0; }
+.pm-processes > header, .pm-processes > header > button {
+  background: @plume_card;
+  border: none;
+  box-shadow: none;
+  color: @plume_muted;
+  font-weight: 500;
+}
+.pm-processes > header > button { min-height: 32px; padding: 0 12px; }
+.pm-processes > header > button label { font-size: 0.93em; font-weight: 500; }
+.pm-processes > header > button:hover { background: @plume_hover; color: @plume_fg; }
+.pm-processes > listview, .pm-processes > listview > row { background: @plume_bg; color: @plume_fg; }
+.pm-processes > listview > row:hover { background: @plume_hover; }
+.pm-processes > listview > row:selected { background: @plume_selection; }
+.pm-processes > listview > row:selected label { color: @plume_fg; }
+.pm-processes cell { min-height: 20px; padding: 4px 12px; font-feature-settings: "tnum"; }
+button.pm-kill:disabled { opacity: 0.65; color: @plume_muted; }
+.pm-value { font-size: 1.21em; font-weight: 500; font-feature-settings: "tnum"; }
+.pm-graph { color: @plume_highlight; background: @plume_base; border-radius: 6px; }
+.pm-cpu-key, .pm-ram-key { min-width: 20px; }
+.pm-cpu-key { border-top: 2px solid @plume_highlight; }
+.pm-ram-key { color: @plume_positive; border-top: 2px dashed @plume_positive; }
+.pm-muted { font-size: 0.93em; }
+button.pm-kill {
+  background: @plume_card;
+  color: @plume_danger;
+  border: 1px solid @plume_border;
+  border-radius: 8px;
+  padding: 4px 16px;
+  box-shadow: none;
+}
+button.pm-kill:hover { background: alpha(@plume_danger, 0.12); }

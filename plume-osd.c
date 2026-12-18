@@ -1,179 +1,94 @@
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "plume-ui.h"
+#include "plume-mixer.h"
+#include "plume-sound.h"
+
+typedef enum {
+    VOLUME = 1, LOUDER, QUIETER, MUTE, MIC, MIC_MUTE,
+    BRIGHTNESS, LIGHTER, DARKER, CAPS_ON, CAPS_OFF
+} Command;
+
+typedef enum { IDLE, READING, SETTING, BACKLIGHT } Phase;
 
 typedef struct {
-    GtkWidget *win;
-    GtkWidget *icon_lbl;
-    GtkWidget *title_lbl;
-    GtkWidget *bar;
-    GtkWidget *val_lbl;
-    guint hide_timer;
+    GtkWidget *win, *icon, *title_lbl, *bar, *val_lbl;
+    PlumeSound *sound;
+    Phase phase;
+    Command command;
+    GQueue pending;
+    guint hide_timer, watchdog, next;
 } OsdState;
 
-static char *run_capture(const char *const argv[], gboolean *ok_out) {
-    if (ok_out) *ok_out = FALSE;
-    GError *err = NULL;
-    GSubprocessLauncher *l = g_subprocess_launcher_new(
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
-    g_subprocess_launcher_setenv(l, "LC_ALL", "C", TRUE);
-    GSubprocess *p = g_subprocess_launcher_spawnv(l, argv, &err);
-    g_object_unref(l);
-    if (!p) {
-        g_clear_error(&err);
-        return NULL;
-    }
-    char *out = NULL, *err_s = NULL;
-    gboolean ok = g_subprocess_communicate_utf8(p, NULL, NULL, &out, &err_s, &err)
-        && g_subprocess_get_successful(p);
-    if (ok_out) *ok_out = ok;
-    g_free(err_s);
-    g_clear_error(&err);
-    g_object_unref(p);
-    return out;
-}
-
-static int query_volume(gboolean *muted_out) {
-    if (muted_out) *muted_out = FALSE;
-    const char *const m_argv[] = { "pactl", "get-sink-mute", "@DEFAULT_SINK@", NULL };
-    char *m = run_capture(m_argv, NULL);
-    if (m && strstr(m, "yes")) {
-        if (muted_out) *muted_out = TRUE;
-    }
-    g_free(m);
-
-    const char *const v_argv[] = { "pactl", "get-sink-volume", "@DEFAULT_SINK@", NULL };
-    char *v = run_capture(v_argv, NULL);
-    int pct = 0;
-    if (v) {
-        char *p = strchr(v, '%');
-        if (p) {
-            while (p > v && g_ascii_isdigit(*(p - 1))) p--;
-            pct = atoi(p);
-        }
-        g_free(v);
-    }
-    return CLAMP(pct, 0, 150);
-}
-
-static gboolean query_mic_muted(void) {
-    const char *const argv[] = { "pactl", "get-source-mute", "@DEFAULT_SOURCE@", NULL };
-    char *m = run_capture(argv, NULL);
-    gboolean muted = m && strstr(m, "yes") != NULL;
-    g_free(m);
-    return muted;
-}
-
-static int query_brightness(gboolean *has_bl) {
-    if (has_bl) *has_bl = FALSE;
-    const char *const argv[] = { "brightnessctl", "-m", NULL };
-    gboolean ok = FALSE;
-    char *out = run_capture(argv, &ok);
-    if (!ok || !out || !*out) {
-        g_free(out);
-        return 0;
-    }
-    if (has_bl) *has_bl = TRUE;
-    int pct = 0;
-    char **parts = g_strsplit(out, ",", -1);
-    if (parts[0] && parts[1] && parts[2] && parts[3]) {
-        pct = atoi(parts[3]);
-    }
-    g_strfreev(parts);
-    g_free(out);
-    return CLAMP(pct, 0, 100);
-}
+static gboolean next_command(gpointer data);
 
 static gboolean hide_cb(gpointer data) {
     OsdState *st = data;
     st->hide_timer = 0;
-    if (st->win) gtk_widget_set_visible(st->win, FALSE);
+    if (st->win) {
+        gtk_window_destroy(GTK_WINDOW(st->win));
+        st->win = NULL;
+    }
     return G_SOURCE_REMOVE;
 }
 
-static void show_osd(OsdState *st, const char *icon, const char *title,
-    double frac, const char *val_text, gboolean show_bar) {
-    gtk_label_set_text(GTK_LABEL(st->icon_lbl), icon);
+static void show_osd(OsdState *st, const char *icon, const char *title, int percent,
+    const char *state) {
+    g_clear_handle_id(&st->watchdog, g_source_remove);
+    st->phase = IDLE;
+    gtk_image_set_from_icon_name(GTK_IMAGE(st->icon), icon);
     gtk_label_set_text(GTK_LABEL(st->title_lbl), title);
-    gtk_label_set_text(GTK_LABEL(st->val_lbl), val_text ? val_text : "");
-    gtk_widget_set_visible(st->bar, show_bar);
-    if (show_bar) gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar), CLAMP(frac, 0.0, 1.0));
-
+    char text[16];
+    g_snprintf(text, sizeof(text), "%d%%", percent);
+    gtk_label_set_text(GTK_LABEL(st->val_lbl), state ? state : text);
+    gtk_widget_set_visible(st->val_lbl, !state || *state);
+    gtk_widget_set_visible(st->bar, percent >= 0);
+    if (percent >= 0)
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar), MIN(percent / 100.0, 1.0));
     gtk_widget_set_visible(st->win, TRUE);
-    gtk_window_present(GTK_WINDOW(st->win));
-    if (st->hide_timer) g_source_remove(st->hide_timer);
-    st->hide_timer = g_timeout_add(1500, hide_cb, st);
+    if (g_queue_is_empty(&st->pending))
+        st->hide_timer = g_timeout_add(1450, hide_cb, st);
+    else
+        st->next = g_idle_add(next_command, st);
+}
+
+static void transparent_input(GtkWidget *widget, gpointer data) {
+    (void)data;
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(widget));
+    cairo_region_t *empty = cairo_region_create();
+    gdk_surface_set_input_region(surface, empty);
+    cairo_region_destroy(empty);
 }
 
 static void build_window(GtkApplication *app, OsdState *st) {
     if (st->win) return;
 
-    gboolean light = FALSE;
-    char accent[8] = "#2f7fe6";
-    char *theme_path = g_build_filename(g_get_user_config_dir(), "plume", "theme.ini", NULL);
-    char *theme = NULL;
-    if (g_file_get_contents(theme_path, &theme, NULL, NULL)) {
-        char **lines = g_strsplit(theme, "\n", -1);
-        for (guint i = 0; lines[i]; i++) {
-            if (g_str_equal(lines[i], "mode=light")) light = TRUE;
-            if (g_str_has_prefix(lines[i], "accent=") &&
-                strlen(lines[i] + 7) == 7 && lines[i][7] == '#')
-                g_strlcpy(accent, lines[i] + 7, sizeof(accent));
-        }
-        g_strfreev(lines);
-    }
-    g_free(theme);
-    g_free(theme_path);
-
-    GtkCssProvider *css = gtk_css_provider_new();
-    char *style = g_strdup_printf(
-        "window.osd-win { background: transparent; }"
-        "box.osd-card { background: %s; color: %s; border: 1px solid %s;"
-        " border-radius: 12px; padding: 12px 18px; min-width: 260px;"
-        " font-family: 'Onest', 'JetBrainsMono Nerd Font', 'Symbols Nerd Font', sans-serif; }"
-        "label.osd-icon { font-size: 20px; color: %s; min-width: 24px; }"
-        "label.osd-title { font-size: 13px; font-weight: 600; }"
-        "label.osd-val { font-size: 13px; font-weight: 700; min-width: 40px; }"
-        "progressbar.osd-bar trough { min-height: 6px; border-radius: 4px; background: %s; }"
-        "progressbar.osd-bar progress { min-height: 6px; border-radius: 4px; background: %s; }",
-        light ? "#f3f5f9ee" : "#171a21ee",
-        light ? "#171c26" : "#edf0f5",
-        light ? "#cdd5e2" : "#2b3342",
-        accent,
-        light ? "#cdd5e2" : "#252b37",
-        accent);
-    gtk_css_provider_load_from_string(css, style);
-    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_USER);
-    g_object_unref(css);
-    g_free(style);
-
+    plume_style_install(app);
     st->win = gtk_application_window_new(app);
-    gtk_widget_add_css_class(st->win, "osd-win");
+    gtk_widget_add_css_class(st->win, "plume-overlay");
+    g_signal_connect(st->win, "realize", G_CALLBACK(transparent_input), NULL);
     gtk_window_set_decorated(GTK_WINDOW(st->win), FALSE);
     if (gtk_layer_is_supported()) {
         gtk_layer_init_for_window(GTK_WINDOW(st->win));
+        gtk_layer_set_namespace(GTK_WINDOW(st->win), "plume-osd");
         gtk_layer_set_layer(GTK_WINDOW(st->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
         gtk_layer_set_anchor(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        gtk_layer_set_margin(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_BOTTOM, 68);
+        gtk_layer_set_margin(GTK_WINDOW(st->win), GTK_LAYER_SHELL_EDGE_BOTTOM, 46);
         gtk_layer_set_keyboard_mode(GTK_WINDOW(st->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
     }
 
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(card, "plume-surface");
     gtk_widget_add_css_class(card, "osd-card");
     GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    st->icon_lbl = gtk_label_new("󰕾");
-    gtk_widget_add_css_class(st->icon_lbl, "osd-icon");
-    st->title_lbl = gtk_label_new("Громкость");
-    gtk_widget_add_css_class(st->title_lbl, "osd-title");
-    gtk_label_set_xalign(GTK_LABEL(st->title_lbl), 0.0f);
+    st->icon = gtk_image_new();
+    gtk_image_set_pixel_size(GTK_IMAGE(st->icon), 22);
+    st->title_lbl = plume_label(NULL, "plume-title");
     gtk_widget_set_hexpand(st->title_lbl, TRUE);
-    st->val_lbl = gtk_label_new("50%");
+    st->val_lbl = gtk_label_new(NULL);
     gtk_widget_add_css_class(st->val_lbl, "osd-val");
     gtk_label_set_xalign(GTK_LABEL(st->val_lbl), 1.0f);
-    gtk_box_append(GTK_BOX(top), st->icon_lbl);
+    gtk_box_append(GTK_BOX(top), st->icon);
     gtk_box_append(GTK_BOX(top), st->title_lbl);
     gtk_box_append(GTK_BOX(top), st->val_lbl);
 
@@ -184,64 +99,108 @@ static void build_window(GtkApplication *app, OsdState *st) {
     gtk_window_set_child(GTK_WINDOW(st->win), card);
 }
 
+static void brightness(const char *output, gpointer data) {
+    OsdState *st = data;
+    int percent = plume_brightness_percent(output);
+    if (percent < 0)
+        show_osd(st, "display-brightness-symbolic", "Подсветка недоступна", -1, "");
+    else
+        show_osd(st, "display-brightness-symbolic", "Яркость экрана", percent, NULL);
+}
+
+static gboolean audio_timeout(gpointer data) {
+    OsdState *st = data;
+    st->watchdog = 0;
+    show_osd(st, "audio-volume-muted-symbolic", "Служба звука не отвечает", -1, "");
+    return G_SOURCE_REMOVE;
+}
+
+static void audio_updated(PlumeSound *sound, PlumeSoundStatus status, gpointer data) {
+    OsdState *st = data;
+    if (st->phase != READING && st->phase != SETTING) return;
+    gboolean mic = st->command == MIC || st->command == MIC_MUTE;
+    const PlumeDevice *device = plume_sound_default(sound, mic);
+    if (status != PLUME_SOUND_READY || !device) {
+        show_osd(st, plume_sound_icon(mic, TRUE, 0),
+            mic ? "Микрофон недоступен" : "Звук недоступен", -1, "");
+        return;
+    }
+    if (st->phase == READING && st->command != VOLUME && st->command != MIC) {
+        st->phase = SETTING;
+        gboolean ok;
+        if (st->command == MUTE || st->command == MIC_MUTE) {
+            ok = plume_sound_mute(sound, device, !device->muted);
+        } else {
+            /* Hardware keys never enable software amplification. */
+            int value = st->command == LOUDER ? MIN(100, device->percent + 5) : MAX(0, device->percent - 5);
+            if (st->command == LOUDER && device->percent > 100) value = device->percent;
+            ok = plume_sound_volume(sound, device, value);
+        }
+        if (!ok) show_osd(st, "dialog-error-symbolic", "Не удалось изменить звук", -1, "");
+        return;
+    }
+    const char *icon = plume_sound_icon(mic, device->muted, device->percent);
+    if (mic) show_osd(st, icon, "Микрофон", -1, device->muted ? "Выключен" : "Включён");
+    else show_osd(st, icon, device->muted ? "Звук выключен" : "Громкость", device->percent, NULL);
+}
+
+static gboolean next_command(gpointer data) {
+    OsdState *st = data;
+    st->next = 0;
+    st->command = GPOINTER_TO_INT(g_queue_pop_head(&st->pending));
+    if (st->command == CAPS_ON || st->command == CAPS_OFF) {
+        show_osd(st, "input-keyboard-symbolic", "Caps Lock", -1,
+            st->command == CAPS_ON ? "Включён" : "Выключен");
+    } else if (st->command >= BRIGHTNESS) {
+        st->phase = BACKLIGHT;
+        const char *delta = st->command == LIGHTER ? "+5%" : "5%-";
+        const char *argv[] = { "brightnessctl", "-c", "backlight", "-m",
+            st->command == BRIGHTNESS ? NULL : "set", delta, NULL };
+        plume_query(st->win, argv, brightness, st);
+    } else {
+        st->phase = READING;
+        st->watchdog = g_timeout_add_seconds(5, audio_timeout, st);
+        if (!st->sound) st->sound = plume_sound_new(audio_updated, st);
+        plume_sound_connect(st->sound);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static Command parse_command(const char *kind, const char *action) {
+    static const struct { const char *kind, *action; Command command; } commands[] = {
+        { "volume", "", VOLUME }, { "volume", "up", LOUDER },
+        { "volume", "down", QUIETER }, { "volume", "mute", MUTE },
+        { "mic", "", MIC }, { "mic", "toggle", MIC_MUTE },
+        { "brightness", "", BRIGHTNESS }, { "brightness", "up", LIGHTER },
+        { "brightness", "down", DARKER },
+        { "caps", "on", CAPS_ON }, { "caps", "off", CAPS_OFF }
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(commands); i++)
+        if (g_str_equal(kind, commands[i].kind) && g_str_equal(action, commands[i].action))
+            return commands[i].command;
+    return 0;
+}
+
 static int on_command_line(GApplication *app, GApplicationCommandLine *cmdline,
     gpointer data) {
     OsdState *st = data;
-    build_window(GTK_APPLICATION(app), st);
-
     int argc = 0;
     char **argv = g_application_command_line_get_arguments(cmdline, &argc);
     const char *kind = argc > 1 ? argv[1] : "volume";
     const char *action = argc > 2 ? argv[2] : "";
 
-    if (g_strcmp0(kind, "volume") == 0) {
-        if (g_strcmp0(action, "up") == 0) {
-            const char *const c[] = { "pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%", NULL };
-            g_free(run_capture(c, NULL));
-        } else if (g_strcmp0(action, "down") == 0) {
-            const char *const c[] = { "pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%", NULL };
-            g_free(run_capture(c, NULL));
-        } else if (g_strcmp0(action, "mute") == 0) {
-            const char *const c[] = { "pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle", NULL };
-            g_free(run_capture(c, NULL));
-        }
-        gboolean muted = FALSE;
-        int pct = query_volume(&muted);
-        char buf[16];
-        g_snprintf(buf, sizeof(buf), muted ? "Выкл" : "%d%%", pct);
-        const char *ico = muted ? "󰖁" : (pct < 35 ? "󰕿" : (pct < 70 ? "󰖀" : "󰕾"));
-        show_osd(st, ico, muted ? "Звук выключен" : "Громкость",
-            muted ? 0.0 : (double)pct / 100.0, buf, TRUE);
-    } else if (g_strcmp0(kind, "brightness") == 0) {
-        if (g_strcmp0(action, "up") == 0) {
-            const char *const c[] = { "brightnessctl", "set", "+5%", NULL };
-            g_free(run_capture(c, NULL));
-        } else if (g_strcmp0(action, "down") == 0) {
-            const char *const c[] = { "brightnessctl", "set", "5%-", NULL };
-            g_free(run_capture(c, NULL));
-        }
-        gboolean has_bl = FALSE;
-        int pct = query_brightness(&has_bl);
-        if (has_bl) {
-            char buf[16];
-            g_snprintf(buf, sizeof(buf), "%d%%", pct);
-            show_osd(st, "󰃠", "Яркость экрана", (double)pct / 100.0, buf, TRUE);
-        }
-    } else if (g_strcmp0(kind, "mic") == 0) {
-        if (g_strcmp0(action, "toggle") == 0) {
-            const char *const c[] = { "pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle", NULL };
-            g_free(run_capture(c, NULL));
-        }
-        gboolean muted = query_mic_muted();
-        show_osd(st, muted ? "󰍭" : "󰍬",
-            muted ? "Микрофон выключен" : "Микрофон включён",
-            muted ? 0.0 : 1.0, muted ? "Выкл" : "Вкл", FALSE);
-    } else if (g_strcmp0(kind, "caps") == 0) {
-        gboolean on = g_strcmp0(action, "on") == 0;
-        show_osd(st, "󰘲", "Caps Lock", on ? 1.0 : 0.0, on ? "ВКЛ" : "ВЫКЛ", FALSE);
-    }
-
+    Command command = argc <= 3 ? parse_command(kind, action) : 0;
     g_strfreev(argv);
+    if (!command) {
+        g_application_command_line_printerr(cmdline,
+            "plume-osd volume [up|down|mute] | mic [toggle] | brightness [up|down] | caps on|off\n");
+        return 2;
+    }
+    build_window(GTK_APPLICATION(app), st);
+    g_clear_handle_id(&st->hide_timer, g_source_remove);
+    if (g_queue_get_length(&st->pending) < 24)
+        g_queue_push_tail(&st->pending, GINT_TO_POINTER(command));
+    if (st->phase == IDLE && !st->next) next_command(st);
     return 0;
 }
 
@@ -252,7 +211,11 @@ int main(int argc, char **argv) {
     g_application_set_inactivity_timeout(G_APPLICATION(app), 3000);
     g_signal_connect(app, "command-line", G_CALLBACK(on_command_line), &st);
     int res = g_application_run(G_APPLICATION(app), argc, argv);
-    if (st.hide_timer) g_source_remove(st.hide_timer);
+    g_clear_handle_id(&st.hide_timer, g_source_remove);
+    g_clear_handle_id(&st.watchdog, g_source_remove);
+    g_clear_handle_id(&st.next, g_source_remove);
+    g_queue_clear(&st.pending);
+    plume_sound_free(st.sound);
     g_object_unref(app);
     return res;
 }

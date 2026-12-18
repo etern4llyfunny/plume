@@ -1,45 +1,54 @@
 #!/bin/sh
 ROOT="${PLUME_ROOT:-/usr/share/plume}"
-THEME_FILE="$HOME/.config/plume/theme.ini"
-WALL_FILE="$HOME/.config/plume/wallpaper"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/plume"
+THEME_FILE="$CFG/theme.ini"
+WALL_FILE="$CFG/wallpaper"
 
 MODE="dark"
 ACCENT="2f7fe6"
+FONT="Adwaita Sans"
+if [ -f "$CFG/typography.ini" ]; then
+  family="$(sed -n 's/^family=//p' "$CFG/typography.ini" | tail -n 1)"
+  if [ -n "$family" ] && grep -Fxq -- "$family" "$ROOT/config/gtk/fonts.list"; then
+    FONT="$family"
+  fi
+fi
 if [ -f "$THEME_FILE" ]; then
   M="$(sed -n 's/^mode=//p' "$THEME_FILE" | tail -n 1 | tr -d ' ')"
   [ "$M" = "light" ] && MODE="light"
   A="$(sed -n 's/^accent=#//p' "$THEME_FILE" | tail -n 1 | tr -d ' ')"
-  if [ "${#A}" = "6" ]; then
-    ACCENT="$A"
-  fi
+  case "$A" in
+    *[!0-9A-Fa-f]*) ;;
+    ??????) ACCENT="$A" ;;
+  esac
 fi
 
 WALL=""
 [ -f "$WALL_FILE" ] && WALL="$(cat "$WALL_FILE" 2>/dev/null || true)"
 if [ -z "$WALL" ] || [ ! -f "$WALL" ]; then
   if [ "$MODE" = "light" ]; then
-    WALL="$ROOT/assets/wallpaper-light.png"
+    WALL="$ROOT/assets/flight-light.png"
   else
-    WALL="$ROOT/assets/wallpaper.png"
+    WALL="$ROOT/assets/flight-dark.png"
   fi
 fi
 
 if [ "$MODE" = "light" ]; then
-  BG="e8ecf3"
-  INSIDE="f3f5f9e6"
-  INSIDE_CLEAR="dce2ece6"
+  BG="edeff2"
+  INSIDE="f6f7f9e6"
+  INSIDE_CLEAR="e3e7ede6"
   INSIDE_WRONG="f8d8d5e6"
-  TEXT="171c26"
-  LAYOUT_BG="f3f5f9e6"
-  LAYOUT_BORDER="cdd5e2"
+  TEXT="21242a"
+  LAYOUT_BG="f6f7f9e6"
+  LAYOUT_BORDER="d9dde3"
 else
-  BG="13161c"
-  INSIDE="171a21e6"
-  INSIDE_CLEAR="1c212be6"
+  BG="16181c"
+  INSIDE="1c1e22e6"
+  INSIDE_CLEAR="26292ee6"
   INSIDE_WRONG="2a1b1ee6"
-  TEXT="edf0f5"
-  LAYOUT_BG="171a21e6"
-  LAYOUT_BORDER="2b3342"
+  TEXT="f1f2f4"
+  LAYOUT_BG="1c1e22e6"
+  LAYOUT_BORDER="383c43"
 fi
 
 set -- swaylock -f -c "$BG" \
@@ -49,7 +58,7 @@ set -- swaylock -f -c "$BG" \
   --show-failed-attempts \
   --show-keyboard-layout \
   --indicator-caps-lock \
-  --font "Onest" \
+  --font "$FONT" \
   --inside-color "$INSIDE" \
   --inside-clear-color "$INSIDE_CLEAR" \
   --inside-ver-color "$INSIDE" \
@@ -73,8 +82,9 @@ set -- swaylock -f -c "$BG" \
   --line-color 00000000 \
   --separator-color 00000000
 
-if [ -n "$WALL" ] && [ -f "$WALL" ]; then
-  set -- "$@" -i "$WALL" -s fill
+if [ -n "$WALL" ] && [ -f "$WALL" ] && [ -r "$WALL" ]; then
+  # A damaged or unsupported wallpaper must not prevent a solid-colour lock.
+  "$@" -i "$WALL" -s fill && exit 0
 fi
 
 exec "$@"

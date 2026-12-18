@@ -1,110 +1,17 @@
 #!/bin/sh
-ROOT="${PLUME_ROOT:-/usr/share/plume}"
-RT="${PLUME_RUNTIME:-$ROOT/config}"
-PIDS="$RT/pids"
+set -eu
+: "${PLUME_RUNTIME:?Запусти plume-session}"
+set -- WAYLAND_DISPLAY WAYFIRE_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+  XDG_CONFIG_DIRS XDG_DATA_DIRS GTK_THEME GTK_CSD GSETTINGS_BACKEND \
+  PLUME_RUNTIME PLUME_ROOT PLUME_NESTED
 
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
   if [ "${PLUME_NESTED:-0}" != "1" ]; then
-    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GTK_THEME GTK_CSD GSETTINGS_BACKEND XDG_DATA_DIRS 2>/dev/null || true
+    dbus-update-activation-environment --systemd "$@" 2>/dev/null || true
   elif [ "${PLUME_PRIVATE_DBUS:-0}" = "1" ]; then
     # The nested launcher provides its own bus; do not update GNOME's systemd environment.
-    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GTK_THEME GTK_CSD GSETTINGS_BACKEND XDG_DATA_DIRS 2>/dev/null || true
+    dbus-update-activation-environment "$@" XDG_CONFIG_HOME PATH 2>/dev/null || true
   fi
 fi
 
-USER_WALL=""
-if [ -f "$HOME/.config/plume/wallpaper" ]; then
-  USER_WALL="$(cat "$HOME/.config/plume/wallpaper" 2>/dev/null || true)"
-fi
-
-THEME_MODE="$(sed -n 's/^mode=//p' "$HOME/.config/plume/theme.ini" 2>/dev/null | tail -n 1 | tr -d ' ')"
-if [ "$THEME_MODE" = "light" ]; then
-  DEFAULT_WALL="$ROOT/assets/wallpaper-light.png"
-  DEFAULT_COLOR="#e8ecf3"
-else
-  DEFAULT_WALL="$ROOT/assets/wallpaper.png"
-  DEFAULT_COLOR="#141821"
-fi
-
-WALL=""
-for candidate in \
-  "$USER_WALL" \
-  "$DEFAULT_WALL" \
-  "/usr/share/backgrounds/ouvert-walp.png" \
-  "/usr/share/pixmaps/ouvert-walp.png" \
-  "$HOME/pzhavos/pkgbuilds/ouvert-branding/ouvert-walp.png"; do
-  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
-    WALL="$candidate"
-    break
-  fi
-done
-
-if [ -n "$WALL" ]; then
-  swaybg -i "$WALL" -m fill &
-  echo $! >> "$PIDS"
-else
-  swaybg -c "$DEFAULT_COLOR" &
-  echo $! >> "$PIDS"
-fi
-
-GDK_BACKEND=wayland waybar -c "$RT/waybar/config.jsonc" -s "$RT/waybar/style.css" &
-echo $! >> "$PIDS"
-
-mako -c "$RT/mako/config" &
-echo $! >> "$PIDS"
-
-COLOR_CFG="$HOME/.config/plume/color.ini"
-if [ -f "$COLOR_CFG" ] && command -v gammastep >/dev/null 2>&1; then
-  COLOR_WARM="$(sed -n 's/^warm=//p' "$COLOR_CFG" | tail -n 1 | tr -d ' ')"
-  COLOR_TEMPERATURE="$(sed -n 's/^temperature=//p' "$COLOR_CFG" | tail -n 1 | tr -d ' ')"
-  [ -n "$COLOR_TEMPERATURE" ] || COLOR_TEMPERATURE=4500
-  if [ "$COLOR_WARM" = "true" ]; then
-    gammastep -P -O "$COLOR_TEMPERATURE" >/dev/null 2>&1 &
-  fi
-fi
-
-PRIVACY_CFG="$HOME/.config/plume/privacy.ini"
-if [ -f "$PRIVACY_CFG" ]; then
-  AUTO_LOCK="$(sed -n 's/^auto_lock=//p' "$PRIVACY_CFG" | tail -n 1 | tr -d ' ')"
-  LOCK_DELAY="$(sed -n 's/^lock_delay=//p' "$PRIVACY_CFG" | tail -n 1 | tr -d ' ')"
-  MICROPHONE_BLOCKED="$(sed -n 's/^microphone_blocked=//p' "$PRIVACY_CFG" | tail -n 1 | tr -d ' ')"
-  [ -n "$LOCK_DELAY" ] || LOCK_DELAY=300
-  if [ "$AUTO_LOCK" = "true" ] && command -v swayidle >/dev/null 2>&1; then
-    swayidle -w timeout "$LOCK_DELAY" 'plume-lock' before-sleep 'plume-lock' &
-    echo $! >> "$PIDS"
-  fi
-  if [ "$MICROPHONE_BLOCKED" = "true" ] && command -v wpctl >/dev/null 2>&1; then
-    wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1 >/dev/null 2>&1 || true
-  fi
-fi
-
-if [ "${PLUME_NESTED:-0}" != "1" ]; then
-  for agent in \
-    /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
-    /usr/libexec/polkit-gnome/polkit-gnome-authentication-agent-1; do
-    if [ -x "$agent" ]; then
-      "$agent" &
-      echo $! >> "$PIDS"
-      break
-    fi
-  done
-fi
-
-GDK_BACKEND=wayland plume-launcher --daemon &
-echo $! >> "$PIDS"
-
-GDK_BACKEND=wayland plume-power --daemon &
-echo $! >> "$PIDS"
-
-GDK_BACKEND=wayland plume-dock &
-echo $! >> "$PIDS"
-
-GDK_BACKEND=wayland plume-desktop &
-echo $! >> "$PIDS"
-
-if command -v wl-paste >/dev/null 2>&1; then
-  wl-paste --type text/plain --watch plume-clip --store >/dev/null 2>&1 &
-  echo $! >> "$PIDS"
-  wl-paste --type image/png --watch plume-clip --store-image >/dev/null 2>&1 &
-  echo $! >> "$PIDS"
-fi
+exec plume-services ready

@@ -1,5 +1,8 @@
-#include <gtk/gtk.h>
+#include "plume-ui.h"
+#include "plume-transfer.h"
 #include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -38,6 +41,7 @@ struct FileTab {
     GPtrArray *history;
     guint history_index;
     char *search;
+    char *search_folded;
     gboolean show_hidden;
     ViewMode view_mode;
     SortMode sort_mode;
@@ -53,6 +57,13 @@ struct FileTab {
     GtkMultiSelection *selection;
     GtkWidget *page;
     GtkWidget *view_stack;
+    GtkWidget *views[VIEW_COMPACT + 1];
+    GtkWidget *empty;
+    GtkWidget *empty_icon;
+    GtkWidget *empty_title;
+    GtkWidget *empty_hint;
+    GtkWidget *sort_arrow[SORT_MODIFIED + 1];
+    GtkWidget *date_head;
     GtkWidget *tab_button;
     GtkWidget *tab_label;
 };
@@ -68,22 +79,28 @@ struct FileApp {
     GtkWidget *path_entry;
     GtkWidget *path_stack;
     GtkWidget *search_entry;
+    GtkWidget *search_button;
+    gulong search_handler;
     GtkWidget *status;
+    GtkWidget *transfers;
+    GList *running_transfers;
     GtkWidget *back_button;
     GtkWidget *forward_button;
     GtkWidget *up_button;
     GtkWidget *list_button;
     GtkWidget *grid_button;
     GtkWidget *sidebar;
-    GtkCssProvider *css_provider;
-    GFileMonitor *theme_monitor;
-    guint theme_timer;
+    GtkWidget *content;
+    GtkWidget *sidebar_scroll;
+    GtkWidget *places;
+    GtkWidget *refresh_button;
+    gboolean narrow;
     GPtrArray *tabs;
     FileTab *active;
     GPtrArray *clipboard_files;
     GdkContentProvider *clipboard_provider;
+    GCancellable *pending_paste;
     gboolean clipboard_cut;
-    guint active_jobs;
     GVolumeMonitor *volumes;
     GHashTable *thumb_cache;
     gboolean actions_ready;
@@ -100,6 +117,11 @@ typedef struct {
     GFile *destination;
     char *name;
     JobKind kind;
+    GtkWidget *row, *label, *progress;
+    guint timer;
+    GMutex lock;
+    goffset bytes, total;
+    guint item;
 } FileJob;
 
 static void update_location(FileApp *app);
@@ -109,7 +131,7 @@ static void new_tab(FileApp *app, GFile *file);
 static void close_tab(FileApp *app, FileTab *tab);
 static void free_tab(FileTab *tab);
 static void show_message(FileApp *app, const char *message);
-static GMenuModel *create_menu(void);
+static GMenuModel *create_menu(FileTab *tab, gboolean header);
 static void build_sidebar(FileApp *app);
 static void request_free_space(FileTab *tab);
 static void start_job(FileApp *app, JobKind kind, GPtrArray *files,
@@ -121,8 +143,13 @@ static void set_view_mode(FileApp *app, ViewMode mode);
 static void update_sidebar_active(FileApp *app);
 static void queue_window_redraw(FileApp *app);
 
+static gboolean is_home(GFile *file) {
+    return g_strcmp0(g_file_peek_path(file), g_get_home_dir()) == 0;
+}
+
 static char *display_title_for_file(GFile *file) {
     if (!file) return g_strdup("Файлы");
+    if (is_home(file)) return g_strdup("Домой");
     GFile *parent = g_file_get_parent(file);
     if (!parent) {
         if (g_file_has_uri_scheme(file, "trash")) return g_strdup("Корзина");
@@ -134,7 +161,9 @@ static char *display_title_for_file(GFile *file) {
         g_free(name);
         return g_strdup("/");
     }
-    return name;
+    char *title = g_filename_display_name(name);
+    g_free(name);
+    return title;
 }
 
 static const char *view_mode_name(ViewMode mode) {
@@ -225,12 +254,9 @@ static gboolean filter_item(gpointer item, gpointer user_data) {
     FileTab *tab = user_data;
     GFileInfo *info = G_FILE_INFO(item);
     if (!tab->show_hidden && g_file_info_get_is_hidden(info)) return FALSE;
-    if (!tab->search || !*tab->search) return TRUE;
-    char *name = g_utf8_casefold(g_file_info_get_display_name(info), -1);
-    char *needle = g_utf8_casefold(tab->search, -1);
-    gboolean matches = strstr(name, needle) != NULL;
-    g_free(name);
-    g_free(needle);
+    if (!tab->search_folded) return TRUE;
+    g_autofree char *name = g_utf8_casefold(g_file_info_get_display_name(info), -1);
+    gboolean matches = strstr(name, tab->search_folded) != NULL;
     return matches;
 }
 
@@ -319,6 +345,7 @@ static void add_drop_target(GtkWidget *widget, FileTab *tab) {
 static void list_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gpointer user_data) {
     (void)factory;
+    FileTab *tab = user_data;
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(row, "pf-file-row");
     GtkWidget *icon = gtk_image_new();
@@ -327,18 +354,19 @@ static void list_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gtk_box_append(GTK_BOX(row), icon);
     GtkWidget *name = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(name), 0);
-    gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+    gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_MIDDLE);
     gtk_widget_set_hexpand(name, TRUE);
     gtk_box_append(GTK_BOX(row), name);
     GtkWidget *size = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(size), 1);
-    gtk_widget_set_size_request(size, 105, -1);
+    gtk_widget_set_size_request(size, 104, -1);
     gtk_widget_add_css_class(size, "pf-detail");
     gtk_box_append(GTK_BOX(row), size);
     GtkWidget *modified = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(modified), 1);
-    gtk_widget_set_size_request(modified, 150, -1);
+    gtk_widget_set_size_request(modified, 152, -1);
     gtk_widget_add_css_class(modified, "pf-detail");
+    g_object_bind_property(tab->date_head, "visible", modified, "visible", G_BINDING_SYNC_CREATE);
     gtk_box_append(GTK_BOX(row), modified);
     g_object_set_data(G_OBJECT(row), "icon", icon);
     g_object_set_data(G_OBJECT(row), "name", name);
@@ -349,51 +377,92 @@ static void list_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gtk_drag_source_set_actions(drag, GDK_ACTION_COPY | GDK_ACTION_MOVE);
     g_signal_connect(drag, "prepare", G_CALLBACK(on_drag_prepare), item);
     gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(drag));
+    g_object_set_data(G_OBJECT(row), "file-item", item);
     gtk_list_item_set_child(item, row);
 }
 
-static void bind_file_icon(FileTab *tab, GtkImage *image, GFileInfo *info, int px) {
-    const char *ctype = g_file_info_get_content_type(info);
-    if (tab && tab->location && ctype && g_str_has_prefix(ctype, "image/") &&
-        !is_directory(info) && g_file_info_get_size(info) <= 25 * 1024 * 1024) {
-        GFile *child = g_file_get_child(tab->location, g_file_info_get_name(info));
-        char *path = g_file_get_path(child);
-        g_object_unref(child);
-        if (path) {
-            GdkTexture *tex = tab->app->thumb_cache
-                ? g_hash_table_lookup(tab->app->thumb_cache, path) : NULL;
-            if (!tex) {
-                GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(
-                    path, px > 40 ? px : 64, px > 40 ? px : 64, TRUE, NULL);
-                if (pb) {
-                    gboolean has_alpha = gdk_pixbuf_get_has_alpha(pb);
-                    GBytes *bytes = g_bytes_new(gdk_pixbuf_get_pixels(pb),
-                        (gsize)gdk_pixbuf_get_height(pb) * gdk_pixbuf_get_rowstride(pb));
-                    tex = gdk_memory_texture_new(
-                        gdk_pixbuf_get_width(pb),
-                        gdk_pixbuf_get_height(pb),
-                        has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8,
-                        bytes,
-                        (gsize)gdk_pixbuf_get_rowstride(pb));
-                    g_bytes_unref(bytes);
-                    g_object_unref(pb);
-                    if (tex && tab->app->thumb_cache) {
-                        g_hash_table_insert(tab->app->thumb_cache,
-                            g_strdup(path), g_object_ref(tex));
-                    }
-                }
-            } else {
-                g_object_ref(tex);
-            }
-            g_free(path);
-            if (tex) {
-                gtk_image_set_from_paintable(image, GDK_PAINTABLE(tex));
-                g_object_unref(tex);
-                return;
-            }
-        }
+typedef struct {
+    GWeakRef image;
+    GHashTable *cache;
+    char *path;
+    char *key;
+} Thumbnail;
+
+static void free_thumbnail(gpointer data) {
+    Thumbnail *thumb = data;
+    g_weak_ref_clear(&thumb->image);
+    g_hash_table_unref(thumb->cache);
+    g_free(thumb->key);
+    g_free(thumb->path);
+    g_free(thumb);
+}
+
+static void load_thumbnail(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
+    (void)source; (void)cancel;
+    Thumbnail *thumb = data;
+    if (g_task_return_error_if_cancelled(task)) return;
+    g_autoptr(GdkPixbuf) pixbuf = gdk_pixbuf_new_from_file_at_scale(
+        thumb->path, 144, 144, TRUE, NULL);
+    GdkPixbuf *result = pixbuf ? gdk_pixbuf_apply_embedded_orientation(pixbuf) : NULL;
+    g_task_return_pointer(task, result, result ? g_object_unref : NULL);
+}
+
+static void thumbnail_ready(GObject *source, GAsyncResult *result, gpointer data) {
+    (void)source; (void)data;
+    GTask *task = G_TASK(result);
+    Thumbnail *thumb = g_task_get_task_data(task);
+    g_autoptr(GtkImage) image = g_weak_ref_get(&thumb->image);
+    if (!image || g_task_get_cancellable(task) != g_object_get_data(G_OBJECT(image), "thumbnail"))
+        return;
+    g_autoptr(GdkPixbuf) pixels = g_task_propagate_pointer(task, NULL);
+    if (!pixels) return;
+    g_autoptr(GdkTexture) texture = plume_texture_from_pixbuf(pixels);
+    gtk_image_set_from_paintable(image, GDK_PAINTABLE(texture));
+    if (g_hash_table_size(thumb->cache) >= 192) {
+        GHashTableIter iter;
+        g_hash_table_iter_init(&iter, thumb->cache);
+        if (g_hash_table_iter_next(&iter, NULL, NULL)) g_hash_table_iter_remove(&iter);
     }
+    g_hash_table_insert(thumb->cache, g_steal_pointer(&thumb->key), g_steal_pointer(&texture));
+}
+
+static void cancel_thumbnail(gpointer data) {
+    g_cancellable_cancel(data);
+    g_object_unref(data);
+}
+
+static void bind_file_icon(FileTab *tab, GtkImage *image, GFileInfo *info) {
+    /* GTK reuses list items, including when changing tabs or filters. */
+    g_object_set_data(G_OBJECT(image), "thumbnail", NULL);
     gtk_image_set_from_gicon(image, g_file_info_get_icon(info));
+    const char *type = g_file_info_get_content_type(info);
+    if (!type || !g_str_has_prefix(type, "image/") ||
+        g_file_info_get_file_type(info) != G_FILE_TYPE_REGULAR ||
+        g_file_info_get_size(info) > 25 * 1024 * 1024) return;
+    g_autoptr(GFile) file = g_file_get_child(tab->location, g_file_info_get_name(info));
+    g_autofree char *path = g_file_get_path(file);
+    if (!path) return;
+    g_autofree char *key = g_strdup_printf("%" G_GUINT64_FORMAT ".%u:%" G_GOFFSET_FORMAT ":%s",
+        g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_TIME_MODIFIED),
+        g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC),
+        g_file_info_get_size(info), path);
+    GdkTexture *texture = g_hash_table_lookup(tab->app->thumb_cache, key);
+    if (texture) {
+        gtk_image_set_from_paintable(image, GDK_PAINTABLE(texture));
+        return;
+    }
+
+    Thumbnail *thumb = g_new0(Thumbnail, 1);
+    g_weak_ref_init(&thumb->image, image);
+    thumb->cache = g_hash_table_ref(tab->app->thumb_cache);
+    thumb->path = g_steal_pointer(&path);
+    thumb->key = g_steal_pointer(&key);
+    GCancellable *cancel = g_cancellable_new();
+    g_object_set_data_full(G_OBJECT(image), "thumbnail", cancel, cancel_thumbnail);
+    g_autoptr(GTask) task = g_task_new(NULL, cancel, thumbnail_ready, NULL);
+    g_task_set_task_data(task, thumb, free_thumbnail);
+    g_task_set_priority(task, G_PRIORITY_LOW);
+    g_task_run_in_thread(task, load_thumbnail);
 }
 
 static void list_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
@@ -402,9 +471,10 @@ static void list_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
     FileTab *tab = user_data;
     GtkWidget *row = gtk_list_item_get_child(item);
     GFileInfo *info = gtk_list_item_get_item(item);
-    bind_file_icon(tab, GTK_IMAGE(g_object_get_data(G_OBJECT(row), "icon")), info, 24);
+    bind_file_icon(tab, GTK_IMAGE(g_object_get_data(G_OBJECT(row), "icon")), info);
     gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(row), "name")),
         g_file_info_get_display_name(info));
+    gtk_widget_set_tooltip_text(row, g_file_info_get_display_name(info));
     char *size = is_directory(info) ? g_strdup("—") :
         g_format_size(g_file_info_get_size(info));
     gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(row), "size")), size);
@@ -418,10 +488,10 @@ static void grid_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gpointer user_data) {
     (void)factory;
     FileTab *tab = user_data;
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_add_css_class(box, "pf-grid-item");
-    gtk_widget_set_size_request(box, tab->app->icon_size + 74,
-        tab->app->icon_size + 58);
+    gtk_widget_set_size_request(box, tab->app->icon_size + 72,
+        tab->app->icon_size + 60);
     GtkWidget *icon = gtk_image_new();
     gtk_widget_add_css_class(icon, "pf-scaled-icon");
     gtk_image_set_pixel_size(GTK_IMAGE(icon), tab->app->icon_size);
@@ -439,6 +509,7 @@ static void grid_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gtk_drag_source_set_actions(drag, GDK_ACTION_COPY | GDK_ACTION_MOVE);
     g_signal_connect(drag, "prepare", G_CALLBACK(on_drag_prepare), item);
     gtk_widget_add_controller(box, GTK_EVENT_CONTROLLER(drag));
+    g_object_set_data(G_OBJECT(box), "file-item", item);
     gtk_list_item_set_child(item, box);
 }
 
@@ -448,8 +519,7 @@ static void grid_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
     FileTab *tab = user_data;
     GtkWidget *box = gtk_list_item_get_child(item);
     GFileInfo *info = gtk_list_item_get_item(item);
-    int px = (tab && tab->app) ? tab->app->icon_size : 48;
-    bind_file_icon(tab, GTK_IMAGE(g_object_get_data(G_OBJECT(box), "icon")), info, px);
+    bind_file_icon(tab, GTK_IMAGE(g_object_get_data(G_OBJECT(box), "icon")), info);
     gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(box), "name")),
         g_file_info_get_display_name(info));
 }
@@ -457,7 +527,7 @@ static void grid_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
 static void compact_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gpointer user_data) {
     (void)factory;
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(box, "pf-compact-item");
     GtkWidget *icon = gtk_image_new();
     gtk_image_set_pixel_size(GTK_IMAGE(icon), 20);
@@ -474,6 +544,7 @@ static void compact_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
     gtk_drag_source_set_actions(drag, GDK_ACTION_COPY | GDK_ACTION_MOVE);
     g_signal_connect(drag, "prepare", G_CALLBACK(on_drag_prepare), item);
     gtk_widget_add_controller(box, GTK_EVENT_CONTROLLER(drag));
+    g_object_set_data(G_OBJECT(box), "file-item", item);
     gtk_list_item_set_child(item, box);
 }
 
@@ -486,7 +557,7 @@ static void update_icon_widgets(GtkWidget *widget, int size) {
     if (GTK_IS_IMAGE(widget) && gtk_widget_has_css_class(widget, "pf-scaled-icon"))
         gtk_image_set_pixel_size(GTK_IMAGE(widget), size);
     if (gtk_widget_has_css_class(widget, "pf-grid-item"))
-        gtk_widget_set_size_request(widget, size + 74, size + 58);
+        gtk_widget_set_size_request(widget, size + 72, size + 60);
     for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
          child = gtk_widget_get_next_sibling(child))
         update_icon_widgets(child, size);
@@ -511,24 +582,65 @@ static GPtrArray *selected_files(FileTab *tab) {
     return files;
 }
 
+static const char *object_word(guint count) {
+    if (count % 100 >= 11 && count % 100 <= 14) return "объектов";
+    if (count % 10 == 1) return "объект";
+    if (count % 10 >= 2 && count % 10 <= 4) return "объекта";
+    return "объектов";
+}
+
+static void update_empty_state(FileTab *tab, guint count, const GError *error) {
+    gboolean visible = !gtk_directory_list_is_loading(tab->directory) && (!count || error);
+    gtk_widget_set_visible(tab->empty, visible);
+    if (!visible) return;
+
+    const char *icon = "folder-symbolic";
+    const char *title = "Папка пуста";
+    const char *hint = "Создать папку можно с помощью Ctrl+Shift+N";
+    if (error) {
+        icon = "dialog-warning-symbolic";
+        title = "Не удалось открыть папку";
+        hint = error->message;
+    } else if (tab->search_folded) {
+        icon = "system-search-symbolic";
+        title = "Ничего не найдено";
+        hint = "Измени запрос или очисти поле поиска";
+    } else if (!tab->show_hidden && g_list_model_get_n_items(G_LIST_MODEL(tab->directory))) {
+        title = "Здесь только скрытые файлы";
+        hint = "Нажми Ctrl+H, чтобы их показать";
+    } else if (g_file_has_uri_scheme(tab->location, "trash")) {
+        icon = "user-trash-symbolic";
+        title = "Корзина пуста";
+        hint = "Здесь появятся удалённые файлы";
+    } else if (g_file_has_uri_scheme(tab->location, "network")) {
+        icon = "network-workgroup-symbolic";
+        title = "Нет доступных устройств";
+        hint = "Проверь подключение к сети и нажми F5";
+    }
+    gtk_image_set_from_icon_name(GTK_IMAGE(tab->empty_icon), icon);
+    gtk_label_set_text(GTK_LABEL(tab->empty_title), title);
+    gtk_label_set_text(GTK_LABEL(tab->empty_hint), hint);
+}
+
 static void update_status(FileApp *app) {
     FileTab *tab = app->active;
     if (!tab) return;
     const GError *error = gtk_directory_list_get_error(tab->directory);
+    guint count = g_list_model_get_n_items(G_LIST_MODEL(tab->filtered));
+    update_empty_state(tab, count, error);
     if (error) {
-        gtk_label_set_text(GTK_LABEL(app->status), error->message);
+        gtk_label_set_text(GTK_LABEL(app->status), "Нажми F5, чтобы повторить попытку");
         return;
     }
-    guint count = g_list_model_get_n_items(G_LIST_MODEL(tab->filtered));
     GtkBitset *selection = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(tab->selection));
     guint selected = gtk_bitset_get_size(selection);
     gtk_bitset_unref(selection);
     char *space = tab->has_free_space ? g_format_size(tab->free_space) : NULL;
     char *text = gtk_directory_list_is_loading(tab->directory) ?
         g_strdup("Загрузка…") : selected ?
-        g_strdup_printf("Выбрано: %u из %u", selected, count) :
-        space ? g_strdup_printf("%u объектов · %s свободно", count, space) :
-        g_strdup_printf("%u объектов", count);
+        g_strdup_printf("Выбрано %u из %u", selected, count) :
+        space ? g_strdup_printf("%u %s · %s свободно", count, object_word(count), space) :
+        g_strdup_printf("%u %s", count, object_word(count));
     gtk_label_set_text(GTK_LABEL(app->status), text);
     g_free(text);
     g_free(space);
@@ -628,6 +740,15 @@ static void update_sidebar_active(FileApp *app) {
     }
 }
 
+static void show_search(FileApp *app, gboolean searching) {
+    gtk_widget_set_visible(app->search_entry, !app->narrow || searching);
+    gtk_widget_set_visible(app->path_stack, !app->narrow || !searching);
+    gtk_widget_set_hexpand(app->search_entry, app->narrow);
+    gtk_button_set_icon_name(GTK_BUTTON(app->search_button),
+        searching ? "window-close-symbolic" : "system-search-symbolic");
+    gtk_widget_set_tooltip_text(app->search_button, searching ? "Закрыть поиск" : "Поиск (Ctrl+F)");
+}
+
 static void update_location(FileApp *app) {
     FileTab *tab = app->active;
     if (!tab) return;
@@ -645,12 +766,17 @@ static void update_location(FileApp *app) {
     GFile *part = g_object_ref(tab->location);
     while (part) {
         g_ptr_array_add(parts, part);
+        if (is_home(part)) break;
         part = g_file_get_parent(part);
     }
     for (guint i = parts->len; i > 0; i--) {
         GFile *file = g_ptr_array_index(parts, i - 1);
         char *label = display_title_for_file(file);
         GtkWidget *button = gtk_button_new_with_label(label);
+        GtkLabel *text = GTK_LABEL(gtk_button_get_child(GTK_BUTTON(button)));
+        gtk_label_set_max_width_chars(text, 26);
+        gtk_label_set_ellipsize(text, PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_tooltip_text(button, label);
         gtk_widget_add_css_class(button, "pf-crumb");
         g_object_set_data_full(G_OBJECT(button), "file", g_object_ref(file), g_object_unref);
         g_signal_connect(button, "clicked", G_CALLBACK(on_breadcrumb), app);
@@ -666,8 +792,11 @@ static void update_location(FileApp *app) {
     char *path = g_file_get_parse_name(tab->location);
     gtk_editable_set_text(GTK_EDITABLE(app->path_entry), path);
     g_free(path);
+    g_signal_handler_block(app->search_entry, app->search_handler);
     gtk_editable_set_text(GTK_EDITABLE(app->search_entry), tab->search ? tab->search : "");
+    g_signal_handler_unblock(app->search_entry, app->search_handler);
     gtk_stack_set_visible_child_name(GTK_STACK(app->path_stack), "crumbs");
+    show_search(app, tab->search_folded != NULL);
     update_sidebar_active(app);
     update_view_actions(app);
     update_status(app);
@@ -682,6 +811,11 @@ static void navigate(FileTab *tab, GFile *file, gboolean add_history) {
             g_ptr_array_remove_index(tab->history, tab->history->len - 1);
         g_ptr_array_add(tab->history, g_object_ref(file));
         tab->history_index = tab->history->len - 1;
+    }
+    if (tab->search_folded) {
+        g_clear_pointer(&tab->search, g_free);
+        g_clear_pointer(&tab->search_folded, g_free);
+        gtk_filter_changed(GTK_FILTER(tab->filter), GTK_FILTER_CHANGE_DIFFERENT);
     }
     g_set_object(&tab->location, file);
     gtk_directory_list_set_file(tab->directory, file);
@@ -733,6 +867,7 @@ static void set_active_tab(FileApp *app, FileTab *tab) {
     gtk_widget_add_css_class(tab->tab_button, "pf-tab-active");
     if (active_holder) gtk_widget_add_css_class(active_holder, "pf-tab-active");
     update_location(app);
+    gtk_widget_grab_focus(tab->views[tab->view_mode]);
 }
 
 static void on_tab_clicked(GtkButton *button, gpointer user_data) {
@@ -765,6 +900,12 @@ static void on_sort_clicked(GtkButton *button, gpointer user_data) {
 static void update_view_actions(FileApp *app) {
     FileTab *tab = app->active;
     if (!tab) return;
+    for (guint i = 0; i < G_N_ELEMENTS(tab->sort_arrow); i++) {
+        if (!tab->sort_arrow[i]) continue;
+        gtk_widget_set_visible(tab->sort_arrow[i], i == (guint)tab->sort_mode);
+        gtk_image_set_from_icon_name(GTK_IMAGE(tab->sort_arrow[i]),
+            tab->descending ? "pan-down-symbolic" : "pan-up-symbolic");
+    }
     gtk_widget_remove_css_class(app->list_button, "pf-active");
     gtk_widget_remove_css_class(app->grid_button, "pf-active");
     if (tab->view_mode == VIEW_LIST)
@@ -799,32 +940,73 @@ static void set_view_mode(FileApp *app, ViewMode mode) {
 }
 
 static GtkWidget *sort_button(const char *label, SortMode mode, FileTab *tab) {
-    GtkWidget *button = gtk_button_new_with_label(label);
+    GtkWidget *button = gtk_button_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_halign(box, mode == SORT_NAME ? GTK_ALIGN_START : GTK_ALIGN_END);
+    tab->sort_arrow[mode] = gtk_image_new();
+    if (mode == SORT_NAME) gtk_box_append(GTK_BOX(box), gtk_label_new(label));
+    gtk_box_append(GTK_BOX(box), tab->sort_arrow[mode]);
+    if (mode != SORT_NAME) gtk_box_append(GTK_BOX(box), gtk_label_new(label));
+    gtk_button_set_child(GTK_BUTTON(button), box);
     gtk_widget_add_css_class(button, "pf-sort-button");
     g_object_set_data(G_OBJECT(button), "sort", GINT_TO_POINTER(mode));
     g_signal_connect(button, "clicked", G_CALLBACK(on_sort_clicked), tab);
     return button;
 }
 
-static void on_context_pressed(GtkGestureClick *gesture, int presses,
-    double x, double y, gpointer user_data) {
-    (void)presses; (void)user_data;
-    GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
-    GtkWidget *popover = g_object_get_data(G_OBJECT(view), "context-popover");
-    if (!popover) return;
-    GdkRectangle position = { (int)x, (int)y, 1, 1 };
-    gtk_popover_set_pointing_to(GTK_POPOVER(popover), &position);
-    gtk_popover_popup(GTK_POPOVER(popover));
+static gboolean show_context(gpointer data) {
+    GtkWidget *parent = gtk_widget_get_parent(data);
+    if (parent && gtk_widget_get_mapped(parent))
+        gtk_popover_popup(GTK_POPOVER(data));
+    return G_SOURCE_REMOVE;
 }
 
-static void on_context_map(GtkWidget *view, gpointer user_data) {
-    (void)user_data;
-    if (g_object_get_data(G_OBJECT(view), "context-popover")) return;
-    GMenuModel *model = g_object_get_data(G_OBJECT(view), "context-menu");
+static void open_context_menu(GtkWidget *view, FileTab *tab, double x, double y) {
+    GtkWidget *previous = g_object_get_data(G_OBJECT(view), "context-popover");
+    if (previous) gtk_widget_unparent(previous);
+    g_autoptr(GMenuModel) model = create_menu(tab, FALSE);
     GtkWidget *popover = gtk_popover_menu_new_from_model(model);
     gtk_widget_add_css_class(popover, "pf-menu");
+    gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
     gtk_widget_set_parent(popover, view);
     g_object_set_data(G_OBJECT(view), "context-popover", popover);
+    GdkRectangle position = { (int)x, (int)y, 1, 1 };
+    gtk_popover_set_pointing_to(GTK_POPOVER(popover), &position);
+    /* GTK computes section separators in an idle handler before measurement. */
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, show_context, g_object_ref(popover), g_object_unref);
+}
+
+static void on_context_pressed(GtkGestureClick *gesture, int presses,
+    double x, double y, gpointer user_data) {
+    if (presses != 1) return;
+    FileTab *tab = user_data;
+    GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    GtkWidget *target = gtk_widget_pick(view, x, y, GTK_PICK_DEFAULT);
+    GtkSelectionModel *selection = GTK_SELECTION_MODEL(tab->selection);
+    guint index = GTK_INVALID_LIST_POSITION;
+    for (GtkWidget *widget = target; widget && widget != view; widget = gtk_widget_get_parent(widget)) {
+        if (GTK_IS_POPOVER(widget)) return;
+        GtkListItem *item = g_object_get_data(G_OBJECT(widget), "file-item");
+        if (item) {
+            index = gtk_list_item_get_position(item);
+            break;
+        }
+    }
+    if (index == GTK_INVALID_LIST_POSITION)
+        gtk_selection_model_unselect_all(selection);
+    else if (!gtk_selection_model_is_selected(selection, index))
+        gtk_selection_model_select_item(selection, index, TRUE);
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    open_context_menu(view, tab, x, y);
+}
+
+static gboolean on_context_key(GtkEventControllerKey *keys, guint key, guint code,
+    GdkModifierType mods, gpointer user_data) {
+    (void)code;
+    if (key != GDK_KEY_Menu && !(key == GDK_KEY_F10 && (mods & GDK_SHIFT_MASK))) return FALSE;
+    GtkWidget *view = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(keys));
+    open_context_menu(view, user_data, gtk_widget_get_width(view) / 2, gtk_widget_get_height(view) / 2);
+    return TRUE;
 }
 
 static void on_context_unmap(GtkWidget *view, gpointer user_data) {
@@ -835,16 +1017,16 @@ static void on_context_unmap(GtkWidget *view, gpointer user_data) {
     gtk_widget_unparent(popover);
 }
 
-static void add_context_menu(GtkWidget *view) {
-    GMenuModel *model = create_menu();
-    g_object_set_data_full(G_OBJECT(view), "context-menu", model,
-        g_object_unref);
-    g_signal_connect(view, "map", G_CALLBACK(on_context_map), NULL);
+static void add_context_menu(GtkWidget *view, FileTab *tab) {
     g_signal_connect(view, "unmap", G_CALLBACK(on_context_unmap), NULL);
     GtkGesture *gesture = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_SECONDARY);
-    g_signal_connect(gesture, "pressed", G_CALLBACK(on_context_pressed), NULL);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(gesture), GTK_PHASE_CAPTURE);
+    g_signal_connect(gesture, "pressed", G_CALLBACK(on_context_pressed), tab);
     gtk_widget_add_controller(view, GTK_EVENT_CONTROLLER(gesture));
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_context_key), tab);
+    gtk_widget_add_controller(view, keys);
 }
 
 static void new_tab(FileApp *app, GFile *file) {
@@ -860,7 +1042,7 @@ static void new_tab(FileApp *app, GFile *file) {
     tab->directory = gtk_directory_list_new(
         "standard::name,standard::display-name,standard::type,standard::icon,"
         "standard::content-type,"
-        "standard::size,standard::is-hidden,time::modified,trash::orig-path", file);
+        "standard::size,standard::is-hidden,time::modified,time::modified-usec,trash::orig-path", file);
     gtk_directory_list_set_monitored(tab->directory, TRUE);
     tab->filter = gtk_custom_filter_new(filter_item, tab, NULL);
     tab->filtered = gtk_filter_list_model_new(G_LIST_MODEL(g_object_ref(tab->directory)),
@@ -870,15 +1052,17 @@ static void new_tab(FileApp *app, GFile *file) {
         GTK_SORTER(g_object_ref(tab->sorter)));
     tab->selection = gtk_multi_selection_new(G_LIST_MODEL(g_object_ref(tab->sorted)));
 
+    tab->date_head = sort_button("Изменён", SORT_MODIFIED, tab);
+    gtk_widget_set_visible(tab->date_head, !app->narrow);
     GtkListItemFactory *list_factory = gtk_signal_list_item_factory_new();
     g_signal_connect(list_factory, "setup", G_CALLBACK(list_setup), tab);
-    g_signal_connect(list_factory, "bind", G_CALLBACK(list_bind), NULL);
+    g_signal_connect(list_factory, "bind", G_CALLBACK(list_bind), tab);
     GtkWidget *list = gtk_list_view_new(GTK_SELECTION_MODEL(g_object_ref(tab->selection)),
         list_factory);
     gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(list), FALSE);
     gtk_widget_add_css_class(list, "pf-list");
     g_signal_connect(list, "activate", G_CALLBACK(on_activate_item), tab);
-    add_context_menu(list);
+    add_context_menu(list, tab);
     add_drop_target(list, tab);
     GtkWidget *list_area = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(list_area, "pf-list-area");
@@ -888,11 +1072,10 @@ static void new_tab(FileApp *app, GFile *file) {
     gtk_widget_set_hexpand(name_head, TRUE);
     gtk_box_append(GTK_BOX(head), name_head);
     GtkWidget *size_head = sort_button("Размер", SORT_SIZE, tab);
-    gtk_widget_set_size_request(size_head, 105, -1);
+    gtk_widget_set_size_request(size_head, 104, -1);
     gtk_box_append(GTK_BOX(head), size_head);
-    GtkWidget *date_head = sort_button("Изменён", SORT_MODIFIED, tab);
-    gtk_widget_set_size_request(date_head, 150, -1);
-    gtk_box_append(GTK_BOX(head), date_head);
+    gtk_widget_set_size_request(tab->date_head, 152, -1);
+    gtk_box_append(GTK_BOX(head), tab->date_head);
     gtk_box_append(GTK_BOX(list_area), head);
     GtkWidget *list_scroll = gtk_scrolled_window_new();
     gtk_widget_add_css_class(list_scroll, "pf-scroll");
@@ -902,7 +1085,7 @@ static void new_tab(FileApp *app, GFile *file) {
 
     GtkListItemFactory *grid_factory = gtk_signal_list_item_factory_new();
     g_signal_connect(grid_factory, "setup", G_CALLBACK(grid_setup), tab);
-    g_signal_connect(grid_factory, "bind", G_CALLBACK(grid_bind), NULL);
+    g_signal_connect(grid_factory, "bind", G_CALLBACK(grid_bind), tab);
     GtkWidget *grid = gtk_grid_view_new(GTK_SELECTION_MODEL(g_object_ref(tab->selection)),
         grid_factory);
     gtk_grid_view_set_min_columns(GTK_GRID_VIEW(grid), 2);
@@ -910,7 +1093,7 @@ static void new_tab(FileApp *app, GFile *file) {
     gtk_grid_view_set_single_click_activate(GTK_GRID_VIEW(grid), FALSE);
     gtk_widget_add_css_class(grid, "pf-grid");
     g_signal_connect(grid, "activate", G_CALLBACK(on_activate_item), tab);
-    add_context_menu(grid);
+    add_context_menu(grid, tab);
     add_drop_target(grid, tab);
     GtkWidget *grid_scroll = gtk_scrolled_window_new();
     gtk_widget_add_css_class(grid_scroll, "pf-scroll");
@@ -919,20 +1102,23 @@ static void new_tab(FileApp *app, GFile *file) {
 
     GtkListItemFactory *compact_factory = gtk_signal_list_item_factory_new();
     g_signal_connect(compact_factory, "setup", G_CALLBACK(compact_setup), tab);
-    g_signal_connect(compact_factory, "bind", G_CALLBACK(compact_bind), NULL);
+    g_signal_connect(compact_factory, "bind", G_CALLBACK(compact_bind), tab);
     GtkWidget *compact = gtk_grid_view_new(
         GTK_SELECTION_MODEL(g_object_ref(tab->selection)), compact_factory);
     gtk_grid_view_set_min_columns(GTK_GRID_VIEW(compact), 1);
     gtk_grid_view_set_max_columns(GTK_GRID_VIEW(compact), 8);
     gtk_widget_add_css_class(compact, "pf-compact");
     g_signal_connect(compact, "activate", G_CALLBACK(on_activate_item), tab);
-    add_context_menu(compact);
+    add_context_menu(compact, tab);
     add_drop_target(compact, tab);
     GtkWidget *compact_scroll = gtk_scrolled_window_new();
     gtk_widget_add_css_class(compact_scroll, "pf-scroll");
     gtk_widget_set_vexpand(compact_scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(compact_scroll), compact);
 
+    tab->views[VIEW_LIST] = list;
+    tab->views[VIEW_ICONS] = grid;
+    tab->views[VIEW_COMPACT] = compact;
     tab->view_stack = gtk_stack_new();
     gtk_widget_add_css_class(tab->view_stack, "pf-view-stack");
     gtk_stack_add_named(GTK_STACK(tab->view_stack), list_area, "list");
@@ -942,10 +1128,30 @@ static void new_tab(FileApp *app, GFile *file) {
         GTK_STACK_TRANSITION_TYPE_NONE);
     gtk_stack_set_visible_child_name(GTK_STACK(tab->view_stack),
         view_mode_name(tab->view_mode));
-    tab->page = tab->view_stack;
+    tab->page = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(tab->page), tab->view_stack);
+    tab->empty = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_add_css_class(tab->empty, "pf-empty");
+    gtk_widget_set_can_target(tab->empty, FALSE);
+    gtk_widget_set_halign(tab->empty, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(tab->empty, GTK_ALIGN_CENTER);
+    tab->empty_icon = gtk_image_new();
+    gtk_image_set_pixel_size(GTK_IMAGE(tab->empty_icon), 52);
+    tab->empty_title = plume_label("", "plume-heading");
+    tab->empty_hint = plume_label("", "pf-muted");
+    gtk_label_set_xalign(GTK_LABEL(tab->empty_title), 0.5f);
+    gtk_label_set_xalign(GTK_LABEL(tab->empty_hint), 0.5f);
+    gtk_label_set_wrap(GTK_LABEL(tab->empty_hint), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(tab->empty_hint), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(tab->empty_hint), 48);
+    gtk_label_set_justify(GTK_LABEL(tab->empty_hint), GTK_JUSTIFY_CENTER);
+    gtk_box_append(GTK_BOX(tab->empty), tab->empty_icon);
+    gtk_box_append(GTK_BOX(tab->empty), tab->empty_title);
+    gtk_box_append(GTK_BOX(tab->empty), tab->empty_hint);
+    gtk_overlay_add_overlay(GTK_OVERLAY(tab->page), tab->empty);
     gtk_stack_add_child(GTK_STACK(app->pages), tab->page);
 
-    GtkWidget *tab_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    GtkWidget *tab_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *button = gtk_button_new();
     gtk_widget_add_css_class(button, "pf-tab");
     GtkWidget *tab_icon = gtk_image_new_from_icon_name("folder-symbolic");
@@ -953,7 +1159,7 @@ static void new_tab(FileApp *app, GFile *file) {
     char *name = display_title_for_file(file);
     tab->tab_label = gtk_label_new(name);
     gtk_label_set_ellipsize(GTK_LABEL(tab->tab_label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_size_request(tab->tab_label, 70, -1);
+    gtk_widget_set_size_request(tab->tab_label, 72, -1);
     gtk_box_append(GTK_BOX(tab_box), tab->tab_label);
     g_free(name);
     gtk_button_set_child(GTK_BUTTON(button), tab_box);
@@ -1003,6 +1209,7 @@ static void free_tab(FileTab *tab) {
     g_ptr_array_unref(tab->history);
     g_clear_object(&tab->location);
     g_free(tab->search);
+    g_free(tab->search_folded);
     g_object_unref(tab->selection);
     g_object_unref(tab->sorted);
     g_object_unref(tab->sorter);
@@ -1020,16 +1227,28 @@ static void show_message(FileApp *app, const char *message) {
 
 static void file_job_free(gpointer data) {
     FileJob *job = data;
+    g_mutex_clear(&job->lock);
     if (job->files) g_ptr_array_unref(job->files);
     g_clear_object(&job->destination);
     g_free(job->name);
     g_free(job);
 }
 
+static gboolean name_available(GFile *file) {
+    /* Count dangling links as existing. The final create/move also rejects
+     * conflicts, and reports permission or I/O errors to the user. */
+    return g_file_query_file_type(file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) ==
+        G_FILE_TYPE_UNKNOWN;
+}
+
 static GFile *unique_destination(GFile *directory, GFile *source) {
     char *basename = g_file_get_basename(source);
+    if (!basename || !*basename || strchr(basename, '/')) {
+        g_free(basename);
+        return NULL;
+    }
     GFile *candidate = g_file_get_child(directory, basename);
-    if (!g_file_query_exists(candidate, NULL)) {
+    if (name_available(candidate)) {
         g_free(basename);
         return candidate;
     }
@@ -1043,40 +1262,12 @@ static GFile *unique_destination(GFile *directory, GFile *source) {
             g_strdup_printf("%s (копия %u)%s", stem, i, suffix);
         candidate = g_file_get_child(directory, name);
         g_free(name);
-        if (!g_file_query_exists(candidate, NULL)) break;
+        if (name_available(candidate)) break;
         g_clear_object(&candidate);
     }
     g_free(stem);
     g_free(basename);
     return candidate;
-}
-
-static gboolean copy_recursive(GFile *source, GFile *destination, GError **error) {
-    GFileType type = g_file_query_file_type(source, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
-        NULL);
-    if (type != G_FILE_TYPE_DIRECTORY)
-        return g_file_copy(source, destination, G_FILE_COPY_NOFOLLOW_SYMLINKS,
-            NULL, NULL, NULL, error);
-    if (!g_file_make_directory(destination, NULL, error)) return FALSE;
-    GFileEnumerator *enumerator = g_file_enumerate_children(source,
-        G_FILE_ATTRIBUTE_STANDARD_NAME, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
-        NULL, error);
-    if (!enumerator) return FALSE;
-    gboolean ok = TRUE;
-    GFileInfo *info;
-    while ((info = g_file_enumerator_next_file(enumerator, NULL, error))) {
-        GFile *child = g_file_get_child(source, g_file_info_get_name(info));
-        GFile *target = g_file_get_child(destination, g_file_info_get_name(info));
-        ok = copy_recursive(child, target, error);
-        g_object_unref(child);
-        g_object_unref(target);
-        g_object_unref(info);
-        if (!ok) break;
-    }
-    if (error && *error) ok = FALSE;
-    g_file_enumerator_close(enumerator, NULL, NULL);
-    g_object_unref(enumerator);
-    return ok;
 }
 
 static gboolean delete_recursive(GFile *file, GError **error) {
@@ -1153,7 +1344,19 @@ static gboolean archive_files(FileJob *job, GError **error) {
         g_free(directory);
         return FALSE;
     }
-    char *archive_path = g_file_get_path(archive);
+    /* bsdtar truncates existing files. Publish the completed archive with a
+     * non-replacing move so a concurrent file creation cannot lose data. */
+    g_autofree char *temp = g_build_filename(directory, ".plume-archive-XXXXXX", NULL);
+    if (!g_mkdtemp(temp)) {
+        int code = errno;
+        g_set_error_literal(error, G_IO_ERROR, g_io_error_from_errno(code), g_strerror(code));
+        g_object_unref(base);
+        g_object_unref(archive);
+        g_free(directory);
+        return FALSE;
+    }
+    char *archive_path = g_build_filename(temp, archive_name, NULL);
+    g_autoptr(GFile) staged = g_file_new_for_path(archive_path);
     const char **argv = g_new0(const char *, job->files->len + 7);
     argv[0] = "bsdtar";
     argv[1] = "-c";
@@ -1172,11 +1375,18 @@ static gboolean archive_files(FileJob *job, GError **error) {
     if (!local) g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
         "Архив можно создать только из файлов одной локальной папки.");
     else {
-        for (guint i = 0; i < job->files->len; i++)
-            argv[i + 6] = g_file_get_basename(g_ptr_array_index(job->files, i));
+        for (guint i = 0; i < job->files->len; i++) {
+            g_autofree char *name = g_file_get_basename(g_ptr_array_index(job->files, i));
+            /* An unprefixed @name instructs bsdtar to read another archive. */
+            argv[i + 6] = g_strconcat("./", name, NULL);
+        }
         ok = run_archive_command(directory, argv, error);
+        if (ok) ok = g_file_move(staged, archive, G_FILE_COPY_NO_FALLBACK_FOR_MOVE,
+            NULL, NULL, NULL, error);
         for (guint i = 0; i < job->files->len; i++) g_free((char *)argv[i + 6]);
     }
+    if (!ok) g_file_delete(staged, NULL, NULL);
+    g_rmdir(temp);
     g_free(argv);
     g_free(archive_path);
     g_object_unref(archive);
@@ -1230,9 +1440,64 @@ static gboolean extract_archives(FileJob *job, GError **error) {
     return TRUE;
 }
 
+static void transfer_progress(goffset bytes, goffset total, gpointer data) {
+    FileJob *job = data;
+    g_mutex_lock(&job->lock);
+    job->bytes = bytes;
+    job->total = total;
+    g_mutex_unlock(&job->lock);
+}
+
+static gboolean refresh_transfer(gpointer data) {
+    FileJob *job = data;
+    g_mutex_lock(&job->lock);
+    goffset bytes = job->bytes, total = job->total;
+    guint index = job->item;
+    g_mutex_unlock(&job->lock);
+    g_autofree char *name = display_title_for_file(g_ptr_array_index(job->files, index));
+    g_autofree char *size = total > 0 ? g_format_size(total) : NULL;
+    g_autofree char *text = g_strdup_printf("%s %u/%u · %s%s%s",
+        job->kind == JOB_MOVE ? "Перемещение" : "Копирование", index + 1, job->files->len,
+        name, size ? " · " : "", size ? size : "");
+    gtk_label_set_text(GTK_LABEL(job->label), text);
+    if (total > 0)
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(job->progress), CLAMP((double)bytes / total, 0, 1));
+    else gtk_progress_bar_pulse(GTK_PROGRESS_BAR(job->progress));
+    gtk_widget_set_visible(job->row, TRUE);
+    return G_SOURCE_CONTINUE;
+}
+
+static void cancel_transfer(GtkButton *button, gpointer data) {
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+    g_cancellable_cancel(data);
+}
+
+static void show_transfer(FileJob *job, GCancellable *cancel) {
+    FileApp *app = job->app;
+    job->row = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+    gtk_widget_add_css_class(job->row, "pf-status");
+    job->label = plume_label(NULL, NULL);
+    gtk_label_set_ellipsize(GTK_LABEL(job->label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_hexpand(job->label, TRUE);
+    job->progress = gtk_progress_bar_new();
+    gtk_widget_set_tooltip_text(job->progress, "Ход передачи текущего файла");
+    gtk_widget_set_valign(job->progress, GTK_ALIGN_CENTER);
+    GtkWidget *button = plume_icon_button("process-stop-symbolic",
+        "Остановить передачу. Готовые копии останутся на месте");
+    g_signal_connect_object(button, "clicked", G_CALLBACK(cancel_transfer), cancel, 0);
+    gtk_box_append(GTK_BOX(job->row), job->label);
+    gtk_box_append(GTK_BOX(job->row), job->progress);
+    gtk_box_append(GTK_BOX(job->row), button);
+    gtk_widget_set_visible(job->row, FALSE);
+    gtk_box_append(GTK_BOX(app->transfers), job->row);
+    app->running_transfers = g_list_prepend(app->running_transfers, job);
+    /* Coalesce worker updates and avoid flashing rows for instant renames. */
+    job->timer = g_timeout_add(200, refresh_transfer, job);
+}
+
 static void file_job_thread(GTask *task, gpointer source_object,
     gpointer task_data, GCancellable *cancellable) {
-    (void)source_object; (void)cancellable;
+    (void)source_object;
     FileJob *job = task_data;
     GError *error = NULL;
     if (job->kind == JOB_MKDIR) {
@@ -1274,6 +1539,7 @@ static void file_job_thread(GTask *task, gpointer source_object,
     for (guint i = 0; i < job->files->len; i++) {
         GFile *file = g_ptr_array_index(job->files, i);
         gboolean ok = FALSE;
+        if (g_task_return_error_if_cancelled(task)) return;
         if (job->kind == JOB_TRASH) ok = g_file_trash(file, NULL, &error);
         else if (job->kind == JOB_DELETE) ok = delete_recursive(file, &error);
         else if (job->kind == JOB_RESTORE) {
@@ -1301,6 +1567,10 @@ static void file_job_thread(GTask *task, gpointer source_object,
             g_object_unref(target);
             g_object_unref(parent);
         } else {
+            g_mutex_lock(&job->lock);
+            job->item = i;
+            job->bytes = job->total = 0;
+            g_mutex_unlock(&job->lock);
             GFile *parent = g_file_get_parent(file);
             if (g_file_equal(job->destination, file) ||
                 g_file_has_prefix(job->destination, file)) {
@@ -1314,18 +1584,9 @@ static void file_job_thread(GTask *task, gpointer source_object,
                 if (!target) {
                     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_EXISTS,
                         "Не удалось подобрать свободное имя файла.");
-                } else if (job->kind == JOB_COPY) {
-                    ok = copy_recursive(file, target, &error);
                 } else {
-                    ok = g_file_move(file, target, G_FILE_COPY_NOFOLLOW_SYMLINKS,
-                        NULL, NULL, NULL, &error);
-                    if (!ok && error &&
-                        (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED) ||
-                         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_RECURSE))) {
-                        g_clear_error(&error);
-                        ok = copy_recursive(file, target, &error);
-                        if (ok) ok = delete_recursive(file, &error);
-                    }
+                    ok = plume_file_transfer(file, target, job->kind == JOB_MOVE,
+                        cancellable, transfer_progress, job, &error);
                 }
                 g_clear_object(&target);
             }
@@ -1345,22 +1606,44 @@ static void on_job_finished(GObject *object, GAsyncResult *result, gpointer user
     GError *error = NULL;
     gboolean ok = g_task_propagate_boolean(G_TASK(result), &error);
     FileJob *job = g_task_get_task_data(G_TASK(result));
+    if (job->row) {
+        g_source_remove(job->timer);
+        app->running_transfers = g_list_remove(app->running_transfers, job);
+        if (app->window) gtk_box_remove(GTK_BOX(app->transfers), job->row);
+        g_clear_object(&job->row);
+    }
     if (!ok) {
-        if (app->window) show_message(app, error->message);
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            if (app->window) show_message(app, error->message);
+            else {
+                g_autoptr(GNotification) note = g_notification_new("Операция с файлами не завершена");
+                g_notification_set_body(note, error->message);
+                g_application_send_notification(G_APPLICATION(app->application), NULL, note);
+            }
+        }
         g_clear_error(&error);
-    } else if (job->kind == JOB_MOVE && app->clipboard_cut) {
+    } else if (job->kind == JOB_MOVE && app->clipboard_cut &&
+            job->files == app->clipboard_files) {
+        GdkClipboard *clipboard = gdk_display_get_clipboard(gdk_display_get_default());
+        if (gdk_clipboard_get_content(clipboard) == app->clipboard_provider)
+            gdk_clipboard_set_content(clipboard, NULL);
+        g_clear_object(&app->clipboard_provider);
         g_clear_pointer(&app->clipboard_files, g_ptr_array_unref);
         app->clipboard_cut = FALSE;
     }
     if (app->window) {
         for (guint i = 0; i < app->tabs->len; i++) {
             FileTab *tab = g_ptr_array_index(app->tabs, i);
-            gtk_directory_list_set_file(tab->directory, NULL);
-            gtk_directory_list_set_file(tab->directory, tab->location);
+            /* Reloading during pending monitor events can list each new file
+             * twice. Local directories are already watched by GtkDirectoryList. */
+            if (!g_file_is_native(tab->location)) {
+                gtk_directory_list_set_file(tab->directory, NULL);
+                gtk_directory_list_set_file(tab->directory, tab->location);
+            }
         }
+        if (app->active) request_free_space(app->active);
         update_status(app);
     }
-    app->active_jobs--;
     g_application_release(G_APPLICATION(app->application));
 }
 
@@ -1372,10 +1655,15 @@ static void start_job(FileApp *app, JobKind kind, GPtrArray *files,
     job->files = files;
     job->destination = destination ? g_object_ref(destination) : NULL;
     job->name = g_strdup(name);
-    app->active_jobs++;
+    g_mutex_init(&job->lock);
     g_application_hold(G_APPLICATION(app->application));
-    gtk_label_set_text(GTK_LABEL(app->status), "Выполняется операция с файлами…");
-    GTask *task = g_task_new(NULL, NULL, on_job_finished, app);
+    g_autoptr(GCancellable) cancel = NULL;
+    if ((kind == JOB_COPY || kind == JOB_MOVE) && files && files->len) {
+        cancel = g_cancellable_new();
+        show_transfer(job, cancel);
+    } else gtk_label_set_text(GTK_LABEL(app->status), "Выполняется операция с файлами…");
+    GTask *task = g_task_new(NULL, cancel, on_job_finished, app);
+    g_task_set_check_cancellable(task, FALSE);
     g_task_set_task_data(task, job, file_job_free);
     g_task_run_in_thread(task, file_job_thread);
     g_object_unref(task);
@@ -1388,19 +1676,15 @@ static void copy_selection(FileApp *app, gboolean cut) {
         g_ptr_array_unref(files);
         return;
     }
-    g_clear_pointer(&app->clipboard_files, g_ptr_array_unref);
-    app->clipboard_files = files;
-    app->clipboard_cut = cut;
-    GString *uris = g_string_new(NULL);
+    g_autoptr(GString) uris = g_string_new(NULL);
+    g_autoptr(GString) gnome = g_string_new(cut ? "cut" : "copy");
     for (guint i = 0; i < files->len; i++) {
-        char *uri = g_file_get_uri(g_ptr_array_index(files, i));
+        g_autofree char *uri = g_file_get_uri(g_ptr_array_index(files, i));
         g_string_append_printf(uris, "%s\r\n", uri);
-        g_free(uri);
+        g_string_append_printf(gnome, "\n%s", uri);
     }
-    GString *gnome = g_string_new(cut ? "cut\n" : "copy\n");
-    g_string_append(gnome, uris->str);
-    GBytes *gnome_bytes = g_bytes_new(gnome->str, gnome->len);
-    GBytes *uri_bytes = g_bytes_new(uris->str, uris->len);
+    g_autoptr(GBytes) gnome_bytes = g_bytes_new(gnome->str, gnome->len);
+    g_autoptr(GBytes) uri_bytes = g_bytes_new(uris->str, uris->len);
     GdkContentProvider *providers[] = {
         gdk_content_provider_new_for_bytes("x-special/gnome-copied-files",
             gnome_bytes),
@@ -1408,50 +1692,80 @@ static void copy_selection(FileApp *app, gboolean cut) {
             uri_bytes),
         gdk_content_provider_new_typed(G_TYPE_STRING, uris->str)
     };
-    g_bytes_unref(gnome_bytes);
-    g_bytes_unref(uri_bytes);
-    g_clear_object(&app->clipboard_provider);
-    app->clipboard_provider = gdk_content_provider_new_union(providers,
+    /* The union takes ownership of every provider, including the text one. */
+    g_autoptr(GdkContentProvider) provider = gdk_content_provider_new_union(providers,
         G_N_ELEMENTS(providers));
-    for (guint i = 0; i < G_N_ELEMENTS(providers); i++)
-        g_object_unref(providers[i]);
-    gdk_clipboard_set_content(gdk_display_get_clipboard(gdk_display_get_default()),
-        app->clipboard_provider);
-    g_string_free(gnome, TRUE);
-    g_string_free(uris, TRUE);
+    if (!gdk_clipboard_set_content(gtk_widget_get_clipboard(app->window), provider)) {
+        g_ptr_array_unref(files);
+        show_message(app, "Не удалось поместить файлы в буфер обмена.");
+        return;
+    }
+    g_set_object(&app->clipboard_provider, provider);
+    g_clear_pointer(&app->clipboard_files, g_ptr_array_unref);
+    app->clipboard_files = files;
+    app->clipboard_cut = cut;
     gtk_label_set_text(GTK_LABEL(app->status), cut ?
         "Готово к перемещению" : "Скопировано в буфер");
 }
 
-static void on_external_clipboard(GObject *source, GAsyncResult *result,
-    gpointer user_data) {
-    FileApp *app = user_data;
-    GError *error = NULL;
-    const char *mime_type = NULL;
-    GInputStream *stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(source),
-        result, &mime_type, &error);
-    if (!stream) {
-        show_message(app, error ? error->message : "Буфер обмена пуст.");
-        g_clear_error(&error);
+static void copy_paths(FileApp *app) {
+    if (!app->active) return;
+    g_autoptr(GPtrArray) files = selected_files(app->active);
+    if (!files->len) g_ptr_array_add(files, g_object_ref(app->active->location));
+    g_autoptr(GString) paths = g_string_new(NULL);
+    for (guint i = 0; i < files->len; i++) {
+        g_autofree char *path = g_file_get_parse_name(g_ptr_array_index(files, i));
+        if (i) g_string_append_c(paths, '\n');
+        g_string_append(paths, path);
+    }
+    gdk_clipboard_set_text(gtk_widget_get_clipboard(app->window), paths->str);
+    gtk_label_set_text(GTK_LABEL(app->status), files->len == 1 ? "Путь скопирован" : "Пути скопированы");
+}
+
+enum { PASTE_LIMIT = 4 * 1024 * 1024 };
+
+typedef struct {
+    FileApp *app;
+    GFile *destination;
+    GCancellable *cancel;
+    gboolean gnome_files;
+    char *content;
+} PasteRequest;
+
+static void finish_paste(PasteRequest *request, const char *error) {
+    FileApp *app = request->app;
+    if (app->pending_paste == request->cancel) {
+        app->pending_paste = NULL;
+        if (error && app->window) show_message(app, error);
+    }
+    g_object_unref(request->cancel);
+    g_object_unref(request->destination);
+    g_free(request->content);
+    g_free(request);
+}
+
+static void cancel_paste(FileApp *app) {
+    GCancellable *cancel = g_steal_pointer(&app->pending_paste);
+    if (cancel) g_cancellable_cancel(cancel);
+}
+
+static void clipboard_files_ready(GObject *source, GAsyncResult *result, gpointer data) {
+    PasteRequest *request = data;
+    g_autoptr(GError) error = NULL;
+    gsize count = 0;
+    gboolean success = g_input_stream_read_all_finish(G_INPUT_STREAM(source), result, &count, &error);
+    if (!success || g_cancellable_is_cancelled(request->cancel)) {
+        finish_paste(request, error ? error->message : NULL);
         return;
     }
-    GString *content = g_string_new(NULL);
-    char buffer[4096];
-    gssize count;
-    while (content->len < 4 * 1024 * 1024 &&
-        (count = g_input_stream_read(stream, buffer, sizeof(buffer), NULL, &error)) > 0)
-        g_string_append_len(content, buffer, count);
-    g_object_unref(stream);
-    if (error) {
-        show_message(app, error->message);
-        g_clear_error(&error);
-        g_string_free(content, TRUE);
+    if (count > PASTE_LIMIT || !g_utf8_validate(request->content, count, NULL)) {
+        finish_paste(request, "Список файлов слишком большой или повреждён.");
         return;
     }
-    gboolean cut = g_strcmp0(mime_type, "x-special/gnome-copied-files") == 0 &&
-        g_str_has_prefix(content->str, "cut\n");
-    GPtrArray *files = g_ptr_array_new_with_free_func(g_object_unref);
-    char **lines = g_strsplit(content->str, "\n", -1);
+    request->content[count] = '\0';
+    gboolean cut = request->gnome_files && g_str_has_prefix(request->content, "cut\n");
+    g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_object_unref);
+    g_auto(GStrv) lines = g_strsplit(request->content, "\n", -1);
     for (guint i = 0; lines[i]; i++) {
         char *line = g_strstrip(lines[i]);
         if (g_str_has_prefix(line, "file://") ||
@@ -1459,32 +1773,49 @@ static void on_external_clipboard(GObject *source, GAsyncResult *result,
             g_str_has_prefix(line, "sftp://"))
             g_ptr_array_add(files, g_file_new_for_uri(line));
     }
-    if (files->len && app->active)
-        start_job(app, cut ? JOB_MOVE : JOB_COPY, files,
-            app->active->location, NULL);
-    else {
-        g_ptr_array_unref(files);
-        show_message(app, "В буфере нет файлов для вставки.");
+    if (!files->len) {
+        finish_paste(request, "В буфере нет файлов для вставки.");
+        return;
     }
-    g_strfreev(lines);
-    g_string_free(content, TRUE);
+    start_job(request->app, cut ? JOB_MOVE : JOB_COPY, g_steal_pointer(&files),
+        request->destination, NULL);
+    finish_paste(request, NULL);
+}
+
+static void on_external_clipboard(GObject *source, GAsyncResult *result, gpointer data) {
+    PasteRequest *request = data;
+    g_autoptr(GError) error = NULL;
+    const char *mime_type = NULL;
+    g_autoptr(GInputStream) stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(source),
+        result, &mime_type, &error);
+    if (!stream || g_cancellable_is_cancelled(request->cancel)) {
+        finish_paste(request, error ? error->message : "Буфер обмена пуст.");
+        return;
+    }
+    request->gnome_files = g_strcmp0(mime_type, "x-special/gnome-copied-files") == 0;
+    /* One extra byte detects a truncated list before starting any moves. */
+    request->content = g_malloc(PASTE_LIMIT + 1);
+    g_input_stream_read_all_async(stream, request->content, PASTE_LIMIT + 1,
+        G_PRIORITY_DEFAULT, request->cancel, clipboard_files_ready, request);
 }
 
 static void paste_files(FileApp *app) {
     if (!app->active) return;
+    cancel_paste(app);
     GdkClipboard *clipboard = gdk_display_get_clipboard(gdk_display_get_default());
     if (!app->clipboard_files || !app->clipboard_files->len ||
         gdk_clipboard_get_content(clipboard) != app->clipboard_provider) {
         const char *types[] = { "x-special/gnome-copied-files",
             "text/uri-list", "text/plain;charset=utf-8", "text/plain", NULL };
+        PasteRequest *request = g_new0(PasteRequest, 1);
+        request->app = app;
+        request->destination = g_object_ref(app->active->location);
+        app->pending_paste = request->cancel = g_cancellable_new();
         gdk_clipboard_read_async(clipboard, types, G_PRIORITY_DEFAULT,
-            NULL, on_external_clipboard, app);
+            request->cancel, on_external_clipboard, request);
         return;
     }
-    GPtrArray *files = g_ptr_array_new_with_free_func(g_object_unref);
-    for (guint i = 0; i < app->clipboard_files->len; i++)
-        g_ptr_array_add(files, g_object_ref(g_ptr_array_index(app->clipboard_files, i)));
-    start_job(app, app->clipboard_cut ? JOB_MOVE : JOB_COPY, files,
+    start_job(app, app->clipboard_cut ? JOB_MOVE : JOB_COPY, g_ptr_array_ref(app->clipboard_files),
         app->active->location, NULL);
 }
 
@@ -1620,15 +1951,11 @@ static void ask_name(FileApp *app, JobKind kind) {
     request->kind = kind;
     request->files = files;
     request->directory = g_object_ref(app->active->location);
-    GtkWidget *window = gtk_window_new();
+    GtkWidget *window = plume_dialog_window(app->window,
+        kind == JOB_MKDIR ? "Новая папка" : "Переименовать", 360, -1);
     gtk_widget_add_css_class(window, "pf-dialog");
     request->window = window;
     g_signal_connect(window, "destroy", G_CALLBACK(on_name_destroy), request);
-    gtk_window_set_title(GTK_WINDOW(window),
-        kind == JOB_MKDIR ? "Новая папка" : "Переименовать");
-    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
-    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(app->window));
-    gtk_window_set_default_size(GTK_WINDOW(window), 360, -1);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_set_margin_top(box, 20);
     gtk_widget_set_margin_bottom(box, 20);
@@ -1711,7 +2038,7 @@ static void on_prop_exec_toggled(GtkCheckButton *cb, gpointer user_data) {
 }
 
 static GtkWidget *make_prop_row(const char *key, const char *val) {
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *k = gtk_label_new(key);
     gtk_label_set_xalign(GTK_LABEL(k), 0.0f);
     gtk_widget_set_size_request(k, 110, -1);
@@ -1788,18 +2115,14 @@ static void show_properties(FileApp *app) {
     format_unix_mode(umode, perms);
     char *perm_str = g_strdup_printf("%s (%04o)", perms, (unsigned)(umode & 0777));
 
-    GtkWidget *win = gtk_window_new();
+    GtkWidget *win = plume_dialog_window(app->window, "Свойства", 460, -1);
     gtk_widget_add_css_class(win, "pf-dialog");
-    gtk_window_set_title(GTK_WINDOW(win), "Свойства");
-    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(app->window));
-    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
-    gtk_window_set_default_size(GTK_WINDOW(win), 460, -1);
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_set_margin_top(box, 18);
-    gtk_widget_set_margin_bottom(box, 18);
-    gtk_widget_set_margin_start(box, 18);
-    gtk_widget_set_margin_end(box, 18);
+    gtk_widget_set_margin_top(box, 20);
+    gtk_widget_set_margin_bottom(box, 20);
+    gtk_widget_set_margin_start(box, 20);
+    gtk_widget_set_margin_end(box, 20);
 
     GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     GIcon *gico = g_file_info_get_icon(info);
@@ -1818,7 +2141,7 @@ static void show_properties(FileApp *app) {
     gtk_box_append(GTK_BOX(box), make_prop_row("Размер:", size_str));
     gtk_box_append(GTK_BOX(box), make_prop_row("Изменён:", modified));
 
-    GtkWidget *perm_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *perm_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *pk = gtk_label_new("Права:");
     gtk_label_set_xalign(GTK_LABEL(pk), 0.0f);
     gtk_widget_set_size_request(pk, 110, -1);
@@ -1922,12 +2245,8 @@ static void show_open_with(FileApp *app) {
     request->file = g_object_ref(file);
     request->content_type = g_strdup(content_type);
     g_object_unref(file_info);
-    request->window = gtk_window_new();
+    request->window = plume_dialog_window(app->window, "Открыть с помощью", 420, 400);
     gtk_widget_add_css_class(request->window, "pf-dialog");
-    gtk_window_set_title(GTK_WINDOW(request->window), "Открыть с помощью");
-    gtk_window_set_transient_for(GTK_WINDOW(request->window), GTK_WINDOW(app->window));
-    gtk_window_set_modal(GTK_WINDOW(request->window), TRUE);
-    gtk_window_set_default_size(GTK_WINDOW(request->window), 420, 400);
     g_signal_connect(request->window, "destroy", G_CALLBACK(on_open_with_destroy), request);
     GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_top(outer, 12);
@@ -1942,7 +2261,7 @@ static void show_open_with(FileApp *app) {
         GAppInfo *info = G_APP_INFO(item->data);
         if (!g_app_info_should_show(info)) continue;
         GtkWidget *button = gtk_button_new();
-        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         GIcon *icon = g_app_info_get_icon(info);
         GtkWidget *image = icon ? gtk_image_new_from_gicon(icon) :
             gtk_image_new_from_icon_name("application-x-executable-symbolic");
@@ -1998,6 +2317,9 @@ static void archive_selected(FileApp *app, gboolean extract, const char *name) {
 
 static void show_path_entry(FileApp *app) {
     if (!app->active) return;
+    show_search(app, FALSE);
+    g_autofree char *path = g_file_get_parse_name(app->active->location);
+    gtk_editable_set_text(GTK_EDITABLE(app->path_entry), path);
     gtk_stack_set_visible_child_name(GTK_STACK(app->path_stack), "entry");
     gtk_widget_grab_focus(app->path_entry);
     gtk_editable_select_region(GTK_EDITABLE(app->path_entry), 0, -1);
@@ -2007,7 +2329,15 @@ static void on_path_activate(GtkEntry *entry, gpointer user_data) {
     FileApp *app = user_data;
     const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
     if (!*text || !app->active) return;
-    GFile *file = g_file_new_for_commandline_arg(text);
+    GFile *file;
+    if (g_str_equal(text, "~") || g_str_has_prefix(text, "~/")) {
+        g_autoptr(GFile) home = g_file_new_for_path(g_get_home_dir());
+        file = text[1] ? g_file_resolve_relative_path(home, text + 2) : g_object_ref(home);
+    } else if (g_path_is_absolute(text) || g_uri_peek_scheme(text)) {
+        file = g_file_parse_name(text);
+    } else {
+        file = g_file_resolve_relative_path(app->active->location, text);
+    }
     if (g_file_query_file_type(file, G_FILE_QUERY_INFO_NONE, NULL) ==
         G_FILE_TYPE_REGULAR) open_file(app->active, file, FALSE);
     else navigate(app->active, file, TRUE);
@@ -2018,10 +2348,30 @@ static void on_path_activate(GtkEntry *entry, gpointer user_data) {
 static void on_search_changed(GtkEditable *editable, gpointer user_data) {
     FileApp *app = user_data;
     if (!app->active) return;
-    g_free(app->active->search);
-    app->active->search = g_strdup(gtk_editable_get_text(editable));
+    FileTab *tab = app->active;
+    const char *query = gtk_editable_get_text(editable);
+    g_free(tab->search);
+    g_free(tab->search_folded);
+    tab->search = g_strdup(query);
+    tab->search_folded = *query ? g_utf8_casefold(query, -1) : NULL;
     gtk_filter_changed(GTK_FILTER(app->active->filter), GTK_FILTER_CHANGE_DIFFERENT);
     update_status(app);
+}
+
+static void stop_search(GtkSearchEntry *entry, gpointer user_data) {
+    FileApp *app = user_data;
+    gtk_editable_set_text(GTK_EDITABLE(entry), "");
+    show_search(app, FALSE);
+    if (app->active) gtk_widget_grab_focus(app->active->views[app->active->view_mode]);
+}
+
+static void toggle_search(GtkButton *button, gpointer user_data) {
+    (void)button;
+    FileApp *app = user_data;
+    if (gtk_widget_get_visible(app->search_entry))
+        stop_search(GTK_SEARCH_ENTRY(app->search_entry), app);
+    else
+        gtk_widget_activate_action(app->window, "app.search", NULL);
 }
 
 static void on_back(GtkButton *button, gpointer user_data) {
@@ -2083,6 +2433,7 @@ static void on_add_tab(GtkButton *button, gpointer user_data) {
 
 static void on_place_clicked(GtkButton *button, gpointer user_data) {
     FileApp *app = user_data;
+    if (app->narrow) gtk_menu_button_popdown(GTK_MENU_BUTTON(app->places));
     GFile *file = g_object_get_data(G_OBJECT(button), "file");
     if (app->active) navigate(app->active, file, TRUE);
 }
@@ -2091,7 +2442,7 @@ static void add_place(FileApp *app, const char *label, const char *icon,
     GFile *file) {
     GtkWidget *button = gtk_button_new();
     gtk_widget_add_css_class(button, "pf-place");
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *image = gtk_image_new_from_icon_name(icon);
     gtk_box_append(GTK_BOX(row), image);
     GtkWidget *text = gtk_label_new(label);
@@ -2133,6 +2484,7 @@ static void on_volume_mounted(GObject *source, GAsyncResult *result,
 
 static void on_volume_clicked(GtkButton *button, gpointer user_data) {
     FileApp *app = user_data;
+    if (app->narrow) gtk_menu_button_popdown(GTK_MENU_BUTTON(app->places));
     GVolume *volume = g_object_get_data(G_OBJECT(button), "volume");
     GMountOperation *operation = gtk_mount_operation_new(GTK_WINDOW(app->window));
     g_volume_mount(volume, G_MOUNT_MOUNT_NONE, operation, NULL,
@@ -2142,10 +2494,10 @@ static void on_volume_clicked(GtkButton *button, gpointer user_data) {
 
 static void add_volume(FileApp *app, GVolume *volume) {
     char *name = g_volume_get_name(volume);
-    GIcon *icon = g_volume_get_icon(volume);
+    GIcon *icon = g_volume_get_symbolic_icon(volume);
     GtkWidget *button = gtk_button_new();
     gtk_widget_add_css_class(button, "pf-place");
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *image = icon ? gtk_image_new_from_gicon(icon) :
         gtk_image_new_from_icon_name("drive-removable-media-symbolic");
     gtk_box_append(GTK_BOX(row), image);
@@ -2357,6 +2709,7 @@ static void on_action(GSimpleAction *action, GVariant *parameter, gpointer user_
     } else if (g_str_equal(name, "new-folder")) ask_name(app, JOB_MKDIR);
     else if (g_str_equal(name, "rename")) ask_name(app, JOB_RENAME);
     else if (g_str_equal(name, "copy")) copy_selection(app, FALSE);
+    else if (g_str_equal(name, "copy-path")) copy_paths(app);
     else if (g_str_equal(name, "cut")) copy_selection(app, TRUE);
     else if (g_str_equal(name, "paste")) paste_files(app);
     else if (g_str_equal(name, "duplicate")) duplicate_selected(app);
@@ -2378,23 +2731,35 @@ static void on_action(GSimpleAction *action, GVariant *parameter, gpointer user_
         gtk_filter_changed(GTK_FILTER(app->active->filter), GTK_FILTER_CHANGE_DIFFERENT);
     } else if (g_str_equal(name, "refresh")) on_refresh(NULL, app);
     else if (g_str_equal(name, "location")) show_path_entry(app);
-    else if (g_str_equal(name, "search")) gtk_widget_grab_focus(app->search_entry);
+    else if (g_str_equal(name, "search")) {
+        gtk_stack_set_visible_child_name(GTK_STACK(app->path_stack), "crumbs");
+        show_search(app, TRUE);
+        gtk_widget_grab_focus(app->search_entry);
+        gtk_editable_select_region(GTK_EDITABLE(app->search_entry), 0, -1);
+    }
     else if (g_str_equal(name, "grid")) on_view_toggle(GTK_BUTTON(app->grid_button), app);
     else if (g_str_equal(name, "list")) on_view_toggle(GTK_BUTTON(app->list_button), app);
     else if (g_str_equal(name, "compact")) set_view_mode(app, VIEW_COMPACT);
     else if (g_str_equal(name, "zoom-in")) change_icon_size(app, 1);
     else if (g_str_equal(name, "zoom-out")) change_icon_size(app, -1);
     else if (g_str_equal(name, "zoom-reset")) change_icon_size(app, 0);
-    else if (g_str_equal(name, "terminal")) {
+    else if (g_str_equal(name, "terminal") || g_str_equal(name, "terminal-selected")) {
         if (!app->active) return;
-        char *path = g_file_get_path(app->active->location);
+        g_autoptr(GPtrArray) files = NULL;
+        GFile *folder = app->active->location;
+        if (g_str_equal(name, "terminal-selected")) {
+            files = selected_files(app->active);
+            if (files->len != 1) return;
+            folder = g_ptr_array_index(files, 0);
+        }
+        char *path = g_file_get_path(folder);
         if (!path) {
             show_message(app, "Терминал можно открыть только в локальной папке.");
             return;
         }
         GError *error = NULL;
         GSubprocess *process = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error,
-            "kitty", "--directory", path, NULL);
+            "plume-terminal", "--directory", path, NULL);
         if (!process) show_message(app, error->message);
         g_clear_object(&process);
         g_clear_error(&error);
@@ -2408,6 +2773,7 @@ static const GActionEntry actions[] = {
     { .name = "new-folder", .activate = on_action },
     { .name = "rename", .activate = on_action },
     { .name = "copy", .activate = on_action },
+    { .name = "copy-path", .activate = on_action },
     { .name = "cut", .activate = on_action },
     { .name = "paste", .activate = on_action },
     { .name = "duplicate", .activate = on_action },
@@ -2434,9 +2800,61 @@ static const GActionEntry actions[] = {
     { .name = "zoom-out", .activate = on_action },
     { .name = "zoom-reset", .activate = on_action },
     { .name = "terminal", .activate = on_action },
+    { .name = "terminal-selected", .activate = on_action },
 };
 
-static GMenuModel *create_menu(void) {
+static GMenu *selection_menu(FileTab *tab, GtkBitset *selection, gboolean trash) {
+    GMenu *menu = g_menu_new();
+    gboolean single = gtk_bitset_get_size(selection) == 1;
+    if (trash) {
+        g_menu_append(menu, "Восстановить", "app.restore");
+        g_menu_append(menu, "Удалить навсегда…", "app.delete");
+        g_menu_append(menu, "Свойства", "app.properties");
+        return menu;
+    }
+    g_autoptr(GFileInfo) info = single ? g_list_model_get_item(
+        G_LIST_MODEL(tab->sorted), gtk_bitset_get_minimum(selection)) : NULL;
+    gboolean folder = info && is_directory(info);
+    g_autoptr(GMenu) open = g_menu_new();
+    g_menu_append(open, "Открыть", "app.open");
+    if (folder) {
+        g_menu_append(open, "Открыть в новой вкладке", "app.open-new-tab");
+        if (g_file_is_native(tab->location))
+            g_menu_append(open, "Открыть в терминале", "app.terminal-selected");
+    } else if (single) {
+        g_menu_append(open, "Открыть с помощью…", "app.open-with");
+    }
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(open));
+    g_autoptr(GMenu) edit = g_menu_new();
+    g_menu_append(edit, "Скопировать", "app.copy");
+    g_menu_append(edit, "Вырезать", "app.cut");
+    g_menu_append(edit, single ? "Скопировать путь" : "Скопировать пути", "app.copy-path");
+    if (single) g_menu_append(edit, "Переименовать", "app.rename");
+    g_menu_append(edit, "Создать копию", "app.duplicate");
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(edit));
+    if (g_file_is_native(tab->location)) {
+        g_autoptr(GMenu) archive = g_menu_new();
+        g_menu_append(archive, "Создать ZIP", "app.archive");
+        g_menu_append(archive, "Создать TAR.GZ", "app.archive-tar");
+        if (!folder) g_menu_append(archive, "Распаковать сюда", "app.extract");
+        g_menu_append_submenu(menu, "Архив", G_MENU_MODEL(archive));
+    }
+    g_autoptr(GMenu) actions = g_menu_new();
+    g_menu_append(actions, "В корзину", "app.trash");
+    g_menu_append(actions, "Удалить навсегда…", "app.delete");
+    g_menu_append(actions, "Свойства", "app.properties");
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(actions));
+    return menu;
+}
+
+static GMenuModel *create_menu(FileTab *tab, gboolean header) {
+    gboolean trash = g_file_has_uri_scheme(tab->location, "trash");
+    g_autoptr(GtkBitset) selection = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(tab->selection));
+    g_autoptr(GMenu) items = NULL;
+    if (!gtk_bitset_is_empty(selection)) {
+        items = selection_menu(tab, selection, trash);
+        if (!header) return G_MENU_MODEL(g_steal_pointer(&items));
+    }
     GMenu *menu = g_menu_new();
     GMenu *section = g_menu_new();
     GMenu *views = g_menu_new();
@@ -2463,37 +2881,34 @@ static GMenuModel *create_menu(void) {
     g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
     g_object_unref(section);
     section = g_menu_new();
-    g_menu_append(section, "Новая вкладка", "app.new-tab");
-    g_menu_append(section, "Новая папка", "app.new-folder");
+    if (items) g_menu_append_submenu(section, "Выбранные файлы", G_MENU_MODEL(items));
+    if (header) g_menu_append(section, "Новая вкладка", "app.new-tab");
+    if (trash) {
+        g_menu_append(section, "Очистить корзину…", "app.empty-trash");
+    } else {
+        g_menu_append(section, "Новая папка", "app.new-folder");
+        g_menu_append(section, "Вставить", "app.paste");
+        if (!header) g_menu_append(section, "Скопировать путь", "app.copy-path");
+    }
     g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
     g_object_unref(section);
     section = g_menu_new();
-    g_menu_append(section, "Открыть", "app.open");
-    g_menu_append(section, "Открыть с помощью…", "app.open-with");
-    g_menu_append(section, "Открыть в новой вкладке", "app.open-new-tab");
-    g_menu_append(section, "Переименовать", "app.rename");
-    g_menu_append(section, "Скопировать", "app.copy");
-    g_menu_append(section, "Вырезать", "app.cut");
-    g_menu_append(section, "Вставить", "app.paste");
-    g_menu_append(section, "Создать копию", "app.duplicate");
-    g_menu_append(section, "Запаковать в .zip", "app.archive");
-    g_menu_append(section, "Запаковать в .tar.gz", "app.archive-tar");
-    g_menu_append(section, "Распаковать сюда", "app.extract");
-    g_menu_append(section, "В корзину", "app.trash");
-    g_menu_append(section, "Удалить навсегда", "app.delete");
-    g_menu_append(section, "Восстановить из корзины", "app.restore");
-    g_menu_append(section, "Очистить корзину", "app.empty-trash");
-    g_menu_append(section, "Свойства", "app.properties");
-    g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
-    g_object_unref(section);
-    section = g_menu_new();
-    g_menu_append(section, "Показать скрытые файлы", "app.hidden");
+    g_menu_append(section, tab->show_hidden ? "Скрыть скрытые файлы" : "Показать скрытые файлы", "app.hidden");
     g_menu_append(section, "Добавить/убрать закладку", "app.bookmark");
-    g_menu_append(section, "Открыть терминал здесь", "app.terminal");
+    if (g_file_is_native(tab->location))
+        g_menu_append(section, "Открыть терминал здесь", "app.terminal");
     g_menu_append(section, "Обновить", "app.refresh");
     g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
     g_object_unref(section);
     return G_MENU_MODEL(menu);
+}
+
+static void update_header_menu(GtkMenuButton *button, gpointer data) {
+    FileApp *app = data;
+    if (!app->active) return;
+    g_autoptr(GMenuModel) model = create_menu(app->active, TRUE);
+    gtk_menu_button_set_menu_model(button, model);
+    gtk_widget_add_css_class(GTK_WIDGET(gtk_menu_button_get_popover(button)), "pf-menu");
 }
 
 static void install_accels(GtkApplication *app) {
@@ -2506,6 +2921,7 @@ static void install_accels(GtkApplication *app) {
         { "app.new-folder", "<Control><Shift>n" },
         { "app.rename", "F2" },
         { "app.copy", "<Control>c" },
+        { "app.copy-path", "<Control><Shift>c" },
         { "app.cut", "<Control>x" },
         { "app.paste", "<Control>v" },
         { "app.duplicate", "<Control>d" },
@@ -2538,6 +2954,12 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
         gtk_stack_get_visible_child_name(GTK_STACK(app->path_stack)) &&
         g_str_equal(gtk_stack_get_visible_child_name(GTK_STACK(app->path_stack)), "entry")) {
         gtk_stack_set_visible_child_name(GTK_STACK(app->path_stack), "crumbs");
+        if (app->active) gtk_widget_grab_focus(app->active->views[app->active->view_mode]);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Escape && app->active &&
+        (app->active->search_folded || (app->narrow && gtk_widget_get_visible(app->search_entry)))) {
+        stop_search(GTK_SEARCH_ENTRY(app->search_entry), app);
         return TRUE;
     }
     if ((state & GDK_ALT_MASK) && keyval == GDK_KEY_Left) {
@@ -2548,346 +2970,18 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
         on_forward(NULL, app);
         return TRUE;
     }
-    if (keyval == GDK_KEY_BackSpace && !(state & GDK_CONTROL_MASK)) {
+    if (keyval == GDK_KEY_BackSpace && !(state & GDK_CONTROL_MASK) &&
+        !GTK_IS_EDITABLE(gtk_window_get_focus(GTK_WINDOW(app->window)))) {
         on_up(NULL, app);
         return TRUE;
     }
     return FALSE;
 }
 
-static void blend_hex(const char *base_hex, const char *accent_hex, int weight,
-    char out[16]) {
-    unsigned int br = 23, bg = 26, bb = 33;
-    unsigned int ar = 47, ag = 127, ab = 230;
-    if (base_hex && base_hex[0] == '#' && strlen(base_hex) == 7)
-        sscanf(base_hex + 1, "%02x%02x%02x", &br, &bg, &bb);
-    if (accent_hex && accent_hex[0] == '#' && strlen(accent_hex) == 7)
-        sscanf(accent_hex + 1, "%02x%02x%02x", &ar, &ag, &ab);
-    int r = (int)((br * (100 - weight) + ar * weight) / 100);
-    int g = (int)((bg * (100 - weight) + ag * weight) / 100);
-    int b = (int)((bb * (100 - weight) + ab * weight) / 100);
-    g_snprintf(out, 16, "#%02x%02x%02x", CLAMP(r, 0, 255), CLAMP(g, 0, 255),
-        CLAMP(b, 0, 255));
-}
-
-static void apply_theme_css(FileApp *app) {
-    gboolean light = FALSE;
-    char accent[16] = "#2f7fe6";
-    char *path = g_build_filename(g_get_user_config_dir(), "plume", "theme.ini", NULL);
-    char *content = NULL;
-    if (g_file_get_contents(path, &content, NULL, NULL)) {
-        char **lines = g_strsplit(content, "\n", -1);
-        for (guint i = 0; lines[i]; i++) {
-            char *eq = strchr(lines[i], '=');
-            if (!eq) continue;
-            *eq = '\0';
-            char *key = g_strstrip(lines[i]);
-            char *val = g_strstrip(eq + 1);
-            if (strcmp(key, "mode") == 0) {
-                light = strcmp(val, "light") == 0;
-            } else if (strcmp(key, "accent") == 0 && strlen(val) == 7 && val[0] == '#') {
-                gboolean ok = TRUE;
-                for (guint j = 1; ok && j < 7; j++) ok = g_ascii_isxdigit(val[j]);
-                if (ok) g_strlcpy(accent, val, sizeof(accent));
-            }
-        }
-        g_strfreev(lines);
-    }
-    g_free(content);
-    g_free(path);
-
-    const char *bg        = light ? "#f3f5f9" : "#171a21";
-    const char *bg_alt    = light ? "#e8ecf3" : "#13161c";
-    const char *bg_hover  = light ? "#dce2ec" : "#1c212b";
-    const char *border    = light ? "#cdd5e2" : "#252b37";
-    const char *border_s  = light ? "#b8c3d4" : "#2b3342";
-    const char *fg        = light ? "#171c26" : "#edf0f5";
-    const char *fg_dim    = light ? "#434d5e" : "#cfd5df";
-    const char *muted     = light ? "#667185" : "#8b96a8";
-
-    char sel_bg[16];
-    char sel_hover[16];
-    blend_hex(bg, accent, light ? 20 : 28, sel_bg);
-    blend_hex(bg, accent, light ? 28 : 36, sel_hover);
-
-    if (!app->css_provider) {
-        app->css_provider = gtk_css_provider_new();
-        gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-            GTK_STYLE_PROVIDER(app->css_provider),
-            GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
-    }
-
-    char *css = g_strdup_printf(
-        "window.pf-window, window.pf-window.background, window.pf-window.csd,"
-        " window.pf-dialog, window.pf-dialog.background, window.pf-dialog.csd {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border-radius: 0; box-shadow: none;"
-        "  font-family: 'Onest', 'Sora', sans-serif;"
-        "}"
-        "window.pf-dialog button {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid %s; border-radius: 6px; padding: 5px 12px;"
-        "  box-shadow: none; transition: none;"
-        "}"
-        "window.pf-dialog button:hover { border-color: %s; }"
-        "window.pf-dialog button.suggested-action {"
-        "  background-color: %s; border-color: %s; color: #ffffff;"
-        "}"
-        "window.pf-dialog entry {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid %s; border-radius: 6px;"
-        "}"
-        "window.pf-dialog entry:focus-within { border-color: %s; }"
-        "popover.pf-menu, popover.pf-menu > contents {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid %s; border-radius: 6px; box-shadow: none; opacity: 1;"
-        "}"
-        "popover.pf-menu > arrow { background-color: %s; border-color: %s; }"
-        "popover.pf-menu modelbutton { color: %s; border-radius: 4px; transition: none; }"
-        "popover.pf-menu modelbutton:hover { background-color: %s; color: #ffffff; }"
-        "window.pf-window headerbar {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border-bottom: 1px solid %s; border-radius: 0; box-shadow: none;"
-        "  min-height: 36px; padding: 0 4px;"
-        "}"
-        "window.pf-window headerbar windowhandle,"
-        " window.pf-window headerbar windowhandle > box,"
-        " .pf-tabs-title, scrolledwindow.pf-tabs-scroll,"
-        " scrolledwindow.pf-tabs-scroll > viewport, .pf-tab-strip {"
-        "  background-color: %s; background-image: none; border: 0; box-shadow: none;"
-        "}"
-        ".pf-tab-holder {"
-        "  background-color: %s; background-image: none;"
-        "  border-radius: 6px 6px 0 0; margin: 3px 2px 0 0; padding: 0 2px 0 0;"
-        "}"
-        ".pf-tab-holder.pf-tab-active {"
-        "  background-color: %s; box-shadow: inset 0 -2px %s;"
-        "}"
-        "window.pf-window headerbar button {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid transparent; border-radius: 5px; box-shadow: none;"
-        "  outline: none; transition: none;"
-        "}"
-        "window.pf-window headerbar button:hover {"
-        "  background-color: %s; border-color: %s;"
-        "}"
-        "window.pf-window headerbar .pf-tab-holder > button {"
-        "  background-color: transparent; border: 0; border-radius: 5px;"
-        "}"
-        "window.pf-window headerbar .pf-tab-holder.pf-tab-active > button {"
-        "  background-color: %s; color: %s;"
-        "}"
-        "window.pf-window headerbar .pf-tab-holder.pf-tab-active > button:hover {"
-        "  background-color: %s;"
-        "}"
-        "window.pf-window headerbar button.pf-window-close:hover {"
-        "  background-color: #e04f3e; border-color: #e04f3e; color: #ffffff;"
-        "}"
-        "button.pf-tab {"
-        "  min-width: 112px; min-height: 28px; padding: 2px 8px; box-shadow: none;"
-        "}"
-        "button.pf-tab-close {"
-        "  padding: 2px; min-width: 24px; min-height: 24px; box-shadow: none;"
-        "}"
-        ".pf-toolbar {"
-        "  background-color: %s; background-image: none;"
-        "  border-bottom: 1px solid %s; padding: 5px 9px;"
-        "}"
-        ".pf-toolbar button, .pf-toolbar menubutton > button {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid transparent; border-radius: 6px;"
-        "  min-width: 30px; min-height: 30px; padding: 4px;"
-        "  box-shadow: none; transition: none;"
-        "}"
-        ".pf-toolbar button:hover, .pf-toolbar menubutton > button:hover {"
-        "  background-color: %s; border-color: %s;"
-        "}"
-        ".pf-toolbar button:disabled { opacity: 0.4; }"
-        ".pf-toolbar button.pf-active {"
-        "  background-color: %s; border-color: %s; color: %s;"
-        "}"
-        ".pf-path {"
-        "  background-color: %s; background-image: none;"
-        "  border: 1px solid %s; border-radius: 6px; padding: 1px 6px;"
-        "}"
-        ".pf-breadcrumbs {"
-        "  background-color: %s; background-image: none;"
-        "}"
-        ".pf-path button.pf-crumb {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid transparent; border-radius: 5px;"
-        "  min-width: 0; min-height: 26px; padding: 2px 6px;"
-        "  box-shadow: none; transition: none;"
-        "}"
-        ".pf-path button.pf-crumb:hover {"
-        "  background-color: %s; border-color: %s;"
-        "}"
-        ".pf-path entry, entry.pf-search {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid %s; border-radius: 6px; box-shadow: none;"
-        "}"
-        ".pf-path entry { border: 0; }"
-        "entry.pf-search { min-width: 175px; }"
-        "entry.pf-search:focus-within { border-color: %s; }"
-        "scrolledwindow.pf-sidebar-scroll,"
-        " scrolledwindow.pf-sidebar-scroll > viewport, .pf-sidebar {"
-        "  background-color: %s; background-image: none;"
-        "}"
-        ".pf-sidebar {"
-        "  border-right: 1px solid %s; padding: 9px 7px; min-width: 165px;"
-        "}"
-        ".pf-section-label {"
-        "  color: %s; font-size: 11px; font-weight: 600; margin: 7px 8px 4px;"
-        "}"
-        "button.pf-place {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid transparent; border-radius: 6px;"
-        "  padding: 5px 8px; box-shadow: none; transition: none;"
-        "}"
-        "button.pf-place:hover {"
-        "  background-color: %s; color: %s; border-color: %s;"
-        "}"
-        "button.pf-place.pf-active {"
-        "  background-color: %s; color: %s; border-color: %s;"
-        "}"
-        "stack.pf-pages, stack.pf-view-stack, box.pf-list-area,"
-        " scrolledwindow.pf-scroll, scrolledwindow.pf-scroll > viewport,"
-        " listview.pf-list, gridview.pf-grid, gridview.pf-compact {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "}"
-        ".pf-list-head {"
-        "  background-color: %s; background-image: none;"
-        "  border-bottom: 1px solid %s;"
-        "}"
-        "button.pf-sort-button {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 0; border-radius: 0; box-shadow: none; min-height: 30px;"
-        "  transition: none;"
-        "}"
-        "button.pf-sort-button:hover { background-color: %s; color: %s; }"
-        "button.pf-sort-button:first-child { padding-left: 45px; }"
-        "listview.pf-list > row {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  padding: 0; margin: 0; transition: none;"
-        "}"
-        "listview.pf-list > row:hover { background-color: %s; }"
-        "listview.pf-list > row:selected, listview.pf-list > row:selected:hover {"
-        "  background-color: %s; color: %s;"
-        "}"
-        ".pf-file-row {"
-        "  min-height: 35px; border-bottom: 1px solid %s; padding: 0 9px;"
-        "}"
-        ".pf-file-icon { margin-right: 11px; }"
-        ".pf-detail, .pf-muted { color: %s; }"
-        ".pf-grid-item { min-width: 110px; min-height: 94px; padding: 12px 8px; }"
-        ".pf-compact-item { min-width: 155px; min-height: 34px; padding: 3px 8px; }"
-        "gridview.pf-grid > child, gridview.pf-compact > child {"
-        "  background-color: %s; background-image: none; color: %s;"
-        "  border: 1px solid transparent; border-radius: 6px; transition: none;"
-        "}"
-        "gridview.pf-grid > child:hover, gridview.pf-compact > child:hover {"
-        "  background-color: %s; border-color: %s;"
-        "}"
-        "gridview.pf-grid > child:selected, gridview.pf-compact > child:selected {"
-        "  background-color: %s; border-color: %s; color: %s;"
-        "}"
-        ".pf-status {"
-        "  background-color: %s; background-image: none;"
-        "  border-top: 1px solid %s; color: %s;"
-        "  padding: 5px 12px; font-size: 11px;"
-        "}",
-        bg, fg,
-        bg_hover, fg, border_s,
-        accent,
-        accent, accent,
-        bg_alt, fg, border_s,
-        accent,
-        bg, fg, border_s,
-        bg, border_s,
-        fg,
-        accent,
-        bg_alt, fg, border,
-        bg_alt,
-        bg_alt,
-        sel_bg, accent,
-        bg_alt, fg,
-        bg_hover, border_s,
-        sel_bg, fg,
-        sel_hover,
-        bg, border,
-        bg, fg,
-        bg_hover, border_s,
-        sel_bg, accent, fg,
-        bg_alt, border_s,
-        bg_alt,
-        bg_alt, fg,
-        bg_hover, border_s,
-        bg_alt, fg, border_s,
-        accent,
-        bg_alt,
-        border,
-        muted,
-        bg_alt, fg_dim,
-        bg_hover, fg, border_s,
-        sel_bg, fg, accent,
-        bg, fg,
-        bg_alt, border,
-        bg_alt, muted,
-        bg_hover, fg,
-        bg, fg,
-        bg_hover,
-        sel_bg, fg,
-        border,
-        muted,
-        bg, fg,
-        bg_hover, border_s,
-        sel_bg, accent, fg,
-        bg_alt, border, muted);
-    gtk_css_provider_load_from_string(app->css_provider, css);
-    g_free(css);
-    queue_window_redraw(app);
-}
-
-static gboolean refresh_theme_cb(gpointer user_data) {
-    FileApp *app = user_data;
-    app->theme_timer = 0;
-    apply_theme_css(app);
-    return G_SOURCE_REMOVE;
-}
-
-static void on_theme_changed(GFileMonitor *monitor, GFile *file,
-    GFile *other_file, GFileMonitorEvent event, gpointer user_data) {
-    (void)monitor; (void)event;
-    FileApp *app = user_data;
-    char *name = file ? g_file_get_basename(file) : NULL;
-    char *other = other_file ? g_file_get_basename(other_file) : NULL;
-    gboolean relevant = g_strcmp0(name, "theme.ini") == 0 ||
-        g_strcmp0(other, "theme.ini") == 0;
-    g_free(name);
-    g_free(other);
-    if (!relevant) return;
-    if (app->theme_timer) g_source_remove(app->theme_timer);
-    app->theme_timer = g_timeout_add(80, refresh_theme_cb, app);
-}
-
-static void watch_theme(FileApp *app) {
-    if (app->theme_monitor) return;
-    char *dir = g_build_filename(g_get_user_config_dir(), "plume", NULL);
-    if (g_mkdir_with_parents(dir, 0700) == 0) {
-        GFile *file = g_file_new_for_path(dir);
-        app->theme_monitor = g_file_monitor_directory(file,
-            G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
-        if (app->theme_monitor)
-            g_signal_connect(app->theme_monitor, "changed",
-                G_CALLBACK(on_theme_changed), app);
-        g_object_unref(file);
-    }
-    g_free(dir);
-}
-
 static void on_window_destroy(GtkWidget *window, gpointer user_data) {
     (void)window;
     FileApp *app = user_data;
+    cancel_paste(app);
     app->window = NULL;
     app->header = NULL;
     app->toolbar = NULL;
@@ -2904,35 +2998,59 @@ static void on_window_destroy(GtkWidget *window, gpointer user_data) {
     g_clear_pointer(&app->thumb_cache, g_hash_table_unref);
 }
 
-static void on_window_minimize(GtkButton *button, gpointer user_data) {
-    (void)button;
-    gtk_window_minimize(GTK_WINDOW(user_data));
+static void scroll_crumbs_to_end(GtkAdjustment *position, gpointer data) {
+    (void)data;
+    gtk_adjustment_set_value(position, gtk_adjustment_get_upper(position));
 }
 
-static void on_window_maximize(GtkButton *button, gpointer user_data) {
-    (void)button;
-    GtkWindow *window = GTK_WINDOW(user_data);
-    if (gtk_window_is_maximized(window)) gtk_window_unmaximize(window);
-    else gtk_window_maximize(window);
-}
-
-static void on_window_close(GtkButton *button, gpointer user_data) {
-    (void)button;
-    gtk_window_close(GTK_WINDOW(user_data));
-}
-
-static void on_activate(GtkApplication *application, gpointer user_data) {
-    FileApp *app = user_data;
-    if (app->window) {
-        gtk_window_present(GTK_WINDOW(app->window));
-        return;
+static void set_compact_layout(FileApp *app, gboolean narrow) {
+    if (app->narrow == narrow) return;
+    app->narrow = narrow;
+    GtkPopover *popup = gtk_menu_button_get_popover(GTK_MENU_BUTTON(app->places));
+    GtkWidget *sidebar = app->sidebar_scroll;
+    g_object_ref(sidebar);
+    if (narrow) {
+        gtk_box_remove(GTK_BOX(app->content), sidebar);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(sidebar), 310);
+        gtk_popover_set_child(popup, sidebar);
+    } else {
+        gtk_popover_popdown(popup);
+        gtk_popover_set_child(popup, NULL);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(sidebar), -1);
+        gtk_box_prepend(GTK_BOX(app->content), sidebar);
     }
+    g_object_unref(sidebar);
+    gtk_widget_set_visible(app->places, narrow);
+    gtk_widget_set_visible(app->grid_button, !narrow);
+    gtk_widget_set_visible(app->list_button, !narrow);
+    gtk_widget_set_visible(app->refresh_button, !narrow);
+    gtk_widget_set_visible(app->search_button, narrow);
+    show_search(app, (app->active && app->active->search_folded) ||
+        gtk_widget_get_state_flags(app->search_entry) & GTK_STATE_FLAG_FOCUS_WITHIN);
+    for (guint i = 0; i < app->tabs->len; i++) {
+        FileTab *tab = g_ptr_array_index(app->tabs, i);
+        gtk_widget_set_visible(tab->date_head, !narrow);
+    }
+}
+
+static void surface_layout(GdkSurface *surface, int width, int height, gpointer data) {
+    (void)height;
+    FileApp *app = data;
+    if (app->window && surface == gtk_native_get_surface(GTK_NATIVE(app->window)))
+        set_compact_layout(app, width < 740);
+}
+
+static void watch_window_size(GtkWidget *window, gpointer data) {
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    g_signal_connect(surface, "layout", G_CALLBACK(surface_layout), data);
+}
+
+static void ensure_window(GtkApplication *application, FileApp *app) {
+    if (app->window) return;
     app->application = application;
     app->tabs = g_ptr_array_new();
     app->thumb_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     load_view_settings(app);
-    apply_theme_css(app);
-    watch_theme(app);
     if (!app->actions_ready) {
         g_action_map_add_action_entries(G_ACTION_MAP(application), actions,
             G_N_ELEMENTS(actions), app);
@@ -2943,14 +3061,13 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
         install_accels(application);
         app->actions_ready = TRUE;
     }
-    app->window = gtk_application_window_new(application);
+    app->window = plume_app_window(application);
     g_signal_connect(app->window, "destroy", G_CALLBACK(on_window_destroy), app);
     gtk_widget_add_css_class(app->window, "pf-window");
     gtk_window_set_title(GTK_WINDOW(app->window), "Файлы");
     gtk_window_set_default_size(GTK_WINDOW(app->window), 950, 620);
-    GtkWidget *header = gtk_header_bar_new();
+    GtkWidget *header = plume_header_bar();
     app->header = header;
-    gtk_header_bar_set_show_title_buttons(GTK_HEADER_BAR(header), FALSE);
     gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
     app->tabs_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(app->tabs_box, "pf-tab-strip");
@@ -2969,26 +3086,21 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(tabs_title), add_tab);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), tabs_title);
     gtk_header_bar_set_title_widget(GTK_HEADER_BAR(header), gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
-    GtkWidget *close = icon_button("window-close-symbolic", "Закрыть окно");
-    GtkWidget *maximize = icon_button("window-maximize-symbolic", "Развернуть окно");
-    GtkWidget *minimize = icon_button("window-minimize-symbolic", "Свернуть окно");
-    gtk_widget_add_css_class(close, "pf-window-close");
-    g_signal_connect(close, "clicked", G_CALLBACK(on_window_close), app->window);
-    g_signal_connect(maximize, "clicked", G_CALLBACK(on_window_maximize), app->window);
-    g_signal_connect(minimize, "clicked", G_CALLBACK(on_window_minimize), app->window);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), close);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), maximize);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), minimize);
 
     GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_window_set_child(GTK_WINDOW(app->window), main_box);
-    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     app->toolbar = toolbar;
     gtk_widget_add_css_class(toolbar, "pf-toolbar");
+    app->places = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(app->places), "sidebar-show-symbolic");
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(app->places), gtk_popover_new());
+    gtk_widget_set_tooltip_text(app->places, "Места и устройства");
+    gtk_box_append(GTK_BOX(toolbar), app->places);
     app->back_button = icon_button("go-previous-symbolic", "Назад");
     app->forward_button = icon_button("go-next-symbolic", "Вперёд");
     app->up_button = icon_button("go-up-symbolic", "На уровень выше");
-    GtkWidget *refresh = icon_button("view-refresh-symbolic", "Обновить");
+    GtkWidget *refresh = app->refresh_button = icon_button("view-refresh-symbolic", "Обновить");
     g_signal_connect(app->back_button, "clicked", G_CALLBACK(on_back), app);
     g_signal_connect(app->forward_button, "clicked", G_CALLBACK(on_forward), app);
     g_signal_connect(app->up_button, "clicked", G_CALLBACK(on_up), app);
@@ -3005,16 +3117,29 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     app->breadcrumbs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
     gtk_widget_set_hexpand(app->breadcrumbs, TRUE);
     gtk_widget_add_css_class(app->breadcrumbs, "pf-breadcrumbs");
-    gtk_stack_add_named(GTK_STACK(app->path_stack), app->breadcrumbs, "crumbs");
+    GtkWidget *crumb_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(crumb_scroll),
+        GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(crumb_scroll), app->breadcrumbs);
+    GtkAdjustment *position = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(crumb_scroll));
+    g_signal_connect(position, "changed", G_CALLBACK(scroll_crumbs_to_end), NULL);
+    gtk_stack_add_named(GTK_STACK(app->path_stack), crumb_scroll, "crumbs");
     app->path_entry = gtk_entry_new();
+    gtk_editable_set_width_chars(GTK_EDITABLE(app->path_entry), 6);
     g_signal_connect(app->path_entry, "activate", G_CALLBACK(on_path_activate), app);
     gtk_stack_add_named(GTK_STACK(app->path_stack), app->path_entry, "entry");
     gtk_box_append(GTK_BOX(toolbar), app->path_stack);
     app->search_entry = gtk_search_entry_new();
     gtk_widget_add_css_class(app->search_entry, "pf-search");
     gtk_widget_set_tooltip_text(app->search_entry, "Поиск в текущей папке");
-    g_signal_connect(app->search_entry, "changed", G_CALLBACK(on_search_changed), app);
+    g_object_set(app->search_entry, "placeholder-text", "Поиск в папке", NULL);
+    app->search_handler = g_signal_connect(app->search_entry, "changed",
+        G_CALLBACK(on_search_changed), app);
+    g_signal_connect(app->search_entry, "stop-search", G_CALLBACK(stop_search), app);
     gtk_box_append(GTK_BOX(toolbar), app->search_entry);
+    app->search_button = icon_button("system-search-symbolic", "Поиск (Ctrl+F)");
+    g_signal_connect(app->search_button, "clicked", G_CALLBACK(toggle_search), app);
+    gtk_box_append(GTK_BOX(toolbar), app->search_button);
     app->grid_button = icon_button("view-grid-symbolic", "Плитка");
     app->list_button = icon_button("view-list-symbolic", "Список");
     g_signal_connect(app->grid_button, "clicked", G_CALLBACK(on_view_toggle), app);
@@ -3023,19 +3148,15 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(toolbar), app->list_button);
     GtkWidget *menu_button = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_button), "open-menu-symbolic");
-    GMenuModel *menu = create_menu();
-    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(menu_button), menu);
-    GtkPopover *popover = gtk_menu_button_get_popover(GTK_MENU_BUTTON(menu_button));
-    gtk_widget_add_css_class(GTK_WIDGET(popover), "pf-menu");
-    g_object_unref(menu);
+    gtk_menu_button_set_create_popup_func(GTK_MENU_BUTTON(menu_button), update_header_menu, app, NULL);
     gtk_box_append(GTK_BOX(toolbar), menu_button);
     gtk_box_append(GTK_BOX(main_box), toolbar);
 
-    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    GtkWidget *content = app->content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_vexpand(content, TRUE);
-    app->sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    app->sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_add_css_class(app->sidebar, "pf-sidebar");
-    GtkWidget *sidebar_scroll = gtk_scrolled_window_new();
+    GtkWidget *sidebar_scroll = app->sidebar_scroll = gtk_scrolled_window_new();
     gtk_widget_add_css_class(sidebar_scroll, "pf-sidebar-scroll");
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sidebar_scroll),
         GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
@@ -3048,8 +3169,15 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_widget_set_hexpand(app->pages, TRUE);
     gtk_box_append(GTK_BOX(content), app->pages);
     gtk_box_append(GTK_BOX(main_box), content);
+    app->transfers = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_append(GTK_BOX(main_box), app->transfers);
+    for (GList *it = app->running_transfers; it; it = it->next) {
+        FileJob *job = it->data;
+        gtk_box_append(GTK_BOX(app->transfers), job->row);
+    }
     app->status = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(app->status), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(app->status), PANGO_ELLIPSIZE_END);
     gtk_widget_add_css_class(app->status, "pf-status");
     gtk_box_append(GTK_BOX(main_box), app->status);
     GtkEventController *key = gtk_event_controller_key_new();
@@ -3061,9 +3189,19 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     g_signal_connect(app->volumes, "volume-added", G_CALLBACK(on_mount_changed), app);
     g_signal_connect(app->volumes, "volume-removed", G_CALLBACK(on_mount_changed), app);
     build_sidebar(app);
-    GFile *home = g_file_new_for_path(g_get_home_dir());
-    new_tab(app, home);
-    g_object_unref(home);
+    /* Let Wayfire allocate a small tiled window before measuring the wide toolbar. */
+    app->narrow = FALSE;
+    set_compact_layout(app, TRUE);
+    g_signal_connect(app->window, "realize", G_CALLBACK(watch_window_size), app);
+}
+
+static void on_activate(GtkApplication *application, gpointer user_data) {
+    FileApp *app = user_data;
+    ensure_window(application, app);
+    if (!app->active) {
+        g_autoptr(GFile) home = g_file_new_for_path(g_get_home_dir());
+        new_tab(app, home);
+    }
     gtk_window_present(GTK_WINDOW(app->window));
 }
 
@@ -3071,12 +3209,15 @@ static void on_open(GtkApplication *application, GFile **files, gint n_files,
     const char *hint, gpointer user_data) {
     (void)hint;
     FileApp *app = user_data;
-    on_activate(application, app);
+    ensure_window(application, app);
     for (gint i = 0; i < n_files; i++) {
         if (g_file_query_file_type(files[i], G_FILE_QUERY_INFO_NONE, NULL) ==
-            G_FILE_TYPE_DIRECTORY) new_tab(app, files[i]);
-        else if (app->active) open_file(app->active, files[i], FALSE);
+            G_FILE_TYPE_REGULAR) {
+            if (!app->active) on_activate(application, app);
+            open_file(app->active, files[i], FALSE);
+        } else new_tab(app, files[i]);
     }
+    on_activate(application, app);
 }
 
 int main(int argc, char **argv) {
@@ -3086,9 +3227,6 @@ int main(int argc, char **argv) {
     g_signal_connect(application, "activate", G_CALLBACK(on_activate), &app);
     g_signal_connect(application, "open", G_CALLBACK(on_open), &app);
     int status = g_application_run(G_APPLICATION(application), argc, argv);
-    if (app.theme_timer) g_source_remove(app.theme_timer);
-    g_clear_object(&app.theme_monitor);
-    g_clear_object(&app.css_provider);
     g_clear_pointer(&app.clipboard_files, g_ptr_array_unref);
     g_clear_object(&app.clipboard_provider);
     g_clear_object(&app.volumes);

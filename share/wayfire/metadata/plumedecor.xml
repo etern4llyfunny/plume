@@ -7,12 +7,12 @@
     <option name="font" type="string">
       <_short>Font</_short>
       <_long>Font family used in window titlebars.</_long>
-      <default>Onest</default>
+      <default>Adwaita Sans</default>
     </option>
     <option name="font_size" type="int">
       <_short>Font size</_short>
       <_long>Titlebar font size in pixels.</_long>
-      <default>13</default>
+      <default>14</default>
       <min>9</min>
       <max>32</max>
     </option>
@@ -24,7 +24,7 @@
     <option name="title_height" type="int">
       <_short>Titlebar height</_short>
       <_long>Height of the titlebar in pixels.</_long>
-      <default>34</default>
+      <default>40</default>
       <min>20</min>
       <max>80</max>
     </option>

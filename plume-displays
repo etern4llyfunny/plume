@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Read output modes, test changes and restore confirmed display preferences."""
+
+import hashlib
+import json
+import math
+import os
+import select
+import subprocess
+import sys
+import tempfile
+
+from plume_runtime import CONFIG
+
+PREFERENCES = CONFIG / "displays.json"
+SCALES = ("1", "1.25", "1.5", "1.75", "2")
+TRANSFORMS = ("normal", "90", "180", "270", "flipped", "flipped-90",
+              "flipped-180", "flipped-270")
+
+
+def randr(*args):
+    return subprocess.run(["wlr-randr", *args], check=True, timeout=4,
+                          capture_output=True, text=True,
+                          env={**os.environ, "LC_ALL": "C"}).stdout
+
+
+def outputs():
+    return {out["name"]: out for out in json.loads(randr("--json"))}
+
+
+def fingerprint(devices):
+    names = [(name, out.get("make"), out.get("model"), out.get("serial"))
+             for name, out in sorted(devices.items())]
+    return hashlib.sha256(json.dumps(names).encode()).hexdigest()
+
+
+def modes(output):
+    return {(int(mode["width"]), int(mode["height"]), round(mode["refresh"] * 1000)):
+            bool(mode["current"]) for mode in output["modes"]}
+
+
+def current_mode(output):
+    return next((key for key, current in modes(output).items() if current), None)
+
+
+def right_edge(output):
+    width, height, _ = current_mode(output) or (0, 0, 0)
+    if output["transform"].endswith(("90", "270")):
+        width = height
+    return output["position"]["x"] + width / output["scale"]
+
+
+def list_outputs(devices):
+    # GKeyFile for the GTK client. Mode triples carry exact millihertz.
+    for index, (name, out) in enumerate(sorted(devices.items())):
+        if any(ch in name for ch in "\r\n\\"):
+            continue
+        title = " ".join(part for part in (out.get("make"), out.get("model")) if part)
+        title = title.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+        print(f"[Monitor {index}]\nname={name}\ntitle={title}")
+        if not out["enabled"]:
+            print("enabled=false")
+            continue
+        print(f"enabled=true\nscale={out['scale']}\ntransform={out['transform']}")
+        current = current_mode(out)
+        if current:
+            print("current=" + ";".join(map(str, current)))
+        print("modes=" + ";".join(str(value) for mode in modes(out)
+                                    if mode[2] > 0 for value in mode))
+
+
+def load_profiles():
+    try:
+        data = json.loads(PREFERENCES.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def snapshot(devices):
+    profile = {}
+    for name, out in devices.items():
+        if not out["enabled"]:
+            profile[name] = {"enabled": False}
+            continue
+        position = out["position"]
+        profile[name] = {
+            "mode": current_mode(out),
+            "scale": out["scale"],
+            "position": [position["x"], position["y"]],
+            "transform": out["transform"],
+        }
+    if not any(out["enabled"] for out in devices.values()):
+        raise ValueError("Нет активных дисплеев")
+    return profile
+
+
+def save(devices):
+    if os.environ.get("PLUME_NESTED") == "1":
+        return
+    profile = snapshot(devices)
+    profiles = load_profiles()
+    profiles[fingerprint(devices)] = profile
+    CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=CONFIG, mode="w", encoding="utf-8", delete=False) as tmp:
+        try:
+            json.dump(profiles, tmp, ensure_ascii=False, indent=2, allow_nan=False)
+            tmp.flush()
+            os.replace(tmp.name, PREFERENCES)
+        except Exception:
+            os.unlink(tmp.name)
+            raise
+
+
+def mode_arg(mode):
+    width, height, mhz = mode
+    return f"{width}x{height}@{mhz / 1000:.3f}Hz"
+
+
+def layout_args(profile, devices):
+    """Only apply complete profiles with at least one usable output."""
+    args = []
+    active = 0
+    for name, output in devices.items():
+        prefs = profile.get(name)
+        if prefs is None and not output["enabled"]:
+            continue  # Older profiles only stored enabled outputs.
+        if not isinstance(prefs, dict):
+            return []
+        if prefs.get("enabled") is False:
+            if output["enabled"]:
+                args.extend(["--output", name, "--off"])
+            continue
+        active += 1
+        mode = prefs.get("mode")
+        available = modes(output)
+        if mode is not None and (not isinstance(mode, (list, tuple)) or len(mode) != 3 or
+                not all(type(n) is int for n in mode) or
+                (available and tuple(mode) not in available)):
+            return []
+        scale = float(prefs["scale"])
+        x, y = prefs["position"]
+        transform = prefs["transform"]
+        if (not 0.5 <= scale <= 4 or transform not in TRANSFORMS or
+                not all(type(v) is int and abs(v) <= 65535 for v in (x, y))):
+            return []
+        args.extend(["--output", name])
+        if not output["enabled"]:
+            args.append("--on")
+        args.extend(["--scale", str(scale), "--pos", f"{x},{y}", "--transform", transform])
+        if mode and mode[2] and available and tuple(mode) != current_mode(output):
+            args.extend(["--mode", mode_arg(mode)])
+    return args if active else []
+
+
+def restore():
+    if os.environ.get("PLUME_NESTED") == "1" or not PREFERENCES.is_file():
+        return
+    devices = outputs()
+    profile = load_profiles().get(fingerprint(devices))
+    if not isinstance(profile, dict) or not profile:
+        return
+    args = layout_args(profile, devices)
+    if args:
+        randr("--dryrun", *args)
+        randr(*args)
+
+
+def rollback(before, name):
+    # The monitor may have been unplugged or replaced during the countdown.
+    # Never turn off a newly enabled screen if it has become the last one.
+    devices = outputs()
+    if name not in devices or fingerprint({name: devices[name]}) != fingerprint({name: before[name]}):
+        return
+    original = snapshot(before)[name]
+    current = snapshot(devices)
+    current[name] = original
+    args = layout_args(current, devices)
+    if args:
+        randr(*args)
+
+
+def preview(name, option, value):
+    before = outputs()
+    output = before[name]
+    args = ["--output", name]
+    if option == "enabled" and value in ("on", "off"):
+        if output["enabled"] == (value == "on"):
+            raise ValueError("Дисплей уже в этом состоянии")
+        if value == "off" and sum(out["enabled"] for out in before.values()) < 2:
+            raise ValueError("Нельзя выключить единственный активный дисплей")
+        args.append("--" + value)
+        if value == "on":
+            # wlr-randr otherwise defaults to (0, 0), overlapping the desktop.
+            active = (out for out in before.values() if out["enabled"])
+            neighbor = max(active, key=right_edge, default=None)
+            if neighbor:
+                args.extend(["--right-of", neighbor["name"]])
+    elif not output["enabled"]:
+        raise ValueError("Дисплей выключен")
+    elif option == "scale" and value in SCALES:
+        args.extend(["--scale", value])
+    elif option == "transform" and value in TRANSFORMS:
+        args.extend(["--transform", value])
+    elif option == "mode":
+        original_mode = current_mode(output)
+        if not original_mode or not original_mode[2] or value not in {
+                mode_arg(mode) for mode in modes(output) if mode[2]}:
+            raise ValueError("Недоступный режим дисплея")
+        args.extend(["--mode", value])
+    else:
+        raise ValueError("Неверный параметр дисплея")
+
+    randr("--dryrun", *args)
+    confirmed = False
+    try:
+        randr(*args)
+        # A crashed or closed client drops the pipe and triggers an immediate rollback.
+        print("ready", flush=True)
+        readable, _, _ = select.select([sys.stdin], [], [], 15)
+        if readable and os.read(sys.stdin.fileno(), 1) == b"1":
+            after = outputs()
+            if option == "scale":
+                accepted = math.isclose(float(value), float(after[name]["scale"]), abs_tol=0.01)
+            elif option == "mode":
+                accepted = mode_arg(current_mode(after[name])) == value
+            elif option == "transform":
+                accepted = after[name]["transform"] == value
+            else:
+                accepted = after[name]["enabled"] == (value == "on")
+            if not accepted or fingerprint(before) != fingerprint(after):
+                raise ValueError("Компоновка дисплеев изменилась")
+            save(after)
+            confirmed = True
+    finally:
+        if not confirmed:
+            rollback(before, name)
+
+
+def main(args):
+    if args == ["list"]:
+        list_outputs(outputs())
+    elif args == ["restore"]:
+        restore()
+    elif args == ["save"] and os.environ.get("PLUME_NESTED") != "1":
+        save(outputs())
+    elif len(args) == 4 and args[0] == "try":
+        preview(*args[1:])
+    else:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print(f"plume-displays: {error}", file=sys.stderr)
+        sys.exit(1)

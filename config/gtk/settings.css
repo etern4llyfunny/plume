@@ -1,0 +1,122 @@
+/* Plume Settings shares its palette with the shell and watches theme changes. */
+.ps-sidebar {
+  min-width: 14.75em;
+  background: @plume_base;
+  border-right: 1px solid @plume_line;
+  padding: 16px 12px 8px;
+}
+.ps-nav-search { margin-bottom: 8px; background: @plume_control; }
+.ps-nav-menu .ps-sidebar { padding: 8px 4px; background: transparent; border: none; }
+headerbar menubutton > button { background: transparent; border: none; box-shadow: none; }
+headerbar menubutton > button:hover { background: @plume_hover; }
+.ps-nav, .ps-kbd-list, .ps-kbd-list row { background: transparent; color: @plume_fg; }
+.ps-nav row {
+  min-height: 28px;
+  padding: 4px 12px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+  color: @plume_secondary;
+}
+.ps-nav row:hover { background: @plume_hover; color: @plume_fg; }
+.ps-nav row:selected { background: @plume_selection; font-weight: 500; color: @plume_fg; }
+.ps-nav row:selected:hover { background: mix(@plume_selection, @plume_highlight, 0.08); }
+.ps-nav-icon { color: @plume_muted; }
+.ps-nav row:selected .ps-nav-icon { color: @plume_highlight; }
+.ps-nav separator { background: @plume_line; margin: 8px 12px; }
+.ps-page { padding: 20px 24px 24px; }
+.ps-page.narrow { padding: 16px; }
+.ps-title, .ps-hero-title { font-size: 1.43em; font-weight: 600; }
+.ps-row { min-height: 36px; }
+.ps-row-label { font-weight: 400; }
+.ps-card-title { font-weight: 600; }
+.ps-card {
+  background: @plume_card;
+  color: @plume_fg;
+  border: 1px solid alpha(@plume_fg, 0.065);
+  border-radius: 12px;
+  padding: 16px;
+}
+.ps-kbd-list row { padding: 4px 0; }
+.ps-card separator { background: @plume_line; }
+.ps-card.ps-defaults { padding: 16px 8px 8px; }
+.ps-defaults > box:first-child { margin: 0 8px; }
+.ps-page button.ps-choice {
+  background: @plume_selection;
+  color: @plume_fg;
+  border-color: alpha(@plume_highlight, 0.20);
+  font-weight: 500;
+}
+.ps-page button.ps-choice:hover { background: mix(@plume_selection, @plume_highlight, 0.10); }
+.ps-page button.ps-workspace {
+  min-width: 38px;
+  padding: 4px 0;
+  font-feature-settings: "tnum";
+}
+.ps-page button.ps-workspace.ps-choice {
+  background-image: image(@plume_highlight);
+  background-repeat: no-repeat;
+  background-position: center bottom;
+  background-size: 16px 3px;
+}
+.ps-page button.ps-default-app {
+  min-height: 40px;
+  padding: 0 8px;
+  color: @plume_fg;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
+}
+.ps-page button.ps-default-app:hover { background: @plume_control; }
+.ps-page button.ps-default-app:active { background: @plume_selection; }
+.ps-default-app image { color: @plume_muted; }
+.ps-shortcut { min-height: 32px; }
+.ps-keycap {
+  min-height: 22px;
+  padding: 2px 8px;
+  background: @plume_control;
+  border: 1px solid @plume_line;
+  box-shadow: inset 0 -1px @plume_line;
+  border-radius: 6px;
+  color: @plume_secondary;
+  font-size: 0.93em;
+  font-weight: 500;
+}
+.ps-muted { font-size: 0.93em; color: @plume_muted; }
+.ps-tool-icon { color: @plume_muted; min-width: 28px; }
+.ps-preview-wrap { background: @plume_base; border-radius: 8px; }
+button.ps-btn-danger { color: @plume_danger; background: alpha(@plume_danger, 0.10); }
+button.ps-btn-danger:hover { background: alpha(@plume_danger, 0.20); }
+button.ps-btn-sm { padding: 4px 8px; min-width: 24px; }
+button.ps-swatch {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 100%;
+  border: 2px solid @plume_card;
+  box-shadow: none;
+}
+button.ps-swatch-active { box-shadow: 0 0 0 2px @plume_highlight; color: @plume_on_swatch; }
+button.plume-icon.ps-swatch-active { background: @plume_swatch; }
+button.ps-swatch:hover { box-shadow: 0 0 0 2px @plume_muted; }
+button.ps-swatch:focus-visible { outline-offset: 3px; }
+.ps-modes { padding: 4px; background: @plume_control; border-radius: 10px; }
+.ps-modes button {
+  background: transparent;
+  color: @plume_muted;
+  min-height: 24px;
+  min-width: 76px;
+  padding: 2px 12px;
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+}
+.ps-modes button:hover { background: @plume_control; color: @plume_fg; }
+.ps-modes button:checked {
+  background: @plume_card;
+  color: @plume_fg;
+  box-shadow: 0 1px 3px alpha(black, 0.15);
+  font-weight: 500;
+}
+.ps-nav-search:focus-within { background: @plume_card; }
+.ps-card scale value { font-size: 0.93em; min-width: 4em; }
