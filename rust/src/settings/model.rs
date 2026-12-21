@@ -1,0 +1,432 @@
+use gtk::glib;
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+pub struct LayoutDef {
+    pub code: &'static str,
+    pub name: &'static str,
+}
+
+pub const ALL_LAYOUTS: &[LayoutDef] = &[
+    LayoutDef { code: "us", name: "Английская (US)" },
+    LayoutDef { code: "ru", name: "Русская (RU)" },
+    LayoutDef { code: "de", name: "Немецкая (DE)" },
+    LayoutDef { code: "fr", name: "Французская (FR)" },
+    LayoutDef { code: "es", name: "Испанская (ES)" },
+    LayoutDef { code: "it", name: "Итальянская (IT)" },
+    LayoutDef { code: "pl", name: "Польская (PL)" },
+    LayoutDef { code: "ee", name: "Эстонская (EE)" },
+    LayoutDef { code: "fi", name: "Финская (FI)" },
+    LayoutDef { code: "by", name: "Белорусская (BY)" },
+    LayoutDef { code: "kz", name: "Казахская (KZ)" },
+    LayoutDef { code: "tr", name: "Турецкая (TR)" },
+    LayoutDef { code: "gb", name: "Английская (UK)" },
+];
+
+pub const TOGGLE_IDS: &[&str] = &[
+    "grp:alt_shift_toggle",
+    "grp:win_space_toggle",
+    "grp:ctrl_shift_toggle",
+    "grp:caps_toggle",
+];
+
+pub const TOGGLE_LABELS: &[&str] = &[
+    "Alt + Shift",
+    "Super + Пробел",
+    "Ctrl + Shift",
+    "Caps Lock",
+];
+
+pub const ACCENT_PRESETS: &[&str] = &[
+    "#2f7fe6", "#5a8dee", "#22b573", "#e59a24", "#e04f3e", "#8b5cf6",
+];
+
+pub const ACCENT_NAMES: &[&str] = &[
+    "Синий",
+    "Голубой",
+    "Зелёный",
+    "Янтарный",
+    "Красный",
+    "Фиолетовый",
+];
+
+pub struct BuiltinProfile {
+    pub name: &'static str,
+    pub mode: &'static str,
+    pub accent: &'static str,
+}
+
+pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
+    BuiltinProfile { name: "Plume Graphite", mode: "dark", accent: "#2f7fe6" },
+    BuiltinProfile { name: "Plume Light", mode: "light", accent: "#2f7fe6" },
+    BuiltinProfile { name: "Midnight", mode: "dark", accent: "#5a8dee" },
+    BuiltinProfile { name: "Emerald", mode: "dark", accent: "#22b573" },
+];
+
+pub struct DefaultAppGroup {
+    pub title: &'static str,
+    pub types: &'static [&'static str],
+}
+
+pub const DEFAULT_APPS: &[DefaultAppGroup] = &[
+    DefaultAppGroup {
+        title: "Веб-браузер",
+        types: &["x-scheme-handler/https", "x-scheme-handler/http", "text/html"],
+    },
+    DefaultAppGroup {
+        title: "Почта",
+        types: &["x-scheme-handler/mailto"],
+    },
+    DefaultAppGroup {
+        title: "Папки",
+        types: &["inode/directory"],
+    },
+    DefaultAppGroup {
+        title: "Текстовые файлы",
+        types: &["text/plain"],
+    },
+    DefaultAppGroup {
+        title: "Изображения",
+        types: &["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"],
+    },
+    DefaultAppGroup {
+        title: "Документы PDF",
+        types: &["application/pdf"],
+    },
+];
+
+pub const WALLPAPER_FILES: &[&str] = &[
+    "flight-dark.png",
+    "flight-light.png",
+    "wallpaper.png",
+    "wallpaper-light.png",
+];
+
+pub const WALLPAPER_TITLES: &[&str] = &[
+    "Перо · ночь",
+    "Перо · день",
+    "Классика · ночь",
+    "Классика · день",
+];
+
+pub const POWER_PROFILES: &[&str] = &["power-saver", "balanced", "performance"];
+pub const POWER_PROFILE_LABELS: &[&str] = &["Экономия", "Баланс", "Производительность"];
+pub const WELLBEING_INTERVALS: &[u32] = &[20, 30, 45, 60];
+pub const PRIVACY_DELAYS: &[u32] = &[60, 300, 600, 900, 1800];
+
+pub fn config_dir() -> PathBuf {
+    let dir = glib::user_config_dir().join("plume");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn themes_dir() -> PathBuf {
+    let dir = config_dir().join("themes");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn layout_display_name(code: &str) -> &str {
+    ALL_LAYOUTS
+        .iter()
+        .find(|def| def.code == code)
+        .map_or(code, |def| def.name)
+}
+
+pub fn clamp_byte(v: f64) -> u8 {
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+pub fn load_theme_state() -> (String, String) {
+    let mode = if plume::is_light_theme() {
+        "light".to_owned()
+    } else {
+        "dark".to_owned()
+    };
+    let raw_accent = plume::pref(c"theme.ini", c"accent", c"#2f7fe6");
+    let accent = if plume::valid_color(&raw_accent) {
+        raw_accent
+    } else {
+        "#2f7fe6".to_owned()
+    };
+    (mode, accent)
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct ProfileData {
+    pub name: Option<String>,
+    pub mode: Option<String>,
+    pub accent: Option<String>,
+    pub wallpaper: Option<String>,
+}
+
+pub fn parse_profile_ini(content: &str) -> ProfileData {
+    let mut out = ProfileData::default();
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("name=") {
+            if !v.is_empty() {
+                out.name = Some(v.to_owned());
+            }
+        } else if let Some(v) = line.strip_prefix("mode=") {
+            if v == "light" || v == "dark" {
+                out.mode = Some(v.to_owned());
+            }
+        } else if let Some(v) = line.strip_prefix("accent=") {
+            if is_valid_hex_color(v) {
+                out.accent = Some(v.to_owned());
+            }
+        } else if let Some(v) = line.strip_prefix("wallpaper=") {
+            out.wallpaper = Some(v.to_owned());
+        }
+    }
+    out
+}
+
+pub fn is_valid_hex_color(hex: &str) -> bool {
+    let bytes = hex.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Match `plume_wayfire.keyboard()`: the last assignment in each file wins,
+/// and the user's file overrides `/etc/environment`.
+pub fn parse_env_for_kbd(content: &str, out_layout: &mut Option<String>, out_opts: &mut Option<String>) {
+    for line in content.lines().rev() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let mut value = v.trim();
+        let bytes = value.as_bytes();
+        if bytes.len() >= 2
+            && (bytes[0] == b'"' || bytes[0] == b'\'')
+            && bytes[bytes.len() - 1] == bytes[0]
+        {
+            value = &value[1..value.len() - 1];
+        }
+        if value.is_empty() {
+            continue;
+        }
+        if out_layout.is_none() && key == "XKB_DEFAULT_LAYOUT" {
+            *out_layout = Some(value.to_owned());
+        } else if out_opts.is_none() && key == "XKB_DEFAULT_OPTIONS" {
+            *out_opts = Some(value.to_owned());
+        }
+    }
+}
+
+pub fn parse_keyboard_selection(
+    raw_layouts: Option<&str>,
+    raw_opts: Option<&str>,
+) -> (Vec<String>, usize) {
+    let src = raw_layouts.filter(|s| !s.is_empty()).unwrap_or("us,ru");
+    let mut layouts = Vec::new();
+    for part in src.split(',') {
+        let code = part.trim();
+        if layouts.len() < 4 && !code.is_empty() && !layouts.iter().any(|item| item == code) {
+            layouts.push(code.to_owned());
+        }
+    }
+    if layouts.is_empty() {
+        layouts.push("us".to_owned());
+    }
+    let toggle_idx = raw_opts
+        .and_then(|opts| TOGGLE_IDS.iter().position(|id| *id == opts))
+        .unwrap_or(0);
+    (layouts, toggle_idx)
+}
+
+pub fn safe_desktop_filename(prefix: &str, value: &str) -> String {
+    let raw = if value.is_empty() { "application" } else { value };
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if safe.ends_with(".desktop") {
+        format!("{prefix}-{safe}")
+    } else {
+        format!("{prefix}-{safe}.desktop")
+    }
+}
+
+pub fn parse_power_profiles(output: &str) -> ([bool; 3], Option<usize>) {
+    let mut supported = [false; 3];
+    let mut current = None;
+    for raw in output.lines() {
+        let mut line = raw.trim();
+        let active = line.starts_with('*');
+        if active {
+            line = line[1..].trim();
+        }
+        let Some(name) = line.strip_suffix(':') else {
+            continue;
+        };
+        if let Some(idx) = POWER_PROFILES.iter().position(|p| *p == name) {
+            supported[idx] = true;
+            if active {
+                current = Some(idx);
+            }
+        }
+    }
+    (supported, current)
+}
+
+pub fn parse_workspace_index(output: &str) -> Option<usize> {
+    let bytes = output.as_bytes();
+    if bytes.len() == 1 && (b'1'..=b'5').contains(&bytes[0]) {
+        Some((bytes[0] - b'1') as usize)
+    } else {
+        None
+    }
+}
+
+pub fn read_battery_status() -> String {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return "Данные батареи недоступны".to_owned();
+    };
+    for entry in entries.flatten() {
+        let base = entry.path();
+        let Ok(kind) = fs::read_to_string(base.join("type")) else {
+            continue;
+        };
+        if !kind.starts_with("Battery") {
+            continue;
+        }
+        let capacity = fs::read_to_string(base.join("capacity"))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "?".to_owned());
+        let status = fs::read_to_string(base.join("status"))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let translated = match status.as_str() {
+            "Charging" => "Заряжается",
+            "Discharging" => "Разряжается",
+            "Full" => "Полностью заряжена",
+            "Not charging" => "Не заряжается",
+            _ => "Состояние неизвестно",
+        };
+        return format!("{capacity}% · {translated}");
+    }
+    "Батарея не обнаружена".to_owned()
+}
+
+pub fn parse_default_printer(output: &str) -> String {
+    output
+        .split_once(':')
+        .map_or("", |(_, rest)| rest.trim())
+        .to_owned()
+}
+
+pub fn format_speed(value: f64, scroll: bool) -> String {
+    if scroll {
+        format!("{value:.2}×")
+    } else if value.abs() < 0.001 {
+        "0%".to_owned()
+    } else {
+        format!("{:+.0}%", value * 100.0)
+    }
+}
+
+pub fn load_keyfile(path: &Path, flags: glib::KeyFileFlags) -> Option<glib::KeyFile> {
+    let key = glib::KeyFile::new();
+    key.load_from_file(path, flags).ok()?;
+    Some(key)
+}
+
+pub fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("pref"),
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)
+}
+
+pub fn parse_panel_number(value: &str) -> f64 {
+    if !value.is_empty() && value.len() <= 9 && value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse::<f64>().unwrap_or(100.0)
+    } else {
+        100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_parser_uses_last_assignment_and_strips_quotes() {
+        let mut layout = None;
+        let mut opts = None;
+        let user = "XKB_DEFAULT_LAYOUT=\"us,de\"\nXKB_DEFAULT_LAYOUT='ru,us'\nXKB_DEFAULT_OPTIONS=\"grp:win_space_toggle\"\n";
+        let system = "XKB_DEFAULT_LAYOUT=fr\nXKB_DEFAULT_OPTIONS=grp:caps_toggle\n";
+        parse_env_for_kbd(user, &mut layout, &mut opts);
+        parse_env_for_kbd(system, &mut layout, &mut opts);
+        let (layouts, toggle) = parse_keyboard_selection(layout.as_deref(), opts.as_deref());
+        assert_eq!(layouts, vec!["ru", "us"]);
+        assert_eq!(toggle, 1);
+    }
+
+    #[test]
+    fn keyboard_selection_deduplicates_and_caps_at_four() {
+        let (layouts, toggle) =
+            parse_keyboard_selection(Some("us, ru, us, de, fr, es"), Some("unknown"));
+        assert_eq!(layouts, vec!["us", "ru", "de", "fr"]);
+        assert_eq!(toggle, 0);
+        let (fallback, _) = parse_keyboard_selection(Some(" , "), None);
+        assert_eq!(fallback, vec!["us"]);
+    }
+
+    #[test]
+    fn profile_parser_validates_mode_and_hex_color() {
+        let data = parse_profile_ini(
+            "name=Custom\nmode=light\naccent=#12abEF\nwallpaper=/tmp/wall.png\n",
+        );
+        assert_eq!(data.name.as_deref(), Some("Custom"));
+        assert_eq!(data.mode.as_deref(), Some("light"));
+        assert_eq!(data.accent.as_deref(), Some("#12abEF"));
+        assert_eq!(data.wallpaper.as_deref(), Some("/tmp/wall.png"));
+
+        let bad = parse_profile_ini("mode=neon\naccent=#12345z\n");
+        assert_eq!(bad.mode, None);
+        assert_eq!(bad.accent, None);
+    }
+
+    #[test]
+    fn helpers_format_and_parse_status_outputs() {
+        assert_eq!(safe_desktop_filename("plume", "my app/1"), "plume-my-app-1.desktop");
+        assert_eq!(safe_desktop_filename("plume", "foo.desktop"), "plume-foo.desktop");
+        assert_eq!(
+            parse_power_profiles("  performance:\n* balanced:\n  power-saver:\n"),
+            ([true, true, true], Some(1))
+        );
+        assert_eq!(parse_workspace_index("3"), Some(2));
+        assert_eq!(parse_workspace_index("6"), None);
+        assert_eq!(parse_default_printer("system default destination: HP_Laser"), "HP_Laser");
+        assert_eq!(format_speed(0.0, false), "0%");
+        assert_eq!(format_speed(0.25, false), "+25%");
+        assert_eq!(format_speed(1.5, true), "1.50×");
+        assert_eq!(parse_panel_number("85"), 85.0);
+        assert_eq!(parse_panel_number("abc"), 100.0);
+    }
+}

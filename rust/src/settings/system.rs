@@ -1,0 +1,496 @@
+use super::{
+    SettingsApp,
+    widgets::{clear_box, make_info_row, make_section_title, settings_page},
+};
+use gtk::{Align, Orientation, PolicyType, gdk, gio, glib, pango, prelude::*};
+use std::{fs, path::Path, rc::Rc, time::Duration};
+
+fn read_os_pretty_name() -> String {
+    glib::os_info("PRETTY_NAME")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "Linux".to_owned(), |s| s.to_string())
+}
+
+fn read_kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "неизвестно".to_owned())
+}
+
+fn make_distro_logo() -> gtk::Widget {
+    let id = glib::os_info("ID");
+    let logo = glib::os_info("LOGO");
+    let theme = gdk::Display::default()
+        .map(|display| gtk::IconTheme::for_display(&display));
+    let mut widget: Option<gtk::Image> = None;
+
+    if let (Some(logo), Some(theme)) = (logo.as_deref(), theme.as_ref())
+        && !logo.is_empty()
+        && !logo.contains('/')
+        && theme.has_icon(logo)
+    {
+        widget = Some(gtk::Image::from_icon_name(logo));
+    }
+
+    if widget.is_none() && id.as_deref() == Some("ouvert") {
+        for path in [
+            "/usr/share/pixmaps/ouvert-logo.png",
+            "/usr/share/pixmaps/ouvert-logo.svg",
+            "/usr/share/pixmaps/ouvert.png",
+            "/usr/share/ouvert/ouvert-logo.png",
+            "/usr/share/icons/hicolor/512x512/apps/ouvert-logo.png",
+            "/usr/share/icons/hicolor/scalable/apps/ouvert-logo.svg",
+        ] {
+            if Path::new(path).is_file() {
+                widget = Some(gtk::Image::from_file(path));
+                break;
+            }
+        }
+    }
+
+    if widget.is_none()
+        && let (Some(id), Some(theme)) = (id.as_deref(), theme.as_ref())
+        && !id.is_empty()
+    {
+        let first = format!("distributor-logo-{id}");
+        let second = format!("{id}-logo");
+        if theme.has_icon(&first) {
+            widget = Some(gtk::Image::from_icon_name(&first));
+        } else if theme.has_icon(&second) {
+            widget = Some(gtk::Image::from_icon_name(&second));
+        }
+    }
+
+    const DISTROS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+        ("arch", "archlinux-logo", Some("\u{f303}"), Some("#1793d1")),
+        ("debian", "debian-logo", Some("\u{f306}"), Some("#d70a53")),
+        ("fedora", "fedora-logo", Some("\u{f30a}"), Some("#51a2da")),
+        ("ubuntu", "ubuntu-logo", Some("\u{f31b}"), Some("#e95420")),
+        ("linuxmint", "linuxmint-logo", Some("\u{f30e}"), Some("#69a942")),
+        ("manjaro", "manjaro-logo", Some("\u{f312}"), Some("#35bf5c")),
+        ("opensuse-leap", "opensuse-logo", Some("\u{f314}"), Some("#73ba25")),
+        ("opensuse-tumbleweed", "opensuse-logo", Some("\u{f314}"), Some("#73ba25")),
+        ("gentoo", "gentoo-logo", Some("\u{f30d}"), Some("#a698cf")),
+        ("alpine", "alpine-logo", Some("\u{f300}"), Some("#0d8cbb")),
+        ("nixos", "nix-snowflake", Some("\u{f313}"), Some("#7ebae4")),
+        ("ouvert", "ouvert-logo", None, None),
+    ];
+    let mut glyph = "\u{f17c}";
+    let mut color = None;
+    if widget.is_none()
+        && let Some(id) = id.as_deref()
+    {
+        for (did, icon, dglyph, dcolor) in DISTROS {
+            if *did == id {
+                if theme.as_ref().is_some_and(|t| t.has_icon(icon)) {
+                    widget = Some(gtk::Image::from_icon_name(icon));
+                }
+                if let Some(dglyph) = dglyph {
+                    glyph = dglyph;
+                    color = *dcolor;
+                }
+                break;
+            }
+        }
+    }
+
+    let result: gtk::Widget = if let Some(image) = widget {
+        image.set_pixel_size(48);
+        image.upcast()
+    } else {
+        let label = gtk::Label::new(None);
+        let markup = match color {
+            Some(c) => format!(
+                "<span font_family=\"Symbols Nerd Font\" size=\"36000\" foreground=\"{c}\">{}</span>",
+                glib::markup_escape_text(glyph)
+            ),
+            None => format!(
+                "<span font_family=\"Symbols Nerd Font\" size=\"36000\">{}</span>",
+                glib::markup_escape_text(glyph)
+            ),
+        };
+        label.set_markup(&markup);
+        label.upcast()
+    };
+    result.set_size_request(56, 56);
+    result.set_valign(Align::Center);
+    result.set_tooltip_text(Some(id.as_deref().filter(|s| !s.is_empty()).unwrap_or("Linux")));
+    result
+}
+
+fn make_distro_row(name: &str) -> gtk::Box {
+    let row = gtk::Box::new(Orientation::Horizontal, 16);
+    row.append(&make_distro_logo());
+    let text = gtk::Box::new(Orientation::Vertical, 4);
+    text.set_hexpand(true);
+    text.set_valign(Align::Center);
+    let title = plume::label(name, "ps-card-title");
+    title.set_wrap(true);
+    text.append(&title);
+    text.append(&plume::label("Дистрибутив", "ps-muted"));
+    row.append(&text);
+    row
+}
+
+pub fn stop_system_check(app: &SettingsApp) {
+    if app.system_installing.get() {
+        return;
+    }
+    if let Some(process) = app.system_process.borrow().as_ref() {
+        plume::kill_group(process);
+    }
+}
+
+fn build_about_box() -> gtk::Box {
+    let container = gtk::Box::new(Orientation::Vertical, 16);
+    let hero = gtk::Box::new(Orientation::Horizontal, 16);
+    hero.add_css_class("ps-card");
+
+    let logo = plume::root_dir().join("assets").join("plume-logo-clean.svg");
+    let img = if logo.is_file() {
+        gtk::Image::from_file(&logo)
+    } else {
+        gtk::Image::from_icon_name("preferences-system")
+    };
+    img.set_pixel_size(56);
+    hero.append(&img);
+
+    let htxt = gtk::Box::new(Orientation::Vertical, 4);
+    htxt.set_valign(Align::Center);
+    htxt.append(&plume::label("Plume", "ps-hero-title"));
+    let ver = plume::label("Версия 0.1.0-beta1", "ps-muted");
+    ver.set_wrap(true);
+    htxt.append(&ver);
+    hero.append(&htxt);
+    container.append(&hero);
+
+    let card = gtk::Box::new(Orientation::Vertical, 12);
+    card.add_css_class("ps-card");
+    let os_name = read_os_pretty_name();
+    let kernel = read_kernel_release();
+    card.append(&make_distro_row(&os_name));
+    card.append(&make_info_row("Ядро", &kernel));
+    card.append(&make_info_row("Композитор", "Wayfire (wlroots · Wayland)"));
+    card.append(&make_info_row("Компоненты", "Waybar · Mako · GTK4"));
+    card.append(&make_info_row("Репозиторий", "github.com/etern4llyfunny/plume"));
+    container.append(&card);
+    container
+}
+
+fn on_system_check_updates(app: &Rc<SettingsApp>, button: &gtk::Button) {
+    if app.system_updates_running.get() {
+        return;
+    }
+    if let Some(r) = app.system_install_revealer.borrow().as_ref() {
+        r.set_reveal_child(false);
+    }
+    if let Some(r) = app.system_results_revealer.borrow().as_ref() {
+        r.set_reveal_child(false);
+    }
+    if let Some(c) = app.system_cancel_button.borrow().as_ref() {
+        c.set_sensitive(false);
+    }
+    if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+        lbl.set_text("Проверяем обновления…");
+    }
+    let process = match plume::spawn_group(&["checkupdates"]) {
+        Ok(proc) => proc,
+        Err(_) => {
+            if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+                lbl.set_text("Установи пакет pacman-contrib для проверки обновлений");
+            }
+            return;
+        }
+    };
+    app.system_updates_running.set(true);
+    app.system_updates_cancelled.set(false);
+    app.system_updates_timed_out.set(false);
+    app.system_process.replace(Some(process.clone()));
+    if let Some(btn) = app.system_install_button.borrow().as_ref() {
+        btn.set_sensitive(true);
+    }
+    button.set_sensitive(false);
+    if let Some(c) = app.system_cancel_button.borrow().as_ref() {
+        c.set_sensitive(true);
+    }
+    let app_weak = Rc::downgrade(app);
+    let timeout = glib::timeout_add_local_once(Duration::from_secs(30), move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        app.system_check_timeout.set(None);
+        if app.system_updates_running.get() && !app.system_installing.get() {
+            app.system_updates_timed_out.set(true);
+            stop_system_check(&app);
+        }
+    });
+    app.system_check_timeout.set(Some(timeout));
+
+    let app_weak = Rc::downgrade(app);
+    let proc_check = process.clone();
+    process.communicate_utf8_async(None, gio::Cancellable::NONE, move |res| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        if app
+            .system_process
+            .borrow()
+            .as_ref()
+            .is_none_or(|cur| cur != &proc_check)
+        {
+            return;
+        }
+        if let Some(id) = app.system_check_timeout.take() {
+            id.remove();
+        }
+        app.system_process.replace(None);
+        app.system_updates_running.set(false);
+        if let Some(btn) = app.system_updates_button.borrow().as_ref() {
+            btn.set_sensitive(true);
+        }
+        if let Some(btn) = app.system_cancel_button.borrow().as_ref() {
+            btn.set_sensitive(false);
+        }
+        if let Some(r) = app.system_install_revealer.borrow().as_ref() {
+            r.set_reveal_child(false);
+        }
+        if let Some(r) = app.system_results_revealer.borrow().as_ref() {
+            r.set_reveal_child(false);
+        }
+        if let Some(list) = app.system_updates_list.borrow().as_ref() {
+            clear_box(list);
+        }
+
+        let (received, stdout, stderr) = match res {
+            Ok((out, err)) => (true, out.unwrap_or_default(), err.unwrap_or_default()),
+            Err(_) => (false, glib::GString::from(""), glib::GString::from("")),
+        };
+        let exit_status = if received && proc_check.has_exited() {
+            proc_check.exit_status()
+        } else {
+            -1
+        };
+        let Some(lbl) = app.system_updates_label.borrow().clone() else {
+            return;
+        };
+        if app.system_updates_cancelled.get() {
+            lbl.set_text("Проверка отменена");
+        } else if app.system_updates_timed_out.get() {
+            lbl.set_text(
+                "Проверка заняла больше 30 секунд. Проверь подключение к сети и зеркала pacman.",
+            );
+        } else if exit_status == 2 {
+            lbl.set_text("Обновлений нет");
+        } else if !received || exit_status != 0 {
+            lbl.set_text(if !stderr.is_empty() {
+                stderr.as_str()
+            } else {
+                "Не удалось проверить обновления"
+            });
+        } else if stdout.is_empty() {
+            lbl.set_text("Система обновлена");
+        } else {
+            let mut count = 0usize;
+            if let Some(list) = app.system_updates_list.borrow().as_ref() {
+                for raw in stdout.lines() {
+                    let text = raw.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let line = gtk::Label::new(Some(text));
+                    line.set_xalign(0.0);
+                    line.set_selectable(true);
+                    line.set_ellipsize(pango::EllipsizeMode::End);
+                    line.set_tooltip_text(Some(text));
+                    list.append(&line);
+                    count += 1;
+                }
+            }
+            lbl.set_text(&format!("Доступно обновлений: {count}"));
+            if let Some(r) = app.system_install_revealer.borrow().as_ref() {
+                r.set_reveal_child(count > 0);
+            }
+            if let Some(r) = app.system_results_revealer.borrow().as_ref() {
+                r.set_reveal_child(count > 0);
+            }
+            if let Some(c) = app.system_cancel_button.borrow().as_ref() {
+                c.set_sensitive(count > 0);
+            }
+        }
+    });
+}
+
+fn on_system_install(app: &Rc<SettingsApp>, button: &gtk::Button) {
+    if app.system_updates_running.get() {
+        return;
+    }
+    let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
+    let process = match launcher.spawn(&[
+        std::ffi::OsStr::new("plume-terminal"),
+        std::ffi::OsStr::new("--title"),
+        std::ffi::OsStr::new("Обновление системы — Plume"),
+        std::ffi::OsStr::new("-e"),
+        std::ffi::OsStr::new("sh"),
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new(
+            "sudo pacman -Syu; result=$?; printf '\\nКод завершения: %s\\nНажми Enter, чтобы закрыть окно.\\n' \"$result\"; read -r answer; exit \"$result\"",
+        ),
+    ]) {
+        Ok(proc) => proc,
+        Err(_) => {
+            if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+                lbl.set_text("Не удалось открыть Терминал Plume для обновления");
+            }
+            return;
+        }
+    };
+    app.system_process.replace(Some(process.clone()));
+    app.system_installing.set(true);
+    app.system_updates_running.set(true);
+    if let Some(btn) = app.system_updates_button.borrow().as_ref() {
+        btn.set_sensitive(false);
+    }
+    button.set_sensitive(false);
+    if let Some(btn) = app.system_cancel_button.borrow().as_ref() {
+        btn.set_sensitive(false);
+    }
+    if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+        lbl.set_text(
+            "Подтверди обновление в терминале. Отмена проверки доступна до начала установки.",
+        );
+    }
+    let app_weak = Rc::downgrade(app);
+    let proc_wait = process.clone();
+    process.wait_async(gio::Cancellable::NONE, move |_| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        if app
+            .system_process
+            .borrow()
+            .as_ref()
+            .is_none_or(|cur| cur != &proc_wait)
+        {
+            return;
+        }
+        app.system_process.replace(None);
+        app.system_installing.set(false);
+        app.system_updates_running.set(false);
+        if let Some(btn) = app.system_updates_button.borrow().as_ref() {
+            btn.set_sensitive(true);
+        }
+        if let Some(r) = app.system_install_revealer.borrow().as_ref() {
+            r.set_reveal_child(false);
+        }
+        if let Some(r) = app.system_results_revealer.borrow().as_ref() {
+            r.set_reveal_child(false);
+        }
+        if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+            lbl.set_text("Окно обновления закрыто. Проверь обновления ещё раз.");
+        }
+    });
+}
+
+pub fn build_system_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
+    let (scroll, container) = settings_page();
+    container.append(&make_section_title("О системе"));
+    container.append(&build_about_box());
+
+    let updates = gtk::Box::new(Orientation::Vertical, 12);
+    updates.add_css_class("ps-card");
+    updates.append(&plume::label("Обновления пакетов", "ps-card-title"));
+    let label = plume::label(
+        "После проверки можно выбрать, устанавливать ли обновления в терминале.",
+        "ps-muted",
+    );
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_max_width_chars(60);
+
+    let check = gtk::Button::with_label("Проверить обновления");
+    check.add_css_class("ps-btn-primary");
+    check.set_halign(Align::Start);
+    check.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |btn| on_system_check_updates(&app, btn)
+    ));
+
+    let actions = gtk::Box::new(Orientation::Horizontal, 8);
+    let install = gtk::Button::with_label("Обновить");
+    install.add_css_class("ps-btn-primary");
+    install.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |btn| on_system_install(&app, btn)
+    ));
+    let install_revealer = gtk::Revealer::new();
+    install_revealer.set_transition_type(gtk::RevealerTransitionType::SlideRight);
+    install_revealer.set_transition_duration(240);
+    install_revealer.set_child(Some(&install));
+
+    let cancel = gtk::Button::with_label("Отмена");
+    cancel.add_css_class("ps-btn-danger");
+    cancel.set_sensitive(false);
+    cancel.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |btn| {
+            if app.system_installing.get() {
+                return;
+            }
+            if !app.system_updates_running.get() {
+                if let Some(r) = app.system_install_revealer.borrow().as_ref() {
+                    r.set_reveal_child(false);
+                }
+                if let Some(r) = app.system_results_revealer.borrow().as_ref() {
+                    r.set_reveal_child(false);
+                }
+                if let Some(b) = app.system_install_button.borrow().as_ref() {
+                    b.set_sensitive(false);
+                }
+                btn.set_sensitive(false);
+                if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+                    lbl.set_text("Проверка выполняется только по кнопке");
+                }
+                return;
+            }
+            app.system_updates_cancelled.set(true);
+            btn.set_sensitive(false);
+            if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
+                lbl.set_text("Отменяем проверку…");
+            }
+            stop_system_check(&app);
+        }
+    ));
+    actions.append(&check);
+    actions.append(&install_revealer);
+    actions.append(&cancel);
+
+    let list = gtk::Box::new(Orientation::Vertical, 4);
+    let list_scroll = gtk::ScrolledWindow::new();
+    list_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+    list_scroll.set_max_content_height(240);
+    list_scroll.set_propagate_natural_height(true);
+    list_scroll.set_child(Some(&list));
+    let results_revealer = gtk::Revealer::new();
+    results_revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+    results_revealer.set_transition_duration(300);
+    results_revealer.set_child(Some(&list_scroll));
+
+    updates.append(&label);
+    updates.append(&actions);
+    updates.append(&results_revealer);
+    container.append(&updates);
+
+    app.system_updates_label.replace(Some(label));
+    app.system_updates_button.replace(Some(check));
+    app.system_install_button.replace(Some(install));
+    app.system_cancel_button.replace(Some(cancel));
+    app.system_install_revealer.replace(Some(install_revealer));
+    app.system_results_revealer.replace(Some(results_revealer));
+    app.system_updates_list.replace(Some(list));
+    scroll
+}

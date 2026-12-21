@@ -1,0 +1,38 @@
+[package]
+name = "plume"
+version = "0.1.0-beta.1"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "plume-monitor"
+path = "src/monitor/main.rs"
+
+[[bin]]
+name = "plume-dock"
+path = "src/dock/main.rs"
+
+[[bin]]
+name = "plume-files"
+path = "src/files/main.rs"
+
+[[bin]]
+name = "plume-settings"
+path = "src/settings/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+rustix = { version = "1.1", features = ["fs", "param", "process"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,129 @@
+//! Desktop entries and the pin file shared by the launcher and dock.
+
+use gtk::{
+    gio,
+    glib::{self, translate::*},
+    prelude::*,
+};
+use std::{cell::Cell, ffi::c_char, ptr, rc::Rc, time::Duration};
+
+unsafe extern "C" {
+    fn plume_read_pins() -> *mut glib::ffi::GPtrArray;
+    fn plume_toggle_pin(
+        id: *const c_char,
+        error: *mut *mut glib::ffi::GError,
+    ) -> glib::ffi::gboolean;
+    // GDesktopAppInfo is a Unix-specific implementation of GAppInfo. The
+    // cross-platform gio bindings don't expose its constructor or keywords.
+    fn g_desktop_app_info_new(id: *const c_char) -> *mut gio::ffi::GAppInfo;
+    fn g_desktop_app_info_get_type() -> glib::ffi::GType;
+    fn g_desktop_app_info_get_keywords(app: *mut gio::ffi::GAppInfo) -> *const *const c_char;
+    fn g_desktop_app_info_get_boolean(
+        app: *mut gio::ffi::GAppInfo,
+        key: *const c_char,
+    ) -> glib::ffi::gboolean;
+}
+
+fn valid_id(id: &str) -> bool {
+    id.ends_with(".desktop") && !id.contains(['/', '\n', '\r', '\0'])
+}
+
+pub fn desktop_app(id: &str) -> Option<gio::AppInfo> {
+    if !valid_id(id) {
+        return None;
+    }
+    // SAFETY: the constructor takes a borrowed string and returns an owned
+    // GDesktopAppInfo (implements GAppInfo) or NULL if the entry is missing.
+    unsafe { from_glib_full(g_desktop_app_info_new(id.to_glib_none().0)) }
+}
+
+pub fn keywords(app: &gio::AppInfo) -> Vec<glib::GString> {
+    // SAFETY: check the concrete GObject type before calling the desktop API.
+    // The optional string vector belongs to app, so copy it while borrowed.
+    unsafe {
+        if !app.type_().is_a(from_glib(g_desktop_app_info_get_type())) {
+            return Vec::new();
+        }
+        let words = g_desktop_app_info_get_keywords(app.to_glib_none().0);
+        if words.is_null() {
+            return Vec::new();
+        }
+        FromGlibPtrContainer::from_glib_none(words)
+    }
+}
+
+pub fn app_runs_in_terminal(app: &gio::AppInfo) -> bool {
+    // SAFETY: check concrete GDesktopAppInfo type before calling its getter.
+    unsafe {
+        app.type_().is_a(from_glib(g_desktop_app_info_get_type()))
+            && from_glib(g_desktop_app_info_get_boolean(
+                app.to_glib_none().0,
+                c"Terminal".as_ptr(),
+            ))
+    }
+}
+
+pub fn read_pins() -> Vec<String> {
+    // SAFETY: copy the strings before unref. The array's destroy function
+    // already frees its elements, so only transfer the container.
+    unsafe { FromGlibPtrContainer::from_glib_container(plume_read_pins()) }
+}
+
+pub fn toggle_pin(id: &str) -> Result<(), glib::Error> {
+    if !valid_id(id) {
+        return Err(glib::Error::new(
+            gio::IOErrorEnum::InvalidArgument,
+            "Неверный идентификатор приложения",
+        ));
+    }
+    let mut error = ptr::null_mut();
+    // SAFETY: plume_toggle_pin borrows the id and sets an owned GError on failure.
+    unsafe {
+        if from_glib(plume_toggle_pin(id.to_glib_none().0, &mut error)) {
+            Ok(())
+        } else {
+            Err(from_glib_full(error))
+        }
+    }
+}
+
+/// Watch the directory so an atomic rename over the file also updates the UI.
+/// The caller should capture the owner weakly in the callback.
+pub fn watch(owner: &impl IsA<glib::Object>, name: &'static str, callback: impl Fn() + 'static) {
+    let dir = gio::File::for_path(glib::user_config_dir().join("plume"));
+    let file = dir.child(name);
+    let monitor =
+        match dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                eprintln!("Plume: {name}: {error}");
+                return;
+            }
+        };
+    let pending = Rc::new(Cell::new(None::<glib::SourceId>));
+    let timer = pending.clone();
+    let callback = Rc::new(callback);
+    monitor.connect_changed(move |_, source, dest, _| {
+        if !source.equal(&file) && !dest.is_some_and(|dest| dest.equal(&file)) {
+            return;
+        }
+        if let Some(id) = pending.take() {
+            id.remove();
+        }
+        let timer = pending.clone();
+        let notify = callback.clone();
+        pending.set(Some(glib::timeout_add_local_once(
+            Duration::from_millis(60),
+            move || {
+                timer.take();
+                notify();
+            },
+        )));
+    });
+    owner.add_weak_ref_notify_local(move || {
+        monitor.cancel();
+        if let Some(id) = timer.take() {
+            id.remove();
+        }
+    });
+}

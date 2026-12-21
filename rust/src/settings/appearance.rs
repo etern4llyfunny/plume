@@ -1,0 +1,706 @@
+use super::{
+    SettingsApp,
+    model::{
+        ACCENT_NAMES, ACCENT_PRESETS, BUILTIN_PROFILES, WALLPAPER_FILES, WALLPAPER_TITLES,
+        clamp_byte, config_dir, load_theme_state, parse_panel_number, parse_profile_ini,
+        themes_dir,
+    },
+    widgets::{
+        format_units_scale, make_field_header, make_section_title, setting_row, settings_page,
+        show_error, wall_preview,
+    },
+};
+use gtk::{Align, Orientation, gdk, gio, glib, pango, prelude::*};
+use std::{ffi::CString, fs, path::Path, rc::Rc};
+
+pub fn apply_window_css(app: &SettingsApp) {
+    let light = app.mode.borrow().as_str() == "light";
+    if let (Some(btn_dark), Some(btn_light)) =
+        (app.btn_dark.borrow().as_ref(), app.btn_light.borrow().as_ref())
+    {
+        if light {
+            btn_light.set_active(true);
+        } else {
+            btn_dark.set_active(true);
+        }
+    }
+    let accent = app.accent.borrow().clone();
+    let mut custom = true;
+    for (i, swatch_slot) in app.swatch_btns.borrow().iter().enumerate() {
+        let Some(swatch) = swatch_slot.as_ref() else {
+            continue;
+        };
+        let active = accent.eq_ignore_ascii_case(ACCENT_PRESETS[i]);
+        if active {
+            custom = false;
+            swatch.add_css_class("ps-swatch-active");
+        } else {
+            swatch.remove_css_class("ps-swatch-active");
+        }
+        if let Some(child) = swatch.child() {
+            child.set_opacity(if active { 1.0 } else { 0.0 });
+        }
+        swatch.update_state(&[gtk::accessible::State::Pressed(if active {
+            gtk::AccessibleTristate::True
+        } else {
+            gtk::AccessibleTristate::False
+        })]);
+    }
+    if let Some(custom_swatch) = app.custom_swatch.borrow().as_ref() {
+        if custom {
+            custom_swatch.add_css_class("ps-swatch-active");
+        } else {
+            custom_swatch.remove_css_class("ps-swatch-active");
+        }
+    }
+}
+
+fn save_and_apply_theme(app: &SettingsApp) -> bool {
+    let ini = config_dir().join("theme.ini");
+    let body = format!(
+        "mode={}\naccent={}\n",
+        app.mode.borrow(),
+        app.accent.borrow()
+    );
+    if let Err(err) = fs::write(&ini, body) {
+        let (mode, accent) = load_theme_state();
+        app.mode.replace(mode);
+        app.accent.replace(accent);
+        apply_window_css(app);
+        show_error(app, &err.to_string());
+        return false;
+    }
+    apply_window_css(app);
+    if std::env::var_os("PLUME_RUNTIME").is_some()
+        && !plume::start(c"plume-apply-theme", None)
+    {
+        show_error(app, "Не удалось обновить оформление сеанса");
+    }
+    true
+}
+
+pub fn update_wall_preview(app: &SettingsApp) {
+    let Some(wall_pic) = app.wall_pic.borrow().clone() else {
+        return;
+    };
+    let pref = config_dir().join("wallpaper");
+    let custom = fs::read_to_string(&pref)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file());
+    let light = app.mode.borrow().as_str() == "light";
+    let automatic = plume::default_wallpaper(light);
+    let (path, mut title) = match custom {
+        Some(ref custom_path) => {
+            let base = Path::new(custom_path)
+                .file_name()
+                .map_or_else(|| custom_path.clone(), |n| n.to_string_lossy().into_owned());
+            (custom_path.clone(), base)
+        }
+        None => (
+            automatic.to_string_lossy().into_owned(),
+            "Перо · меняется вместе с темой".to_owned(),
+        ),
+    };
+    if custom.is_some() {
+        let root = plume::root_dir();
+        for (file, label) in WALLPAPER_FILES.iter().zip(WALLPAPER_TITLES) {
+            let candidate = root.join("assets").join(file);
+            if candidate.to_string_lossy() == path {
+                title = (*label).to_owned();
+            }
+        }
+    }
+    if app.cur_wall.borrow().as_deref() != Some(path.as_str()) {
+        app.cur_wall.replace(Some(path.clone()));
+        wall_pic.set_filename(Some(&path));
+    }
+    if let Some(lbl) = app.wall_path_lbl.borrow().as_ref() {
+        lbl.set_text(&title);
+        lbl.set_tooltip_text(Some(&path));
+    }
+}
+
+fn apply_wallpaper(app: &SettingsApp, path: Option<&str>, save_custom: bool) {
+    let target = if save_custom { path.unwrap_or("") } else { "" };
+    if let Err(err) = plume::set_wallpaper(target) {
+        show_error(app, err.message());
+        return;
+    }
+    update_wall_preview(app);
+}
+
+fn on_panel_modified(app: &SettingsApp) {
+    if let Some(label) = app.panel_status_label.borrow().as_ref() {
+        label.set_text("Есть несохранённые изменения");
+    }
+    if let Some(btn) = app.apply_panel.borrow().as_ref() {
+        btn.set_sensitive(true);
+    }
+}
+
+fn on_panel_apply(app: &SettingsApp) {
+    const POSITIONS: &[&str] = &["top", "bottom", "left", "right"];
+    let selected = app
+        .panel_position
+        .borrow()
+        .as_ref()
+        .map_or(0, |d| d.selected() as usize);
+    let pos = POSITIONS.get(selected).copied().unwrap_or("top");
+    let scale = app
+        .panel_scale
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
+    let opacity = app
+        .panel_opacity
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
+    let dock_opacity = app
+        .dock_opacity
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
+    let memory = app
+        .panel_memory
+        .borrow()
+        .as_ref()
+        .is_some_and(gtk::Switch::is_active);
+    let body = format!(
+        "position={pos}\nscale={scale}\nopacity={opacity}\ndock_opacity={dock_opacity}\nshow_memory={}\n",
+        if memory { "true" } else { "false" }
+    );
+    let saved = fs::write(config_dir().join("panel.ini"), body).is_ok();
+    if saved && plume::start(c"plume-apply-theme", None) {
+        if let Some(label) = app.panel_status_label.borrow().as_ref() {
+            label.set_text("Изменения сохранены");
+        }
+        if let Some(btn) = app.apply_panel.borrow().as_ref() {
+            btn.set_sensitive(false);
+        }
+    } else if let Some(label) = app.panel_status_label.borrow().as_ref() {
+        label.set_text("Не удалось применить изменения");
+    }
+}
+
+fn panel_slider(app: &Rc<SettingsApp>, box_: &gtk::Box, name: &str, key: &str, min: f64, max: f64) -> gtk::Scale {
+    let key_c = CString::new(key).unwrap();
+    let value = plume::pref(c"panel.ini", &key_c, c"100");
+    let initial = parse_panel_number(&value);
+    let scale = gtk::Scale::with_range(Orientation::Horizontal, min, max, 5.0);
+    scale.set_size_request(208, -1);
+    scale.set_value(initial);
+    format_units_scale(&scale, "%");
+    scale.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(box_, name, &scale);
+    scale
+}
+
+fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
+    let Some(flow) = app.profiles_flow.borrow().clone() else {
+        return;
+    };
+    while let Some(child) = flow.first_child() {
+        flow.remove(&child);
+    }
+    for (idx, profile) in BUILTIN_PROFILES.iter().enumerate() {
+        let btn = gtk::Button::with_label(profile.name);
+        btn.add_css_class("ps-btn");
+        btn.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| {
+                app.mode.replace(BUILTIN_PROFILES[idx].mode.to_owned());
+                app.accent.replace(BUILTIN_PROFILES[idx].accent.to_owned());
+                save_and_apply_theme(&app);
+                update_wall_preview(&app);
+            }
+        ));
+        flow.append(&btn);
+    }
+    let tdir = themes_dir();
+    let Ok(entries) = fs::read_dir(&tdir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ini") {
+            continue;
+        }
+        let pname = fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| parse_profile_ini(&content).name)
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .map_or_else(|| "theme.ini".to_owned(), |n| n.to_string_lossy().into_owned())
+            });
+        let pill = gtk::Box::new(Orientation::Horizontal, 4);
+        let apply_btn = gtk::Button::with_label(&pname);
+        apply_btn.add_css_class("ps-btn");
+        let apply_path = path.clone();
+        apply_btn.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| {
+                let Ok(content) = fs::read_to_string(&apply_path) else {
+                    return;
+                };
+                let data = parse_profile_ini(&content);
+                if let Some(mode) = data.mode {
+                    app.mode.replace(mode);
+                }
+                if let Some(accent) = data.accent {
+                    app.accent.replace(accent);
+                }
+                if !save_and_apply_theme(&app) {
+                    return;
+                }
+                if let Some(wall) = data.wallpaper
+                    && !wall.is_empty()
+                    && Path::new(&wall).is_file()
+                {
+                    let dark = plume::default_wallpaper(false);
+                    let light = plume::default_wallpaper(true);
+                    let is_custom =
+                        wall != dark.to_string_lossy() && wall != light.to_string_lossy();
+                    apply_wallpaper(&app, Some(&wall), is_custom);
+                } else {
+                    apply_wallpaper(&app, None, false);
+                }
+            }
+        ));
+
+        let del_btn = gtk::Button::with_label("×");
+        del_btn.add_css_class("ps-btn");
+        del_btn.add_css_class("ps-btn-sm");
+        let del_path = path;
+        del_btn.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| {
+                let _ = fs::remove_file(&del_path);
+                refresh_profiles_ui(&app);
+            }
+        ));
+        pill.append(&apply_btn);
+        pill.append(&del_btn);
+        flow.append(&pill);
+    }
+}
+
+fn populate_wallpapers(button: &gtk::MenuButton, app: &Rc<SettingsApp>) {
+    let popover = gtk::Popover::new();
+    let grid = gtk::Grid::new();
+    grid.set_column_homogeneous(true);
+    grid.set_column_spacing(8);
+    grid.set_row_spacing(8);
+    let root = plume::root_dir();
+    for (i, (file, title)) in WALLPAPER_FILES.iter().zip(WALLPAPER_TITLES).enumerate() {
+        let path = root.join("assets").join(file);
+        let path_str = path.to_string_lossy().into_owned();
+        let item = gtk::Button::new();
+        item.add_css_class("ps-btn");
+        let column = gtk::Box::new(Orientation::Vertical, 4);
+        let picture = match plume::thumbnail_texture(&path_str, 300) {
+            Some(tex) => gtk::Picture::for_paintable(&tex),
+            None => gtk::Picture::for_filename(&path),
+        };
+        column.append(&wall_preview(&picture, 148, 84));
+        column.append(&gtk::Label::new(Some(title)));
+        item.set_child(Some(&column));
+        let pop_weak = popover.downgrade();
+        item.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| {
+                apply_wallpaper(&app, Some(&path_str), true);
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+            }
+        ));
+        grid.attach(&item, (i % 2) as i32, (i / 2) as i32, 1, 1);
+    }
+    let reset = gtk::Button::with_label("Менять вместе с темой");
+    reset.add_css_class("ps-btn");
+    let pop_weak = popover.downgrade();
+    reset.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            apply_wallpaper(&app, None, false);
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
+        }
+    ));
+    grid.attach(&reset, 0, 2, 2, 1);
+    popover.set_child(Some(&grid));
+    button.set_popover(Some(&popover));
+}
+
+fn font_chooser(app: &Rc<SettingsApp>) -> gtk::Widget {
+    let names = plume::ui_fonts();
+    let current = plume::ui_font();
+    if names.is_empty() {
+        return plume::label(&current, "ps-muted").upcast();
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let dropdown = gtk::DropDown::from_strings(&refs);
+    if let Some(idx) = names.iter().position(|n| n == &current) {
+        dropdown.set_selected(idx as u32);
+    }
+    let handler_slot = Rc::new(std::cell::RefCell::new(None::<glib::SignalHandlerId>));
+    let slot_copy = handler_slot.clone();
+    let id = dropdown.connect_selected_notify(glib::clone!(
+        #[weak]
+        app,
+        move |dd| {
+            let Some(item) = dd.selected_item().and_downcast::<gtk::StringObject>() else {
+                return;
+            };
+            let family = item.string();
+            let Ok(c_family) = CString::new(family.as_str()) else {
+                return;
+            };
+            if let Err(err) = plume::set_pref(c"typography.ini", c"family", &c_family) {
+                let current = plume::ui_font();
+                if let Some(model) = dd.model().and_downcast::<gtk::StringList>() {
+                    for i in 0..model.n_items() {
+                        if model.string(i).is_some_and(|s| s == current) {
+                            if let Some(id) = slot_copy.borrow().as_ref() {
+                                dd.block_signal(id);
+                            }
+                            dd.set_selected(i);
+                            if let Some(id) = slot_copy.borrow().as_ref() {
+                                dd.unblock_signal(id);
+                            }
+                            break;
+                        }
+                    }
+                }
+                show_error(&app, err.message());
+            } else if std::env::var_os("PLUME_RUNTIME").is_some()
+                && !plume::start(c"plume-apply-theme", None)
+            {
+                show_error(&app, "Не удалось обновить шрифт сеанса");
+            }
+        }
+    ));
+    handler_slot.replace(Some(id));
+    dropdown.upcast()
+}
+
+fn mode_button(icon: &str, label: &str) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::new();
+    let row = gtk::Box::new(Orientation::Horizontal, 8);
+    row.set_halign(Align::Center);
+    row.append(&gtk::Image::from_icon_name(icon));
+    row.append(&gtk::Label::new(Some(label)));
+    button.set_child(Some(&row));
+    button
+}
+
+pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
+    let (scroll, container) = settings_page();
+    container.append(&make_section_title("Внешний вид"));
+
+    let wall = gtk::Box::new(Orientation::Horizontal, 20);
+    wall.add_css_class("ps-card");
+    let wall_pic = gtk::Picture::new();
+    wall.append(&wall_preview(&wall_pic, 200, 112));
+    let options = gtk::Box::new(Orientation::Vertical, 8);
+    options.set_valign(Align::Center);
+    options.set_hexpand(true);
+    options.append(&plume::label("Обои рабочего стола", "ps-card-title"));
+    let wall_path_lbl = plume::label("", "ps-muted");
+    wall_path_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
+    wall_path_lbl.set_max_width_chars(32);
+    options.append(&wall_path_lbl);
+    let buttons = gtk::Box::new(Orientation::Horizontal, 8);
+    let gallery = gtk::MenuButton::new();
+    gallery.set_label("Коллекция");
+    gallery.set_create_popup_func(glib::clone!(
+        #[weak]
+        app,
+        move |btn| populate_wallpapers(btn, &app)
+    ));
+    buttons.append(&gallery);
+    let choose = gtk::Button::with_label("Из файла…");
+    choose.add_css_class("ps-btn");
+    choose.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            let dlg = gtk::FileDialog::builder().title("Выбор обоев").build();
+            let flt = gtk::FileFilter::new();
+            flt.set_name(Some("Изображения (PNG, JPG, WebP)"));
+            flt.add_mime_type("image/png");
+            flt.add_mime_type("image/jpeg");
+            flt.add_mime_type("image/webp");
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&flt);
+            dlg.set_filters(Some(&filters));
+            let win = app.window.borrow().clone();
+            dlg.open(win.as_ref(), gio::Cancellable::NONE, glib::clone!(
+                #[weak]
+                app,
+                move |res| {
+                    if let Ok(file) = res
+                        && let Some(path) = file.path()
+                    {
+                        apply_wallpaper(&app, Some(&path.to_string_lossy()), true);
+                    }
+                }
+            ));
+        }
+    ));
+    buttons.append(&choose);
+    options.append(&buttons);
+    wall.append(&options);
+    container.append(&wall);
+    app.wall_pic.replace(Some(wall_pic));
+    app.wall_path_lbl.replace(Some(wall_path_lbl));
+    update_wall_preview(app);
+    if let Some(win) = app.window.borrow().as_ref() {
+        let app_weak = Rc::downgrade(app);
+        plume::watch(win, "wallpaper", move || {
+            if let Some(app) = app_weak.upgrade() {
+                update_wall_preview(&app);
+            }
+        });
+    }
+
+    let style = gtk::Box::new(Orientation::Vertical, 8);
+    style.add_css_class("ps-card");
+    let modes = gtk::Box::new(Orientation::Horizontal, 2);
+    modes.add_css_class("ps-modes");
+    modes.set_homogeneous(true);
+    let btn_dark = mode_button("weather-clear-night-symbolic", "Тёмная");
+    let btn_light = mode_button("weather-clear-symbolic", "Светлая");
+    btn_dark.set_group(Some(&btn_light));
+    btn_dark.connect_toggled(glib::clone!(
+        #[weak]
+        app,
+        move |btn| {
+            if btn.is_active() && app.mode.borrow().as_str() != "dark" {
+                app.mode.replace("dark".to_owned());
+                save_and_apply_theme(&app);
+                update_wall_preview(&app);
+            }
+        }
+    ));
+    btn_light.connect_toggled(glib::clone!(
+        #[weak]
+        app,
+        move |btn| {
+            if btn.is_active() && app.mode.borrow().as_str() != "light" {
+                app.mode.replace("light".to_owned());
+                save_and_apply_theme(&app);
+                update_wall_preview(&app);
+            }
+        }
+    ));
+    modes.append(&btn_light);
+    modes.append(&btn_dark);
+    setting_row(&style, "Тема", &modes);
+    style.append(&gtk::Separator::new(Orientation::Horizontal));
+    app.btn_dark.replace(Some(btn_dark));
+    app.btn_light.replace(Some(btn_light));
+
+    let colors = gtk::Box::new(Orientation::Horizontal, 8);
+    let mut swatches = [const { None }; 6];
+    for (i, (hex, name)) in ACCENT_PRESETS.iter().zip(ACCENT_NAMES).enumerate() {
+        let sw = gtk::Button::from_icon_name("object-select-symbolic");
+        sw.set_valign(Align::Center);
+        sw.add_css_class("ps-swatch");
+        sw.add_css_class(&format!("ps-swatch-{i}"));
+        sw.set_tooltip_text(Some(name));
+        sw.update_property(&[gtk::accessible::Property::Label(name)]);
+        sw.connect_clicked(glib::clone!(
+            #[weak]
+            app,
+            move |_| {
+                if !app.accent.borrow().eq_ignore_ascii_case(hex) {
+                    app.accent.replace((*hex).to_owned());
+                    save_and_apply_theme(&app);
+                }
+            }
+        ));
+        colors.append(&sw);
+        swatches[i] = Some(sw);
+    }
+    app.swatch_btns.replace(swatches);
+    let custom = plume::icon_button(c"color-select-symbolic", c"Другой цвет");
+    custom.add_css_class("ps-swatch");
+    custom.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            let dlg = gtk::ColorDialog::builder()
+                .title("Выбор акцентного цвета")
+                .with_alpha(false)
+                .build();
+            let cur = gdk::RGBA::parse(app.accent.borrow().as_str())
+                .unwrap_or_else(|_| gdk::RGBA::new(0.18, 0.50, 0.90, 1.0));
+            let win = app.window.borrow().clone();
+            dlg.choose_rgba(win.as_ref(), Some(&cur), gio::Cancellable::NONE, glib::clone!(
+                #[weak]
+                app,
+                move |res| {
+                    if let Ok(rgba) = res {
+                        let r = clamp_byte(rgba.red() as f64 * 255.0);
+                        let g = clamp_byte(rgba.green() as f64 * 255.0);
+                        let b = clamp_byte(rgba.blue() as f64 * 255.0);
+                        app.accent.replace(format!("#{r:02x}{g:02x}{b:02x}"));
+                        save_and_apply_theme(&app);
+                    }
+                }
+            ));
+        }
+    ));
+    colors.append(&custom);
+    app.custom_swatch.replace(Some(custom));
+    setting_row(&style, "Акцентный цвет", &colors);
+    style.append(&gtk::Separator::new(Orientation::Horizontal));
+    setting_row(&style, "Шрифт интерфейса", &font_chooser(app));
+    style.append(&gtk::Separator::new(Orientation::Horizontal));
+
+    let icons = gtk::Switch::new();
+    let visible = plume::pref(c"desktop.ini", c"show_icons", c"false");
+    icons.set_active(visible == "true");
+    let icon_sig = Rc::new(std::cell::RefCell::new(None::<glib::SignalHandlerId>));
+    let icon_sig_copy = icon_sig.clone();
+    let id = icons.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        move |sw| {
+            let show = sw.is_active();
+            if plume::set_pref(
+                c"desktop.ini",
+                c"show_icons",
+                if show { c"true" } else { c"false" },
+            )
+            .is_err()
+            {
+                if let Some(id) = icon_sig_copy.borrow().as_ref() {
+                    sw.block_signal(id);
+                }
+                sw.set_active(!show);
+                if let Some(id) = icon_sig_copy.borrow().as_ref() {
+                    sw.unblock_signal(id);
+                }
+                show_error(&app, "Не удалось сохранить настройки рабочего стола");
+            }
+        }
+    ));
+    icon_sig.replace(Some(id));
+    setting_row(&style, "Значки на рабочем столе", &icons);
+    container.append(&style);
+    apply_window_css(app);
+
+    let panel = gtk::Box::new(Orientation::Vertical, 8);
+    panel.add_css_class("ps-card");
+    panel.append(&plume::label("Панель и док", "ps-card-title"));
+    let panel_position = gtk::DropDown::from_strings(&["Сверху", "Снизу", "Слева", "Справа"]);
+    panel_position.set_selected(plume::panel_edge() as u32);
+    panel_position.connect_selected_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(&panel, "Положение панели", &panel_position);
+    let panel_memory = gtk::Switch::new();
+    let memory = plume::pref(c"panel.ini", c"show_memory", c"true");
+    panel_memory.set_active(memory != "false");
+    panel_memory.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(&panel, "Показывать загрузку ОЗУ", &panel_memory);
+    let panel_scale = panel_slider(app, &panel, "Масштаб панели", "scale", 75.0, 150.0);
+    let panel_opacity = panel_slider(app, &panel, "Непрозрачность панели", "opacity", 20.0, 100.0);
+    let dock_opacity = panel_slider(app, &panel, "Непрозрачность дока", "dock_opacity", 20.0, 100.0);
+
+    let actions = gtk::Box::new(Orientation::Horizontal, 8);
+    let panel_status_label = plume::label("Док расположен у противоположного края", "ps-muted");
+    panel_status_label.set_wrap(true);
+    panel_status_label.set_hexpand(true);
+    actions.append(&panel_status_label);
+    let apply_panel = gtk::Button::with_label("Применить");
+    apply_panel.add_css_class("ps-btn-primary");
+    apply_panel.set_sensitive(false);
+    apply_panel.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_apply(&app)
+    ));
+    actions.append(&apply_panel);
+    panel.append(&actions);
+    container.append(&panel);
+
+    app.panel_position.replace(Some(panel_position));
+    app.panel_memory.replace(Some(panel_memory));
+    app.panel_scale.replace(Some(panel_scale));
+    app.panel_opacity.replace(Some(panel_opacity));
+    app.dock_opacity.replace(Some(dock_opacity));
+    app.panel_status_label.replace(Some(panel_status_label));
+    app.apply_panel.replace(Some(apply_panel));
+
+    let prof_card = gtk::Box::new(Orientation::Vertical, 12);
+    prof_card.add_css_class("ps-card");
+    prof_card.append(&make_field_header("Сохранённые темы", None));
+    let profiles_flow = gtk::FlowBox::new();
+    profiles_flow.set_selection_mode(gtk::SelectionMode::None);
+    profiles_flow.set_row_spacing(8);
+    profiles_flow.set_column_spacing(8);
+    profiles_flow.set_max_children_per_line(6);
+    prof_card.append(&profiles_flow);
+
+    let save_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let profile_entry = gtk::Entry::new();
+    profile_entry.add_css_class("ps-entry");
+    profile_entry.set_placeholder_text(Some("Название темы"));
+    profile_entry.set_hexpand(true);
+    let save_btn = gtk::Button::with_label("Сохранить тему");
+    save_btn.add_css_class("ps-btn");
+    save_btn.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            let Some(entry) = app.profile_entry.borrow().clone() else {
+                return;
+            };
+            let name = entry.text().trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            let stamp = glib::real_time();
+            let fpath = themes_dir().join(format!("theme-{stamp}.ini"));
+            let wall = app.cur_wall.borrow().clone().unwrap_or_default();
+            let body = format!(
+                "name={name}\nmode={}\naccent={}\nwallpaper={wall}\n",
+                app.mode.borrow(),
+                app.accent.borrow()
+            );
+            let _ = fs::write(fpath, body);
+            entry.set_text("");
+            refresh_profiles_ui(&app);
+        }
+    ));
+    save_row.append(&profile_entry);
+    save_row.append(&save_btn);
+    prof_card.append(&save_row);
+    container.append(&prof_card);
+
+    app.profiles_flow.replace(Some(profiles_flow));
+    app.profile_entry.replace(Some(profile_entry));
+    refresh_profiles_ui(app);
+    scroll
+}
