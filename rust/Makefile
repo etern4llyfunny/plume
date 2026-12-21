@@ -14,7 +14,7 @@ all:
 	cargo build --release --locked --target-dir target --bins
 
 unit:
-	cargo test --release --locked --target-dir target --bins
+	cargo test --release --locked --target-dir target --lib --bins
 
 check: unit
 

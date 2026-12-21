@@ -49,6 +49,10 @@ fn activate(app: &gtk::Application) {
     }
     card.append(&footer);
 
+    let scroll_ref = scroll.clone();
+    plume::watch_popup_style(&window, "net", "net-card", 350, 16, move |scale| {
+        scroll_ref.set_max_content_height(492 * scale as i32 / 100);
+    });
     window.set_visible(true);
 }
 

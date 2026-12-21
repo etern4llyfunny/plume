@@ -209,6 +209,7 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
     window.connect_hide(move |_| {
         confirmation.cancel();
     });
+    plume::watch_popup_style(&window, "power", "power-menu", 224, 12, |_| {});
     window.set_visible(true);
 }
 

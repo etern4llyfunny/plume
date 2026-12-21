@@ -32,6 +32,7 @@ fn activate(app: &gtk::Application) {
     card.append(&plume::mixer(plume::MixerView::Popup));
     card.append(&plume::brightness(false));
 
+    plume::watch_popup_style(&window, "audio", "audio-card", 344, 16, |_| {});
     window.set_visible(true);
 }
 

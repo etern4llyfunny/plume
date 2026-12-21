@@ -88,6 +88,24 @@ class Settings(nested.NestedSession):
         nested.call("window-rules/close-view", {"id": win["id"]})
         self.assertEqual(proc.wait(timeout=4), 0)
 
+    def test_settings_appearance_loads_popup_scale_and_opacity(self):
+        panel_ini = self.home / ".config" / "plume" / "panel.ini"
+        panel_ini.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: panel_ini.exists() and panel_ini.unlink())
+        for mode in ("global", "individual"):
+            panel_ini.write_text(
+                "position=top\nscale=100\nopacity=80\ndock_opacity=70\n"
+                "launcher_scale=120\nlauncher_opacity=60\n"
+                f"popup_mode={mode}\npopup_scale=115\npopup_opacity=55\n"
+                "audio_scale=85\npower_opacity=45\n"
+            )
+            proc = self.start_child(nested.ROOT / "plume-settings", "--page=appearance")
+            win = self.window()
+            time.sleep(0.25)
+            self.assertTrue(win["mapped"])
+            nested.call("window-rules/close-view", {"id": win["id"]})
+            self.assertEqual(proc.wait(timeout=4), 0)
+
 
 if __name__ == "__main__":
     if "PLUME_TEST_BIN" in os.environ:

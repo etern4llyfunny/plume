@@ -4,6 +4,9 @@ use gtk::{Orientation, PolicyType, gdk, gio, glib, pango, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -96,6 +99,211 @@ impl SearchText {
     }
 }
 
+fn unique_desktop_target(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+    for i in 1..1000 {
+        let name = match ext {
+            Some(ext) => format!("{stem}-{i}.{ext}"),
+            None => format!("{stem}-{i}"),
+        };
+        let next = dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn copy_shortcut_file_to_desktop(src: &Path) -> Result<PathBuf, String> {
+    let desktop = glib::user_special_dir(glib::UserDirectory::Desktop)
+        .filter(|dir| dir != &glib::home_dir())
+        .ok_or_else(|| "Папка рабочего стола не настроена.".to_owned())?;
+    fs::create_dir_all(&desktop).map_err(|e| e.to_string())?;
+    let filename = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("app.desktop");
+    let dest = unique_desktop_target(&desktop, filename);
+    fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    if let Ok(meta) = fs::metadata(&dest) {
+        let mut perms = meta.permissions();
+        perms.set_mode(perms.mode() | 0o111);
+        let _ = fs::set_permissions(&dest, perms);
+    }
+    Ok(dest)
+}
+
+fn copy_shortcut_to_desktop(info: &gio::AppInfo) -> Result<PathBuf, String> {
+    let src = plume::desktop_app_filename(info)
+        .ok_or_else(|| "Не найден файл ярлыка приложения.".to_owned())?;
+    copy_shortcut_file_to_desktop(&src)
+}
+
+fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
+    let dir = glib::user_config_dir().join("plume");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("desktop-drop.ini");
+    let tmp = dir.join("desktop-drop.ini.tmp");
+    let uri = gio::File::for_path(dest).uri();
+    let content = format!("{uri}={x:.0},{y:.0}\n");
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+fn install_launcher_css() {
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(
+            "popover.launcher-ctx > contents {\n\
+               min-width: 0;\n\
+               padding: 4px;\n\
+               border-radius: 10px;\n\
+               background: alpha(@plume_card, 0.96);\n\
+               color: @plume_fg;\n\
+               border: 1px solid alpha(@plume_border, 0.85);\n\
+               box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);\n\
+             }\n\
+             popover.launcher-ctx button.launcher-ctx-item {\n\
+               min-height: 24px;\n\
+               padding: 4px 10px;\n\
+               border: none;\n\
+               border-radius: 7px;\n\
+               background: transparent;\n\
+               color: @plume_fg;\n\
+               box-shadow: none;\n\
+               font-size: 0.92em;\n\
+             }\n\
+             popover.launcher-ctx button.launcher-ctx-item:hover {\n\
+               background: @plume_hover;\n\
+             }\n\
+             .launcher.drop-active {\n\
+               opacity: 0.55;\n\
+               transition: opacity 120ms ease-out;\n\
+             }\n",
+        );
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 6,
+        );
+    }
+}
+
+fn attach_shortcut_controllers(
+    widget: &impl IsA<gtk::Widget>,
+    info: &gio::AppInfo,
+    launcher: &Rc<Launcher>,
+) {
+    if let Some(path) = plume::desktop_app_filename(info) {
+        let drag = gtk::DragSource::new();
+        drag.set_actions(gdk::DragAction::COPY);
+        let prep_path = path.clone();
+        drag.connect_prepare(move |_, _, _| {
+            let file = gio::File::for_path(&prep_path);
+            let uri_list = format!("{}\r\n", file.uri());
+            let file_list = gdk::FileList::from_array(&[file]);
+            let p1 = gdk::ContentProvider::for_value(&file_list.to_value());
+            let p2 = gdk::ContentProvider::for_bytes(
+                "text/uri-list",
+                &glib::Bytes::from_owned(uri_list.into_bytes()),
+            );
+            Some(gdk::ContentProvider::new_union(&[p1, p2]))
+        });
+        let drag_icon = info.icon();
+        let drag_path = path;
+        let launcher_begin = Rc::downgrade(launcher);
+        drag.connect_drag_begin(move |source, _| {
+            if let Some(launcher) = launcher_begin.upgrade() {
+                launcher.dragging_path.replace(Some(drag_path.clone()));
+            }
+            if let Some(icon) = drag_icon.as_ref()
+                && let Some(widget) = source.widget()
+            {
+                let theme = gtk::IconTheme::for_display(&WidgetExt::display(&widget));
+                let paintable = theme.lookup_by_gicon(
+                    icon,
+                    44,
+                    widget.scale_factor(),
+                    gtk::TextDirection::None,
+                    gtk::IconLookupFlags::empty(),
+                );
+                source.set_icon(Some(&paintable), 22, 22);
+            }
+        });
+        let launcher_end = Rc::downgrade(launcher);
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(launcher) = launcher_end.upgrade() {
+                launcher.dragging_path.replace(None);
+                launcher.card.remove_css_class("drop-active");
+            }
+        });
+        widget.add_controller(drag);
+    }
+
+    let menu_gesture = gtk::GestureClick::new();
+    menu_gesture.set_button(gdk::BUTTON_SECONDARY);
+    menu_gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let info_copy = info.clone();
+    let launcher_weak = Rc::downgrade(launcher);
+    menu_gesture.connect_pressed(move |gesture, presses, x, y| {
+        if presses != 1 {
+            return;
+        }
+        let Some(anchor) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let pop = gtk::Popover::new();
+        pop.add_css_class("launcher-ctx");
+        pop.set_parent(&anchor);
+        pop.set_has_arrow(false);
+        pop.set_position(gtk::PositionType::Bottom);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let add_btn = gtk::Button::new();
+        add_btn.add_css_class("launcher-ctx-item");
+        let row = gtk::Box::new(Orientation::Horizontal, 6);
+        let icon = gtk::Image::from_icon_name("list-add-symbolic");
+        icon.set_pixel_size(14);
+        let label = gtk::Label::new(Some("На рабочий стол"));
+        row.append(&icon);
+        row.append(&label);
+        add_btn.set_child(Some(&row));
+        let info_action = info_copy.clone();
+        let launcher_action = launcher_weak.clone();
+        add_btn.connect_clicked(glib::clone!(
+            #[weak]
+            pop,
+            move |_| {
+                pop.popdown();
+                if let Err(err) = copy_shortcut_to_desktop(&info_action)
+                    && let Some(launcher) = launcher_action.upgrade()
+                {
+                    launcher.message.set_text(&err);
+                    launcher.message.set_visible(true);
+                }
+            }
+        ));
+        pop.set_child(Some(&add_btn));
+        let pop_cleanup = pop.clone();
+        pop.connect_closed(move |_| {
+            if pop_cleanup.parent().is_some() {
+                pop_cleanup.unparent();
+            }
+        });
+        pop.popup();
+    });
+    widget.add_controller(menu_gesture);
+}
+
 fn app_icon(app: &gio::AppInfo, size: i32) -> gtk::Image {
     let image = match app.icon() {
         Some(icon) => gtk::Image::from_gicon(&icon),
@@ -135,6 +343,7 @@ impl AppRow {
 
 struct Launcher {
     window: glib::WeakRef<gtk::ApplicationWindow>,
+    card: gtk::Box,
     entry: gtk::Entry,
     favorites: gtk::Box,
     favorite_row: gtk::Box,
@@ -143,6 +352,7 @@ struct Launcher {
     scroll: gtk::ScrolledWindow,
     list: gtk::ListBox,
     rows: RefCell<HashMap<gtk::ListBoxRow, AppRow>>,
+    dragging_path: RefCell<Option<PathBuf>>,
     monitor: gio::AppInfoMonitor,
     dirty: Cell<bool>,
     options: Cell<SearchOptions>,
@@ -203,11 +413,13 @@ impl Launcher {
             content.append(&label);
             button.set_child(Some(&content));
             let launcher = Rc::downgrade(self);
+            let launch_info = info.clone();
             button.connect_clicked(move |_| {
                 if let Some(launcher) = launcher.upgrade() {
-                    launcher.launch(&info);
+                    launcher.launch(&launch_info);
                 }
             });
+            attach_shortcut_controllers(&button, &info, self);
             self.favorite_row.append(&button);
         }
         self.favorites.set_visible(
@@ -261,6 +473,7 @@ impl Launcher {
             if !description.is_empty() {
                 row.set_tooltip_text(Some(&description));
             }
+            attach_shortcut_controllers(&row, &info, self);
             self.rows.borrow_mut().insert(
                 row.clone(),
                 AppRow {
@@ -379,6 +592,7 @@ fn activate(app: &gtk::Application, daemon: bool) {
     let card = gtk::Box::new(Orientation::Vertical, 12);
     card.add_css_class("launcher");
     let window = plume::popup(app, &card, c"plume-launcher", plume::PopupAnchor::Apps);
+    install_launcher_css();
     window.set_hide_on_close(daemon);
     let entry = gtk::Entry::new();
     entry.add_css_class("plume-search");
@@ -425,6 +639,7 @@ fn activate(app: &gtk::Application, daemon: bool) {
 
     let launcher = Rc::new(Launcher {
         window: window.downgrade(),
+        card: card.clone(),
         entry,
         favorites,
         favorite_row,
@@ -433,10 +648,77 @@ fn activate(app: &gtk::Application, daemon: bool) {
         scroll,
         list,
         rows: RefCell::default(),
+        dragging_path: RefCell::new(None),
         monitor: gio::AppInfoMonitor::get(),
         dirty: Cell::new(true),
         options: Cell::new(SearchOptions::DEFAULT),
     });
+    // The fullscreen overlay backdrop intercepts Wayland DnD before the desktop layer,
+    // so accept drags dropped outside the launcher card and place the shortcut directly.
+    if let Some(overlay) = window.child().and_downcast::<gtk::Overlay>()
+        && let Some(backdrop) = overlay.child()
+    {
+        let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let card_motion = card.clone();
+        let backdrop_motion = backdrop.clone();
+        let launcher_motion = Rc::downgrade(&launcher);
+        drop_target.connect_motion(move |_, x, y| {
+            let Some(launcher) = launcher_motion.upgrade() else {
+                return gdk::DragAction::empty();
+            };
+            if launcher.dragging_path.borrow().is_none() {
+                return gdk::DragAction::empty();
+            }
+            let over_card = card_motion
+                .compute_bounds(&backdrop_motion)
+                .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
+            if over_card {
+                card_motion.remove_css_class("drop-active");
+                gdk::DragAction::empty()
+            } else {
+                card_motion.add_css_class("drop-active");
+                gdk::DragAction::COPY
+            }
+        });
+        let card_leave = card.clone();
+        drop_target.connect_leave(move |_| {
+            card_leave.remove_css_class("drop-active");
+        });
+        let card_drop = card;
+        let backdrop_drop = backdrop.clone();
+        let launcher_drop = Rc::downgrade(&launcher);
+        drop_target.connect_drop(move |_, value, x, y| {
+            card_drop.remove_css_class("drop-active");
+            let Some(launcher) = launcher_drop.upgrade() else {
+                return false;
+            };
+            let over_card = card_drop
+                .compute_bounds(&backdrop_drop)
+                .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
+            if over_card {
+                return false;
+            }
+            let Some(src) = launcher.dragging_path.borrow_mut().take() else {
+                let _ = value;
+                return false;
+            };
+            match copy_shortcut_file_to_desktop(&src) {
+                Ok(dest) => {
+                    write_desktop_drop_hint(&dest, x, y);
+                    if let Some(win) = launcher.window.upgrade() {
+                        win.close();
+                    }
+                    true
+                }
+                Err(err) => {
+                    launcher.message.set_text(&err);
+                    launcher.message.set_visible(true);
+                    false
+                }
+            }
+        });
+        backdrop.add_controller(drop_target);
+    }
     launcher.list.set_sort_func(glib::clone!(
         #[weak]
         launcher,
@@ -498,6 +780,12 @@ fn activate(app: &gtk::Application, daemon: bool) {
         move |_, key, _, _| launcher.key(key)
     ));
     window.add_controller(keys);
+    let scroll_scale = launcher.scroll.clone();
+    plume::watch_popup_style(&window, "launcher", "launcher", 364, 16, move |scale| {
+        let row_h = 40 * scale as i32 / 100;
+        scroll_scale.set_min_content_height(2 * row_h);
+        scroll_scale.set_max_content_height(7 * row_h);
+    });
     window.connect_show(move |_| launcher.show());
     window.set_visible(true);
 }

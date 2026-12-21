@@ -16,12 +16,14 @@ unsafe extern "C" {
     // GDesktopAppInfo is a Unix-specific implementation of GAppInfo. The
     // cross-platform gio bindings don't expose its constructor or keywords.
     fn g_desktop_app_info_new(id: *const c_char) -> *mut gio::ffi::GAppInfo;
+    fn g_desktop_app_info_new_from_filename(filename: *const c_char) -> *mut gio::ffi::GAppInfo;
     fn g_desktop_app_info_get_type() -> glib::ffi::GType;
     fn g_desktop_app_info_get_keywords(app: *mut gio::ffi::GAppInfo) -> *const *const c_char;
     fn g_desktop_app_info_get_boolean(
         app: *mut gio::ffi::GAppInfo,
         key: *const c_char,
     ) -> glib::ffi::gboolean;
+    fn g_desktop_app_info_get_filename(app: *mut gio::ffi::GAppInfo) -> *const c_char;
 }
 
 fn valid_id(id: &str) -> bool {
@@ -37,6 +39,11 @@ pub fn desktop_app(id: &str) -> Option<gio::AppInfo> {
     unsafe { from_glib_full(g_desktop_app_info_new(id.to_glib_none().0)) }
 }
 
+pub fn desktop_app_from_path(path: &std::path::Path) -> Option<gio::AppInfo> {
+    // SAFETY: borrows the path and returns an owned GDesktopAppInfo or NULL.
+    unsafe { from_glib_full(g_desktop_app_info_new_from_filename(path.to_glib_none().0)) }
+}
+
 pub fn keywords(app: &gio::AppInfo) -> Vec<glib::GString> {
     // SAFETY: check the concrete GObject type before calling the desktop API.
     // The optional string vector belongs to app, so copy it while borrowed.
@@ -49,6 +56,21 @@ pub fn keywords(app: &gio::AppInfo) -> Vec<glib::GString> {
             return Vec::new();
         }
         FromGlibPtrContainer::from_glib_none(words)
+    }
+}
+
+pub fn desktop_app_filename(app: &gio::AppInfo) -> Option<std::path::PathBuf> {
+    // SAFETY: check concrete GDesktopAppInfo type before reading its borrowed filename.
+    unsafe {
+        if !app.type_().is_a(from_glib(g_desktop_app_info_get_type())) {
+            return None;
+        }
+        let filename = g_desktop_app_info_get_filename(app.to_glib_none().0);
+        if filename.is_null() {
+            return None;
+        }
+        let text: String = from_glib_none(filename);
+        Some(std::path::PathBuf::from(text))
     }
 }
 

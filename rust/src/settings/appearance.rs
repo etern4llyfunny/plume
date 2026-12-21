@@ -141,6 +141,7 @@ fn on_panel_modified(app: &SettingsApp) {
 
 fn on_panel_apply(app: &SettingsApp) {
     const POSITIONS: &[&str] = &["top", "bottom", "left", "right"];
+    const POPUP_IDS: &[&str] = &["net", "audio", "control", "power"];
     let selected = app
         .panel_position
         .borrow()
@@ -162,15 +163,53 @@ fn on_panel_apply(app: &SettingsApp) {
         .borrow()
         .as_ref()
         .map_or(100, |s| s.value() as i32);
+    let launcher_scale = app
+        .launcher_scale
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
+    let launcher_opacity = app
+        .launcher_opacity
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
+    let popup_scale = app
+        .popup_scale
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
+    let popup_opacity = app
+        .popup_opacity
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| s.value() as i32);
     let memory = app
         .panel_memory
         .borrow()
         .as_ref()
         .is_some_and(gtk::Switch::is_active);
-    let body = format!(
-        "position={pos}\nscale={scale}\nopacity={opacity}\ndock_opacity={dock_opacity}\nshow_memory={}\n",
-        if memory { "true" } else { "false" }
+    let individual_mode = app
+        .popup_mode_switch
+        .borrow()
+        .as_ref()
+        .is_some_and(gtk::Switch::is_active);
+    let mut body = format!(
+        "position={pos}\nscale={scale}\nopacity={opacity}\ndock_opacity={dock_opacity}\n\
+         show_memory={}\nlauncher_scale={launcher_scale}\nlauncher_opacity={launcher_opacity}\n\
+         popup_mode={}\npopup_scale={popup_scale}\npopup_opacity={popup_opacity}\n",
+        if memory { "true" } else { "false" },
+        if individual_mode { "individual" } else { "global" }
     );
+    let scales = app.popup_scales.borrow();
+    let opacities = app.popup_opacities.borrow();
+    for (i, id) in POPUP_IDS.iter().enumerate() {
+        if let Some(s) = scales[i].as_ref() {
+            body.push_str(&format!("{id}_scale={}\n", s.value() as i32));
+        }
+        if let Some(s) = opacities[i].as_ref() {
+            body.push_str(&format!("{id}_opacity={}\n", s.value() as i32));
+        }
+    }
     let saved = fs::write(config_dir().join("panel.ini"), body).is_ok();
     if saved && plume::start(c"plume-apply-theme", None) {
         if let Some(label) = app.panel_status_label.borrow().as_ref() {
@@ -198,6 +237,14 @@ fn panel_slider(app: &Rc<SettingsApp>, box_: &gtk::Box, name: &str, key: &str, m
         move |_| on_panel_modified(&app)
     ));
     setting_row(box_, name, &scale);
+    scale
+}
+
+fn percent_scale(min: f64, max: f64, initial: f64) -> gtk::Scale {
+    let scale = gtk::Scale::with_range(Orientation::Horizontal, min, max, 5.0);
+    scale.set_size_request(208, -1);
+    scale.set_value(initial.clamp(min, max));
+    format_units_scale(&scale, "%");
     scale
 }
 
@@ -628,6 +675,129 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let panel_opacity = panel_slider(app, &panel, "Непрозрачность панели", "opacity", 20.0, 100.0);
     let dock_opacity = panel_slider(app, &panel, "Непрозрачность дока", "dock_opacity", 20.0, 100.0);
 
+    panel.append(&gtk::Separator::new(Orientation::Horizontal));
+    panel.append(&plume::label("Меню приложений", "ps-card-title"));
+    let launcher_scale = panel_slider(app, &panel, "Масштаб меню приложений", "launcher_scale", 75.0, 150.0);
+    let launcher_opacity = panel_slider(app, &panel, "Непрозрачность меню приложений", "launcher_opacity", 20.0, 100.0);
+
+    panel.append(&gtk::Separator::new(Orientation::Horizontal));
+    panel.append(&plume::label("Быстрые настройки", "ps-card-title"));
+    let ini_text = fs::read_to_string(config_dir().join("panel.ini")).unwrap_or_default();
+    let individual_initial = plume::parse_popup_individual_mode(&ini_text);
+    let read_percent = |key: &str, min: f64, max: f64, fallback: f64| {
+        ini_text
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| parse_panel_number(v.trim()))
+            .unwrap_or(fallback)
+            .clamp(min, max)
+    };
+    let global_scale_val = read_percent("popup_scale", 75.0, 150.0, 100.0);
+    let global_opacity_val = read_percent("popup_opacity", 20.0, 100.0, 100.0);
+
+    let mode_box = gtk::Box::new(Orientation::Horizontal, 8);
+    mode_box.set_valign(Align::Center);
+    let mode_global_lbl = plume::label("Общий", if individual_initial { "ps-muted" } else { "" });
+    let popup_mode_switch = gtk::Switch::new();
+    popup_mode_switch.set_active(individual_initial);
+    popup_mode_switch.set_tooltip_text(Some("Влево — общие настройки, вправо — отдельно для каждого окна"));
+    popup_mode_switch.update_property(&[gtk::accessible::Property::Label("Режим быстрых настроек")]);
+    let mode_individual_lbl = plume::label(
+        "По отдельности",
+        if individual_initial { "" } else { "ps-muted" },
+    );
+    mode_box.append(&mode_global_lbl);
+    mode_box.append(&popup_mode_switch);
+    mode_box.append(&mode_individual_lbl);
+    setting_row(&panel, "Режим настройки", &mode_box);
+
+    let global_box = gtk::Box::new(Orientation::Vertical, 8);
+    let popup_scale = percent_scale(75.0, 150.0, global_scale_val);
+    let popup_opacity = percent_scale(20.0, 100.0, global_opacity_val);
+    setting_row(&global_box, "Общий масштаб", &popup_scale);
+    setting_row(&global_box, "Общая непрозрачность", &popup_opacity);
+    global_box.set_visible(!individual_initial);
+    panel.append(&global_box);
+
+    let individual_box = gtk::Box::new(Orientation::Vertical, 8);
+    const POPUPS: &[(&str, &str)] = &[
+        ("net", "Сеть и Bluetooth"),
+        ("audio", "Звук"),
+        ("control", "Быстрые настройки"),
+        ("power", "Меню питания"),
+    ];
+    let mut scales_arr = [const { None }; 4];
+    let mut opacities_arr = [const { None }; 4];
+    for (i, (id, title)) in POPUPS.iter().enumerate() {
+        if i > 0 {
+            individual_box.append(&gtk::Separator::new(Orientation::Horizontal));
+        }
+        individual_box.append(&plume::label(title, "ps-muted"));
+        let sc = percent_scale(
+            75.0,
+            150.0,
+            read_percent(&format!("{id}_scale"), 75.0, 150.0, global_scale_val),
+        );
+        let op = percent_scale(
+            20.0,
+            100.0,
+            read_percent(&format!("{id}_opacity"), 20.0, 100.0, global_opacity_val),
+        );
+        setting_row(&individual_box, "Масштаб", &sc);
+        setting_row(&individual_box, "Непрозрачность", &op);
+        sc.connect_value_changed(glib::clone!(
+            #[weak]
+            app,
+            move |_| on_panel_modified(&app)
+        ));
+        op.connect_value_changed(glib::clone!(
+            #[weak]
+            app,
+            move |_| on_panel_modified(&app)
+        ));
+        scales_arr[i] = Some(sc);
+        opacities_arr[i] = Some(op);
+    }
+    individual_box.set_visible(individual_initial);
+    panel.append(&individual_box);
+
+    popup_scale.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    popup_opacity.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    popup_mode_switch.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        #[weak]
+        global_box,
+        #[weak]
+        individual_box,
+        #[weak]
+        mode_global_lbl,
+        #[weak]
+        mode_individual_lbl,
+        move |sw| {
+            let individual = sw.is_active();
+            global_box.set_visible(!individual);
+            individual_box.set_visible(individual);
+            if individual {
+                mode_global_lbl.add_css_class("ps-muted");
+                mode_individual_lbl.remove_css_class("ps-muted");
+            } else {
+                mode_global_lbl.remove_css_class("ps-muted");
+                mode_individual_lbl.add_css_class("ps-muted");
+            }
+            on_panel_modified(&app);
+        }
+    ));
+
     let actions = gtk::Box::new(Orientation::Horizontal, 8);
     let panel_status_label = plume::label("Док расположен у противоположного края", "ps-muted");
     panel_status_label.set_wrap(true);
@@ -650,6 +820,13 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     app.panel_scale.replace(Some(panel_scale));
     app.panel_opacity.replace(Some(panel_opacity));
     app.dock_opacity.replace(Some(dock_opacity));
+    app.launcher_scale.replace(Some(launcher_scale));
+    app.launcher_opacity.replace(Some(launcher_opacity));
+    app.popup_mode_switch.replace(Some(popup_mode_switch));
+    app.popup_scale.replace(Some(popup_scale));
+    app.popup_opacity.replace(Some(popup_opacity));
+    app.popup_scales.replace(scales_arr);
+    app.popup_opacities.replace(opacities_arr);
     app.panel_status_label.replace(Some(panel_status_label));
     app.apply_panel.replace(Some(apply_panel));
 

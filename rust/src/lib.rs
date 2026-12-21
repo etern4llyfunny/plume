@@ -4,7 +4,10 @@ mod desktop;
 pub mod history;
 pub mod sound;
 pub mod terminal;
-pub use desktop::{app_runs_in_terminal, desktop_app, keywords, read_pins, toggle_pin, watch};
+pub use desktop::{
+    app_runs_in_terminal, desktop_app, desktop_app_filename, desktop_app_from_path, keywords,
+    read_pins, toggle_pin, watch,
+};
 
 use gtk::{
     ffi, gdk, gio,
@@ -728,8 +731,189 @@ pub fn kill_group(process: &gio::Subprocess) {
     unsafe { plume_kill_group(process.to_glib_none().0) };
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PopupAppearance {
+    pub scale: u32,
+    pub opacity: u32,
+}
+
+fn parse_percent(value: &str, low: u32, high: u32) -> Option<u32> {
+    if value.is_empty() || value.len() > 9 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok().map(|v| v.clamp(low, high))
+}
+
+/// Return `true` when quick popups use per-window scale/opacity settings.
+/// If `popup_mode` is missing, falls back to `true` when any per-window key is present.
+pub fn parse_popup_individual_mode(text: &str) -> bool {
+    let mut explicit = None;
+    let mut has_override = false;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "popup_mode" {
+            explicit = match val {
+                "individual" => Some(true),
+                "global" => Some(false),
+                _ => explicit,
+            };
+        } else if matches!(
+            key,
+            "net_scale"
+                | "net_opacity"
+                | "audio_scale"
+                | "audio_opacity"
+                | "control_scale"
+                | "control_opacity"
+                | "power_scale"
+                | "power_opacity"
+        ) {
+            has_override = true;
+        }
+    }
+    explicit.unwrap_or(has_override)
+}
+
+/// Resolve scale (75..=150) and opacity (20..=100) for a popup from `panel.ini`.
+/// `launcher` uses its own keys; quick popups use `popup_scale`/`popup_opacity` in
+/// `global` mode, or `<name>_scale`/`<name>_opacity` (with global fallback) in
+/// `individual` mode.
+pub fn parse_popup_appearance(text: &str, name: &str) -> PopupAppearance {
+    let use_individual = name == "launcher" || parse_popup_individual_mode(text);
+    let mut global_scale = 100u32;
+    let mut global_opacity = 100u32;
+    let mut specific_scale = None;
+    let mut specific_opacity = None;
+    let scale_key = format!("{name}_scale");
+    let opacity_key = format!("{name}_opacity");
+
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if name != "launcher" && key == "popup_scale" {
+            if let Some(parsed) = parse_percent(val, 75, 150) {
+                global_scale = parsed;
+            }
+        } else if name != "launcher" && key == "popup_opacity" {
+            if let Some(parsed) = parse_percent(val, 20, 100) {
+                global_opacity = parsed;
+            }
+        } else if use_individual && key == scale_key {
+            specific_scale = parse_percent(val, 75, 150);
+        } else if use_individual && key == opacity_key {
+            specific_opacity = parse_percent(val, 20, 100);
+        }
+    }
+    PopupAppearance {
+        scale: specific_scale.unwrap_or(global_scale),
+        opacity: specific_opacity.unwrap_or(global_opacity),
+    }
+}
+
+pub fn load_popup_appearance(name: &str) -> PopupAppearance {
+    let path = glib::user_config_dir().join("plume/panel.ini");
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    parse_popup_appearance(&text, name)
+}
+
+pub fn watch_popup_style(
+    window: &gtk::ApplicationWindow,
+    name: &'static str,
+    css_class: &'static str,
+    base_width: i32,
+    base_padding: i32,
+    on_scale: impl Fn(u32) + 'static,
+) {
+    let provider = gtk::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 5,
+        );
+    }
+    let apply = std::rc::Rc::new(move || {
+        let cfg = load_popup_appearance(name);
+        let alpha = format!("{}.{:02}", cfg.opacity / 100, cfg.opacity % 100);
+        let font_px = (14.0 * cfg.scale as f64 / 100.0).max(10.0);
+        let width_px = (base_width * cfg.scale as i32 / 100).max(120);
+        let pad_px = (base_padding * cfg.scale as i32 / 100).max(6);
+        let css = format!(
+            ".plume-surface.{css_class} {{\n\
+               background: alpha(@plume_bg, {alpha});\n\
+               font-size: {font_px:.1}px;\n\
+               min-width: {width_px}px;\n\
+               padding: {pad_px}px;\n\
+             }}\n\
+             .plume-surface.{css_class} button.control-tile:not(.selected):not(:disabled),\n\
+             .plume-surface.{css_class} .audio-section,\n\
+             .plume-surface.{css_class} .net-section {{\n\
+               background: alpha(@plume_card, {alpha});\n\
+             }}\n"
+        );
+        provider.load_from_string(&css);
+        on_scale(cfg.scale);
+    });
+    apply();
+    let apply_watch = apply.clone();
+    watch(window, "panel.ini", move || apply_watch());
+    let apply_show = apply;
+    window.connect_show(move |_| apply_show());
+}
+
 pub fn list_box_tab_item(list: &gtk::ListBox) {
     assert!(gtk::is_initialized_main_thread());
     // SAFETY: borrows a live GtkListBox on GTK's main thread.
     unsafe { plume_list_box_tab_item(list.upcast_ref::<gtk::Widget>().to_glib_none().0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_appearance_inherits_global_and_isolates_launcher() {
+        let ini = "popup_scale=120\npopup_opacity=65\naudio_scale=85\nlauncher_scale=135\nlauncher_opacity=80\n";
+        assert!(parse_popup_individual_mode(ini));
+        assert_eq!(
+            parse_popup_appearance(ini, "net"),
+            PopupAppearance { scale: 120, opacity: 65 }
+        );
+        assert_eq!(
+            parse_popup_appearance(ini, "audio"),
+            PopupAppearance { scale: 85, opacity: 65 }
+        );
+        assert_eq!(
+            parse_popup_appearance(ini, "launcher"),
+            PopupAppearance { scale: 135, opacity: 80 }
+        );
+
+        let global_ini = format!("popup_mode=global\n{ini}");
+        assert!(!parse_popup_individual_mode(&global_ini));
+        assert_eq!(
+            parse_popup_appearance(&global_ini, "audio"),
+            PopupAppearance { scale: 120, opacity: 65 }
+        );
+        assert_eq!(
+            parse_popup_appearance(&global_ini, "launcher"),
+            PopupAppearance { scale: 135, opacity: 80 }
+        );
+
+        assert!(!parse_popup_individual_mode("popup_scale=10\npopup_opacity=999\n"));
+        assert_eq!(
+            parse_popup_appearance("popup_scale=10\npopup_opacity=999\n", "power"),
+            PopupAppearance { scale: 75, opacity: 100 }
+        );
+        assert_eq!(
+            parse_popup_appearance("net_scale=abc\n", "launcher"),
+            PopupAppearance { scale: 100, opacity: 100 }
+        );
+    }
 }

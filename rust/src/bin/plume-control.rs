@@ -314,6 +314,7 @@ fn activate(app: &gtk::Application) {
     );
     card.append(&links);
 
+    plume::watch_popup_style(&window, "control", "control", 352, 16, |_| {});
     // Keep tile controllers alive until the popup window closes.
     window.connect_destroy(move |_| {
         let _ = &tiles;
