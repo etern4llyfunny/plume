@@ -46,7 +46,7 @@ depends=(
   'xdg-desktop-portal-gtk'
   'xdg-desktop-portal-wlr'
 )
-makedepends=('rust' 'gcc' 'pkgconf')
+makedepends=('rust' 'gcc' 'pkgconf' 'glm')
 options=('!debug' '!lto')
 
 build() {
