@@ -1,0 +1,58 @@
+pkgname=plume
+pkgver=0.1.0beta2
+pkgrel=2
+pkgdesc='Plume — лёгкое рабочее окружение Wayland (Wayfire + Rust/GTK4)'
+arch=('x86_64')
+url='https://github.com/etern4llyfunny/plume'
+license=('GPL-3.0-or-later')
+depends=(
+  'wayfire'
+  'wlr-randr'
+  'wdisplays'
+  'waybar'
+  'mako'
+  'swaybg'
+  'gtk4'
+  'gtk4-layer-shell'
+  'adwaita-icon-theme'
+  'adwaita-fonts'
+  'desktop-file-utils'
+  'libnotify'
+  'gvfs'
+  'swaylock'
+  'swayidle'
+  'pacman-contrib'
+  'grim'
+  'slurp'
+  'wl-clipboard'
+  'xdg-user-dirs'
+  'vte4>=0.78'
+  'xdg-terminal-exec'
+  'libpulse'
+  'wireplumber'
+  'pavucontrol'
+  'brightnessctl'
+  'gammastep'
+  'cups'
+  'libnm'
+  'networkmanager'
+  'nm-connection-editor'
+  'bluez-utils'
+  'polkit-gnome'
+  'procps-ng'
+  'blueman'
+  'ttf-nerd-fonts-symbols'
+  'xorg-xwayland'
+  'xdg-desktop-portal-gtk'
+  'xdg-desktop-portal-wlr'
+)
+makedepends=('rust' 'gcc' 'pkgconf')
+options=('!debug' '!lto')
+
+build() {
+  make -C "${startdir}" all
+}
+
+package() {
+  make -C "${startdir}" DESTDIR="${pkgdir}" PREFIX=/usr install
+}

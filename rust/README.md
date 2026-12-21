@@ -1,23 +1,40 @@
 # Компоненты Plume на Rust
 
-В экспериментальной сборке на Rust работают все восемнадцать компонентов Plume:
-лаунчер, док, меню питания, календарь, системный монитор, меню снимков,
-автозапуск, буфер обмена, рабочий стол, просмотр изображений, текстовый
-редактор, звук, сеть, быстрые настройки, экранные индикаторы (OSD), терминал,
-файловый менеджер и настройки. Обычная сборка и пакет Plume сохраняют
-версии на C. Для эксперимента нужны зависимости Plume, включая Wayland,
-gtk4-layer-shell, `libpulse-mainloop-glib`, `libnm`, `vte-2.91-gtk4`,
-`libpcre2-8`, GTK 4.12 или новее, Rust 1.92 или новее и Cargo.
+В автономной Rust-сборке (`rust/`) на чистый Rust переписаны **все 27 исполняемых компонентов Plume** и все общие модули (`ui`, `popup`, `notifications`, `history`, `startup`, `transfer`, `sound`, `mixer`, `brightness`, `network`, `bluetooth`, `display_settings`, `terminal`, `dock/toplevel`, `runtime`, `json`):
+- **18 графических компонентов**: `plume-launcher`, `plume-dock`, `plume-power`, `plume-calendar`, `plume-monitor`, `plume-screenshot-ui`, `plume-autostart`, `plume-clip`, `plume-desktop`, `plume-image`, `plume-text`, `plume-audio`, `plume-net`, `plume-control`, `plume-osd`, `plume-terminal`, `plume-files`, `plume-settings`.
+- **9 системных и сессионных утилит** (бывшие Python и shell): `plume-session`, `plume-services`, `plume-apply-theme`, `plume-pinned`, `plume-ws`, `plume-kbd`, `plume-displays`, `plume-lock`, `plume-screenshot`.
+
+Сборка `rust/` не компилирует ни одного `.c`-файла (системные библиотеки `gtk4`, `gtk4-layer-shell`, `libpulse-mainloop-glib`, `libnm`, `vte-2.91-gtk4`, `wayland-client` вызываются напрямую по FFI). Единственный обязательный не-Rust компонент — плагин декоратора окон `../plume-decor.cpp` (`libplumedecor.so`), которому требуется C++ ABI Wayfire. Не-Rust версия в корне репозитория сохранена полностью без изменений.
+
+Для сборки нужны зависимости Plume, включая Wayland, gtk4-layer-shell, `libpulse-mainloop-glib`, `libnm`, `vte-2.91-gtk4`, `libpcre2-8`, Wayfire headers, GTK 4.12+, Rust 1.92+ и Cargo.
 
 Все команды выполняй **на хосте из корня репозитория**.
 
 | Команда | Результат |
 | --- | --- |
-| `make -C rust` | Собирает восемнадцать программ в `rust/target/release/` с версиями библиотек из `Cargo.lock`. |
-| `make -C rust unit` | Проверяет поиск, группировку окон, положение дока, часы, расчёты, управление процессами, меню питания, автозапуск, историю буфера, отступы рабочего стола, поворот изображений, заголовки редактора, плитки быстрых настроек, команды OSD, аргументы терминала, модели файлов и разбор параметров настроек без графической сессии. |
-| `make -C rust check` | Выполняет модульные тесты, регрессионные проверки истории буфера, автозапуска и аргументов терминала, а также проверяет интерфейс во вложенных сессиях Wayfire с виртуальным экраном, временным домашним каталогом и своим буфером обмена. |
-| `make -C rust nested` | Открывает вложенный Plume с восемнадцатью компонентами на Rust. |
+| `make -C rust` | Собирает все 27 программ на Rust в `rust/target/release/` и плагин `rust/target/libplumedecor.so`. |
+| `make -C rust install DESTDIR=/tmp/plume-rust PREFIX=/usr` | Устанавливает полную автономную Rust-сборку Plume в указанный префикс без C/Python/shell-бинарников. |
+| `make -C rust unit` | Выполняет модульные тесты библиотек и всех бинарников без графической сессии. |
+| `make -C rust check` | Выполняет модульные тесты, все UI-проверки во вложенных сессиях Wayfire и регрессионные CLI-тесты (`displays`, `history`, `autostart`, `terminal`, `session`, `lock`, `screenshot`, `apply-theme`, `pinned`). |
+| `make -C rust nested` | Открывает вложенный Plume целиком на 27 бинарниках Rust. |
 | `make -C rust bench-power` | Сравнивает память и задержку открытия меню питания в версиях на C и Rust. |
+
+## Автообновление через `sudo pacman -Syu`
+
+После push тега вида `v*-rust` workflow [`.github/workflows/release-pacman.yml`](../.github/workflows/release-pacman.yml)
+собирает пакет из `rust/`, обновляет базу `plume.db` через `repo-add` и публикует
+их в rolling-релиз `pacman-rust` на GitHub.
+
+Чтобы `sudo pacman -Syu` обновлял `plume` автоматически, добавь один раз
+**на хосте** в `/etc/pacman.conf`:
+
+```ini
+[plume]
+SigLevel = Optional TrustAll
+Server = https://github.com/etern4llyfunny/plume/releases/download/pacman-rust
+```
+
+Затем выполни `sudo pacman -Syu`.
 
 Команды `check`, `nested` и `bench-power` используют временные каталоги для запуска
 сеансов. После выхода они удаляются. Установка в систему и права администратора не нужны.

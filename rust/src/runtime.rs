@@ -1,0 +1,542 @@
+//! Shared session runtime, Wayfire IPC, and Wayfire INI generation
+//! (pure Rust replacement for `plume_runtime.py` and `plume_wayfire.py`).
+
+use crate::json::{self, Value};
+use gtk::glib;
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt},
+        net::{UnixDatagram, UnixStream},
+    },
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("plume");
+    }
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".config/plume")
+}
+
+pub fn root_dir() -> PathBuf {
+    if let Ok(root) = env::var("PLUME_ROOT")
+        && !root.is_empty()
+    {
+        return PathBuf::from(root);
+    }
+    if let Ok(exe) = fs::read_link("/proc/self/exe")
+        && let Some(dir) = exe.parent()
+    {
+        if dir.join("config").is_dir() {
+            return dir.to_path_buf();
+        }
+        let installed = dir.join("../share/plume");
+        if installed.is_dir() {
+            return fs::canonicalize(&installed).unwrap_or(installed);
+        }
+    }
+    PathBuf::from("/usr/share/plume")
+}
+
+pub fn runtime_dir() -> Result<PathBuf, String> {
+    match env::var("PLUME_RUNTIME") {
+        Ok(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
+        _ => Err("Команда доступна внутри сессии Plume".to_owned()),
+    }
+}
+
+pub fn ensure_dir_0700(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+pub fn write_changed(path: &Path, text: &str) -> io::Result<bool> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == text
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        ensure_dir_0700(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".plume-tmp-{}-{}",
+        std::process::id(),
+        glib::uuid_string_random()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all().or_else(|_| file.flush())?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res.map(|()| true)
+}
+
+pub fn preferences(filename: &str) -> HashMap<String, String> {
+    let path = config_dir().join(filename);
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut values = HashMap::new();
+    for line in content.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            let trimmed_start = key.trim_start();
+            if !trimmed_start.starts_with('#') && !trimmed_start.starts_with(';') {
+                values.insert(key.trim().to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    values
+}
+
+pub fn request(action: &str, mut extra: Vec<(&str, Value)>) -> bool {
+    let Ok(rt) = runtime_dir() else {
+        return false;
+    };
+    let Ok(client) = UnixDatagram::unbound() else {
+        return false;
+    };
+    let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
+    let mut entries = Vec::with_capacity(extra.len() + 1);
+    entries.push(("action", Value::Str(action.to_owned())));
+    entries.append(&mut extra);
+    let payload = Value::obj(entries).to_compact_string();
+    client.send_to(payload.as_bytes(), rt.join("control")).is_ok()
+}
+
+pub fn wayfire_socket() -> io::Result<UnixStream> {
+    let path = env::var("WAYFIRE_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Нет подключения к Wayfire"))?;
+    for delay_ms in [10u64, 20, 40, 80, 160] {
+        match UnixStream::connect(&path) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let stream = UnixStream::connect(&path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    Ok(stream)
+}
+
+pub fn send_message(stream: &mut impl Write, method: &str, data: Value) -> io::Result<()> {
+    let body = Value::obj(vec![
+        ("method", Value::Str(method.to_owned())),
+        ("data", data),
+    ])
+    .to_compact_string();
+    let bytes = body.as_bytes();
+    let len = (bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len)?;
+    stream.write_all(bytes)?;
+    Ok(())
+}
+
+pub fn receive_message(stream: &mut impl Read) -> Result<Value, String> {
+    let mut header = [0u8; 4];
+    stream
+        .read_exact(&mut header)
+        .map_err(|_| "Соединение с Wayfire прервано".to_owned())?;
+    let size = u32::from_le_bytes(header) as usize;
+    if size > 8 * 1024 * 1024 {
+        return Err("Слишком большой ответ Wayfire".to_owned());
+    }
+    let mut body = vec![0u8; size];
+    stream
+        .read_exact(&mut body)
+        .map_err(|_| "Соединение с Wayfire прервано".to_owned())?;
+    let text = String::from_utf8(body).map_err(|_| "Некорректный UTF-8 от Wayfire".to_owned())?;
+    json::parse(&text)
+}
+
+pub fn call(method: &str, data: Option<Value>) -> Result<Value, String> {
+    let mut stream = wayfire_socket().map_err(|e| e.to_string())?;
+    send_message(&mut stream, method, data.unwrap_or_else(|| Value::Object(Vec::new())))
+        .map_err(|e| e.to_string())?;
+    receive_message(&mut stream)
+}
+
+// --- Wayfire INI configuration (replaces plume_wayfire.py) ---
+
+#[derive(Clone, Debug)]
+pub struct IniDoc {
+    sections: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl IniDoc {
+    pub fn parse(text: &str) -> Self {
+        let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let name = line[1..line.len() - 1].trim().to_owned();
+                if !sections.iter().any(|(s, _)| s == &name) {
+                    sections.push((name, Vec::new()));
+                }
+            } else if let Some((k, v)) = raw_line.split_once('=')
+                && let Some((_, entries)) = sections.last_mut()
+            {
+                let key = k.trim().to_owned();
+                let val = v.trim().to_owned();
+                if let Some((_, slot)) = entries.iter_mut().find(|(ek, _)| ek == &key) {
+                    *slot = val;
+                } else {
+                    entries.push((key, val));
+                }
+            }
+        }
+        Self { sections }
+    }
+
+    pub fn has_section(&self, name: &str) -> bool {
+        self.sections.iter().any(|(s, _)| s == name)
+    }
+
+    pub fn remove_section(&mut self, name: &str) {
+        self.sections.retain(|(s, _)| s != name);
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        self.sections
+            .iter()
+            .find(|(s, _)| s == section)?
+            .1
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set(&mut self, section: &str, key: &str, value: impl Into<String>) {
+        let value = value.into();
+        if let Some((_, entries)) = self.sections.iter_mut().find(|(s, _)| s == section) {
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *slot = value;
+            } else {
+                entries.push((key.to_owned(), value));
+            }
+        } else {
+            self.sections
+                .push((section.to_owned(), vec![(key.to_owned(), value)]));
+        }
+    }
+
+    pub fn section_items(&self, section: &str) -> &[(String, String)] {
+        self.sections
+            .iter()
+            .find(|(s, _)| s == section)
+            .map(|(_, items)| items.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for (i, (section, entries)) in self.sections.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push('[');
+            out.push_str(section);
+            out.push_str("]\n");
+            for (k, v) in entries {
+                out.push_str(k);
+                out.push_str(" = ");
+                out.push_str(v);
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+fn format_number(value: Option<&str>, default: f64, low: f64, high: f64) -> String {
+    let parsed = value
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    let num = match parsed {
+        Some(v) => (v.clamp(low, high) * 10000.0).round() / 10000.0,
+        None => default,
+    };
+    let s = format!("{num}");
+    if s.contains('.') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn valid_layouts(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() > 4 {
+        return false;
+    }
+    parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| is_ascii_word(b) || b == b'-'))
+}
+
+fn valid_options(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    s.split(',')
+        .all(|p| !p.is_empty() && p.bytes().all(|b| is_ascii_word(b) || b == b':' || b == b'-'))
+}
+
+fn valid_cursor_theme(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '+' | ' ' | '-'))
+}
+
+pub fn keyboard_settings() -> (String, String) {
+    let defaults = preferences("/etc/environment");
+    let custom = preferences("keyboard.env");
+    let get = |name: &str| -> String {
+        let raw = custom
+            .get(name)
+            .filter(|v| !v.is_empty())
+            .or_else(|| defaults.get(name))
+            .map(String::as_str)
+            .unwrap_or("");
+        raw.trim_matches(['"', '\'']).replace(' ', "")
+    };
+    let mut layouts = get("XKB_DEFAULT_LAYOUT");
+    let mut options = get("XKB_DEFAULT_OPTIONS");
+    if !valid_layouts(&layouts) {
+        layouts = "us,ru".to_owned();
+    }
+    if !valid_options(&options) {
+        options = "grp:alt_shift_toggle".to_owned();
+    }
+    (layouts, options)
+}
+
+fn input_options() -> (Vec<(String, String)>, bool) {
+    let mouse = preferences("mouse.ini");
+    let access = preferences("accessibility.ini");
+    let (layouts, options) = keyboard_settings();
+    let mut theme = env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".to_owned());
+    if !valid_cursor_theme(&theme) {
+        theme = "default".to_owned();
+    }
+    let cursor = access
+        .get("cursor_size")
+        .filter(|s| {
+            s.len() == 2
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && s.parse::<u32>().is_ok_and(|n| (16..=64).contains(&n))
+        })
+        .cloned()
+        .unwrap_or_else(|| "24".to_owned());
+
+    let mut values = vec![
+        ("xkb_layout".to_owned(), layouts),
+        ("xkb_options".to_owned(), options),
+        ("cursor_theme".to_owned(), theme),
+        ("cursor_size".to_owned(), cursor),
+    ];
+    for device in ["mouse", "touchpad"] {
+        let speed_key = format!("{device}_cursor_speed");
+        let speed = format_number(mouse.get(&speed_key).map(String::as_str), 0.0, -1.0, 1.0);
+        values.push((speed_key, speed));
+        let scroll_key = format!("{device}_scroll_speed");
+        let scroll = format_number(mouse.get(&scroll_key).map(String::as_str), 1.0, 0.1, 3.0);
+        values.push((scroll_key, scroll));
+    }
+    for (key, default) in [
+        ("natural_scroll", "false"),
+        ("tap_to_click", "true"),
+        ("disable_touchpad_while_typing", "true"),
+    ] {
+        let val = mouse
+            .get(key)
+            .filter(|v| *v == "true" || *v == "false")
+            .map(String::as_str)
+            .unwrap_or(default);
+        values.push((key.to_owned(), val.to_owned()));
+    }
+    let reduced = access.get("reduce_motion").is_some_and(|v| v == "true");
+    (values, reduced)
+}
+
+fn wayfire_color(hex: &str, section: &str) -> String {
+    if section == "gtkdecor" {
+        return format!("{hex}ff");
+    }
+    let comp = |idx: usize| -> f64 {
+        u8::from_str_radix(&hex[idx..idx + 2], 16).unwrap_or(0) as f64 / 255.0
+    };
+    format!(
+        "{:.3} {:.3} {:.3} 1.000",
+        comp(1),
+        comp(3),
+        comp(5)
+    )
+}
+
+fn set_appearance(config: &mut IniDoc, palette: &HashMap<String, String>) {
+    let base = palette.get("base").map(String::as_str).unwrap_or("#16181c");
+    let bg = palette.get("bg").map(String::as_str).unwrap_or("#1c1e22");
+    let fg = palette.get("fg").map(String::as_str).unwrap_or("#f1f2f4");
+    let border = palette.get("border").map(String::as_str).unwrap_or("#383c43");
+    let family = palette
+        .get("family")
+        .map(String::as_str)
+        .unwrap_or("Adwaita Sans");
+    let pixels = palette.get("pixels").map(String::as_str).unwrap_or("14");
+
+    config.set("core", "background_color", wayfire_color(base, "core"));
+    config.set("scale", "title_font_size", pixels);
+    for section in ["plumedecor", "decoration", "gtkdecor"] {
+        if !config.has_section(section) {
+            continue;
+        }
+        config.set(section, "font", family);
+        config.set(section, "font_color", wayfire_color(fg, section));
+        config.set(section, "active_color", wayfire_color(bg, section));
+        config.set(section, "inactive_color", wayfire_color(base, section));
+        if section == "plumedecor" {
+            config.set(section, "font_size", pixels);
+            config.set(section, "border_color", wayfire_color(border, section));
+        }
+    }
+}
+
+pub fn configure_wayfire(
+    rt: &Path,
+    appearance: Option<&HashMap<String, String>>,
+    update_input: bool,
+) -> io::Result<()> {
+    let path = rt.join("wayfire/wayfire.ini");
+    let template_raw = fs::read_to_string(root_dir().join("config/wayfire/wayfire.ini"))?;
+    let template = IniDoc::parse(&template_raw);
+    let initial = !path.exists();
+    let mut config = if initial {
+        let mut cfg = template.clone();
+        let decorator = env::var("PLUME_DECORATOR").unwrap_or_else(|_| "plumedecor".to_owned());
+        if decorator == "decoration" || decorator == "gtkdecor" {
+            if let Some(plugins) = cfg.get("core", "plugins").map(str::to_owned) {
+                cfg.set("core", "plugins", plugins.replace("plumedecor", &decorator));
+            }
+        }
+        if decorator == "decoration" {
+            cfg.set("core", "preferred_decoration_mode", "client");
+        }
+        if decorator != "gtkdecor" {
+            cfg.remove_section("gtkdecor");
+        }
+        cfg
+    } else {
+        IniDoc::parse(&fs::read_to_string(&path)?)
+    };
+
+    if initial || update_input {
+        let (inputs, reduced) = input_options();
+        for (k, v) in inputs {
+            config.set("input", &k, v);
+        }
+        for section in ["animate", "grid", "scale", "expo", "vswitch", "switcher"] {
+            for (k, v) in template.section_items(section) {
+                if k.ends_with("duration") || (section == "switcher" && k == "speed") {
+                    config.set(section, k, if reduced { "0ms linear" } else { v.as_str() });
+                }
+            }
+        }
+    }
+
+    if let Some(palette) = appearance {
+        set_appearance(&mut config, palette);
+    }
+
+    let _ = write_changed(&path, &config.serialize())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Read for ChunkedReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = &self.data[self.pos..];
+            let n = rem.len().min(buf.len()).min(2);
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn fragmented_and_invalid_frames() {
+        let body = br#"{"event":"wset-workspace-changed"}"#;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wire.extend_from_slice(body);
+        let mut r = ChunkedReader {
+            data: &wire,
+            pos: 0,
+        };
+        let msg = receive_message(&mut r).unwrap();
+        assert_eq!(
+            msg.get("event").and_then(Value::as_str),
+            Some("wset-workspace-changed")
+        );
+
+        let mut short = Vec::new();
+        short.extend_from_slice(&10u32.to_le_bytes());
+        short.extend_from_slice(b"{}");
+        assert!(receive_message(&mut Cursor::new(short)).is_err());
+
+        let huge = (1u32 << 31).to_le_bytes();
+        assert!(receive_message(&mut Cursor::new(huge)).is_err());
+    }
+}

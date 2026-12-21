@@ -1,13 +1,14 @@
-//! wlr-foreign-toplevel on the Wayland queue already dispatched by GDK.
+//! wlr-foreign-toplevel on the Wayland queue already dispatched by GDK
+//! (pure Rust replacement for `toplevel.c` and `wlr-foreign-toplevel-unstable-v1-protocol.c`).
 
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::RefCell,
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_char, c_int, c_uint, c_void},
+    ptr,
     rc::Rc,
 };
 
-// Compositor IDs and pointer addresses can both be reused after a close.
 pub type Id = u64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,42 +24,284 @@ pub struct Window {
 type Handle = *mut c_void;
 type Data = *const c_void;
 
-// Field order and signatures match zwlr_foreign_toplevel_handle_v1_listener
-// in the checked-in wayland-scanner header (up to protocol version 3).
+// Wayland ABI types from <wayland-util.h> / <wayland-client-core.h>.
+const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
+const WL_DISPLAY_GET_REGISTRY: u32 = 1;
+const WL_REGISTRY_BIND: u32 = 0;
+
+const ZWLR_MGR_STOP: u32 = 0;
+const ZWLR_HANDLE_SET_MINIMIZED: u32 = 2;
+const ZWLR_HANDLE_UNSET_MINIMIZED: u32 = 3;
+const ZWLR_HANDLE_ACTIVATE: u32 = 4;
+const ZWLR_HANDLE_CLOSE: u32 = 5;
+const ZWLR_HANDLE_DESTROY: u32 = 7;
+
+const ZWLR_STATE_MINIMIZED: u32 = 1;
+const ZWLR_STATE_ACTIVATED: u32 = 2;
+
 #[repr(C)]
-struct Listener {
+struct WlMessage {
+    name: *const c_char,
+    signature: *const c_char,
+    types: *const *const WlInterface,
+}
+unsafe impl Sync for WlMessage {}
+
+#[repr(C)]
+struct WlInterface {
+    name: *const c_char,
+    version: c_int,
+    method_count: c_int,
+    methods: *const WlMessage,
+    event_count: c_int,
+    events: *const WlMessage,
+}
+unsafe impl Sync for WlInterface {}
+
+#[repr(C)]
+struct WlArray {
+    size: usize,
+    alloc: usize,
+    data: *mut c_void,
+}
+
+#[repr(transparent)]
+struct TypePtr(*const WlInterface);
+unsafe impl Sync for TypePtr {}
+
+unsafe extern "C" {
+    static wl_registry_interface: WlInterface;
+    static wl_output_interface: WlInterface;
+    static wl_seat_interface: WlInterface;
+    static wl_surface_interface: WlInterface;
+
+    fn gdk_wayland_display_get_type() -> glib::ffi::GType;
+    fn gdk_wayland_display_get_wl_display(display: *mut gdk::ffi::GdkDisplay) -> *mut c_void;
+    fn gdk_wayland_seat_get_type() -> glib::ffi::GType;
+    fn gdk_wayland_seat_get_wl_seat(seat: *mut gdk::ffi::GdkSeat) -> *mut c_void;
+
+    fn wl_proxy_get_version(proxy: *mut c_void) -> u32;
+    fn wl_proxy_destroy(proxy: *mut c_void);
+    fn wl_proxy_add_listener(
+        proxy: *mut c_void,
+        implementation: *const c_void,
+        data: *mut c_void,
+    ) -> c_int;
+    fn wl_proxy_marshal_flags(
+        proxy: *mut c_void,
+        opcode: u32,
+        interface: *const WlInterface,
+        version: u32,
+        flags: u32,
+        ...
+    ) -> *mut c_void;
+}
+
+static TYPES: [TypePtr; 12] = [
+    TypePtr(ptr::null()),
+    TypePtr(&ZWLR_HANDLE_INTERFACE),
+    TypePtr(unsafe { &wl_seat_interface }),
+    TypePtr(unsafe { &wl_surface_interface }),
+    TypePtr(ptr::null()),
+    TypePtr(ptr::null()),
+    TypePtr(ptr::null()),
+    TypePtr(ptr::null()),
+    TypePtr(unsafe { &wl_output_interface }),
+    TypePtr(unsafe { &wl_output_interface }),
+    TypePtr(unsafe { &wl_output_interface }),
+    TypePtr(&ZWLR_HANDLE_INTERFACE),
+];
+
+const fn types_at(offset: usize) -> *const *const WlInterface {
+    unsafe { TYPES.as_ptr().add(offset).cast() }
+}
+
+static ZWLR_MGR_REQUESTS: [WlMessage; 1] = [WlMessage {
+    name: c"stop".as_ptr(),
+    signature: c"".as_ptr(),
+    types: types_at(0),
+}];
+
+static ZWLR_MGR_EVENTS: [WlMessage; 2] = [
+    WlMessage {
+        name: c"toplevel".as_ptr(),
+        signature: c"n".as_ptr(),
+        types: types_at(1),
+    },
+    WlMessage {
+        name: c"finished".as_ptr(),
+        signature: c"".as_ptr(),
+        types: types_at(0),
+    },
+];
+
+static ZWLR_MGR_INTERFACE: WlInterface = WlInterface {
+    name: c"zwlr_foreign_toplevel_manager_v1".as_ptr(),
+    version: 3,
+    method_count: 1,
+    methods: ZWLR_MGR_REQUESTS.as_ptr(),
+    event_count: 2,
+    events: ZWLR_MGR_EVENTS.as_ptr(),
+};
+
+static ZWLR_HANDLE_REQUESTS: [WlMessage; 10] = [
+    WlMessage { name: c"set_maximized".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"unset_maximized".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"set_minimized".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"unset_minimized".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"activate".as_ptr(), signature: c"o".as_ptr(), types: types_at(2) },
+    WlMessage { name: c"close".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"set_rectangle".as_ptr(), signature: c"oiiii".as_ptr(), types: types_at(3) },
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"set_fullscreen".as_ptr(), signature: c"2?o".as_ptr(), types: types_at(8) },
+    WlMessage { name: c"unset_fullscreen".as_ptr(), signature: c"2".as_ptr(), types: types_at(0) },
+];
+
+static ZWLR_HANDLE_EVENTS: [WlMessage; 8] = [
+    WlMessage { name: c"title".as_ptr(), signature: c"s".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"app_id".as_ptr(), signature: c"s".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"output_enter".as_ptr(), signature: c"o".as_ptr(), types: types_at(9) },
+    WlMessage { name: c"output_leave".as_ptr(), signature: c"o".as_ptr(), types: types_at(10) },
+    WlMessage { name: c"state".as_ptr(), signature: c"a".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"done".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"closed".as_ptr(), signature: c"".as_ptr(), types: types_at(0) },
+    WlMessage { name: c"parent".as_ptr(), signature: c"3?o".as_ptr(), types: types_at(11) },
+];
+
+static ZWLR_HANDLE_INTERFACE: WlInterface = WlInterface {
+    name: c"zwlr_foreign_toplevel_handle_v1".as_ptr(),
+    version: 3,
+    method_count: 10,
+    methods: ZWLR_HANDLE_REQUESTS.as_ptr(),
+    event_count: 8,
+    events: ZWLR_HANDLE_EVENTS.as_ptr(),
+};
+
+#[repr(C)]
+struct RegistryListener {
+    global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+    global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+#[repr(C)]
+struct ManagerListener {
+    toplevel: unsafe extern "C" fn(*mut c_void, *mut c_void, Handle),
+    finished: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+#[repr(C)]
+struct HandleListener {
     title: unsafe extern "C" fn(Data, Handle, *const c_char),
     app_id: unsafe extern "C" fn(Data, Handle, *const c_char),
     output_enter: unsafe extern "C" fn(Data, Handle, *mut c_void),
     output_leave: unsafe extern "C" fn(Data, Handle, *mut c_void),
-    state: unsafe extern "C" fn(Data, Handle, *mut c_void),
+    state: unsafe extern "C" fn(Data, Handle, *const WlArray),
     done: unsafe extern "C" fn(Data, Handle),
     closed: unsafe extern "C" fn(Data, Handle),
     parent: unsafe extern "C" fn(Data, Handle, Handle),
 }
 
-unsafe extern "C" {
-    fn plume_toplevel_subscribe(
-        display: *mut gdk::ffi::GdkDisplay,
-        data: Data,
-        listener: *const Listener,
-        add: unsafe extern "C" fn(Data, Handle),
-        reset: unsafe extern "C" fn(Data),
-    ) -> *mut c_void;
-    fn plume_toplevel_unsubscribe(subscription: *mut c_void);
-    fn plume_toplevel_destroy(handle: Handle);
-    fn plume_toplevel_activate(handle: Handle, display: *mut gdk::ffi::GdkDisplay);
-    fn plume_toplevel_minimize(handle: Handle, minimized: glib::ffi::gboolean);
-    fn plume_toplevel_close(handle: Handle);
-    fn plume_toplevel_state(
-        flags: *mut c_void,
-        active: *mut glib::ffi::gboolean,
-        minimized: *mut glib::ffi::gboolean,
-    );
+struct Subscription {
+    registry: *mut c_void,
+    manager: *mut c_void,
+    name: u32,
+    state: Data,
 }
 
-// A toplevel can receive changes across several dispatches before "done".
-// Keep incomplete updates out of the dock even if another window changes.
+unsafe fn destroy_handle(handle: Handle) {
+    unsafe {
+        wl_proxy_marshal_flags(
+            handle,
+            ZWLR_HANDLE_DESTROY,
+            ptr::null(),
+            wl_proxy_get_version(handle),
+            WL_MARSHAL_FLAG_DESTROY,
+        );
+    }
+}
+
+unsafe extern "C" fn mgr_opened(data: *mut c_void, _manager: *mut c_void, handle: Handle) {
+    let sub = unsafe { &*data.cast::<Subscription>() };
+    let rc = unsafe {
+        wl_proxy_add_listener(
+            handle,
+            (&HANDLE_LISTENER as *const HandleListener).cast(),
+            sub.state.cast_mut(),
+        )
+    };
+    if rc < 0 {
+        unsafe { destroy_handle(handle) };
+    } else {
+        unsafe { opened(sub.state, handle) };
+    }
+}
+
+unsafe extern "C" fn mgr_finished(data: *mut c_void, manager: *mut c_void) {
+    let sub = unsafe { &mut *data.cast::<Subscription>() };
+    sub.manager = ptr::null_mut();
+    unsafe { wl_proxy_destroy(manager) };
+    unsafe { reset(sub.state) };
+}
+
+static MANAGER_LISTENER: ManagerListener = ManagerListener {
+    toplevel: mgr_opened,
+    finished: mgr_finished,
+};
+
+unsafe extern "C" fn reg_global(
+    data: *mut c_void,
+    registry: *mut c_void,
+    name: u32,
+    interface: *const c_char,
+    version: u32,
+) {
+    let sub = unsafe { &mut *data.cast::<Subscription>() };
+    if !sub.manager.is_null() {
+        return;
+    }
+    let iface = unsafe { CStr::from_ptr(interface) };
+    if iface != c"zwlr_foreign_toplevel_manager_v1" {
+        return;
+    }
+    let bound_ver = version.min(3);
+    sub.name = name;
+    sub.manager = unsafe {
+        wl_proxy_marshal_flags(
+            registry,
+            WL_REGISTRY_BIND,
+            &ZWLR_MGR_INTERFACE,
+            bound_ver,
+            0,
+            name as c_uint,
+            ZWLR_MGR_INTERFACE.name,
+            bound_ver as c_uint,
+            ptr::null::<c_void>(),
+        )
+    };
+    if !sub.manager.is_null() {
+        unsafe {
+            wl_proxy_add_listener(
+                sub.manager,
+                (&MANAGER_LISTENER as *const ManagerListener).cast(),
+                data,
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn reg_removed(data: *mut c_void, _registry: *mut c_void, name: u32) {
+    let sub = unsafe { &mut *data.cast::<Subscription>() };
+    if !sub.manager.is_null() && sub.name == name {
+        let manager = sub.manager;
+        unsafe { mgr_finished(data, manager) };
+    }
+}
+
+static REGISTRY_LISTENER: RegistryListener = RegistryListener {
+    global: reg_global,
+    global_remove: reg_removed,
+};
+
 struct Entry {
     handle: Handle,
     pending: Window,
@@ -67,8 +310,7 @@ struct Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        // SAFETY: opened gives each entry sole ownership of its proxy.
-        unsafe { plume_toplevel_destroy(self.handle) }
+        unsafe { destroy_handle(self.handle) };
     }
 }
 
@@ -106,7 +348,6 @@ struct State {
 
 impl State {
     fn notify(&self) {
-        // No GTK work or user callbacks from within Wayland dispatch.
         if self.queued.borrow().is_some() {
             return;
         }
@@ -123,7 +364,7 @@ impl State {
 pub struct Tracker {
     state: Rc<State>,
     display: gdk::Display,
-    subscription: *mut c_void,
+    subscription: *mut Subscription,
 }
 
 impl Tracker {
@@ -134,16 +375,40 @@ impl Tracker {
             changed: Rc::new(changed),
             queued: Rc::default(),
         });
-        // SAFETY: the Rc allocation stays fixed until after unsubscribe.
-        // GDK dispatches all protocol callbacks on this same main thread.
         let subscription = unsafe {
-            plume_toplevel_subscribe(
-                display.as_ptr(),
-                Rc::as_ptr(&state).cast(),
-                &LISTENER,
-                opened,
-                reset,
-            )
+            let is_wayland = glib::gobject_ffi::g_type_check_instance_is_a(
+                display.as_ptr().cast(),
+                gdk_wayland_display_get_type(),
+            ) != 0;
+            if !is_wayland {
+                ptr::null_mut()
+            } else {
+                let wl = gdk_wayland_display_get_wl_display(display.as_ptr());
+                let registry = wl_proxy_marshal_flags(
+                    wl,
+                    WL_DISPLAY_GET_REGISTRY,
+                    &wl_registry_interface,
+                    wl_proxy_get_version(wl),
+                    0,
+                    ptr::null::<c_void>(),
+                );
+                if registry.is_null() {
+                    ptr::null_mut()
+                } else {
+                    let sub = Box::into_raw(Box::new(Subscription {
+                        registry,
+                        manager: ptr::null_mut(),
+                        name: 0,
+                        state: Rc::as_ptr(&state).cast(),
+                    }));
+                    wl_proxy_add_listener(
+                        registry,
+                        (&REGISTRY_LISTENER as *const RegistryListener).cast(),
+                        sub.cast(),
+                    );
+                    sub
+                }
+            }
         };
         Self {
             state,
@@ -172,27 +437,57 @@ impl Tracker {
             .find(|entry| entry.pending.id == id)
             .map(|entry| entry.handle);
         if let Some(handle) = proxy {
-            // No main loop iteration between lookup and marshalling, so the
-            // proxy cannot have been invalidated by a concurrent closed event.
             send(handle);
             self.display.flush();
         }
     }
 
     pub fn activate(&self, id: Id) {
-        self.request(id, |handle| unsafe {
-            plume_toplevel_activate(handle, self.display.as_ptr())
+        self.request(id, |handle| {
+            let Some(seat) = self.display.default_seat() else {
+                return;
+            };
+            unsafe {
+                let is_wl = glib::gobject_ffi::g_type_check_instance_is_a(
+                    seat.as_ptr().cast(),
+                    gdk_wayland_seat_get_type(),
+                ) != 0;
+                if is_wl {
+                    let wl_seat = gdk_wayland_seat_get_wl_seat(seat.as_ptr());
+                    wl_proxy_marshal_flags(
+                        handle,
+                        ZWLR_HANDLE_ACTIVATE,
+                        ptr::null(),
+                        wl_proxy_get_version(handle),
+                        0,
+                        wl_seat,
+                    );
+                }
+            }
         });
     }
 
     pub fn minimize(&self, id: Id, minimized: bool) {
         self.request(id, |handle| unsafe {
-            plume_toplevel_minimize(handle, minimized.into())
+            let opcode = if minimized {
+                ZWLR_HANDLE_SET_MINIMIZED
+            } else {
+                ZWLR_HANDLE_UNSET_MINIMIZED
+            };
+            wl_proxy_marshal_flags(handle, opcode, ptr::null(), wl_proxy_get_version(handle), 0);
         });
     }
 
     pub fn close(&self, id: Id) {
-        self.request(id, |handle| unsafe { plume_toplevel_close(handle) });
+        self.request(id, |handle| unsafe {
+            wl_proxy_marshal_flags(
+                handle,
+                ZWLR_HANDLE_CLOSE,
+                ptr::null(),
+                wl_proxy_get_version(handle),
+                0,
+            );
+        });
     }
 }
 
@@ -201,16 +496,27 @@ impl Drop for Tracker {
         if let Some(id) = self.state.queued.take() {
             id.remove();
         }
-        // SAFETY: destroy every handle, then its listeners' registry, before
-        // releasing the shared callback data or our display reference.
         self.state.windows.borrow_mut().entries.clear();
-        unsafe { plume_toplevel_unsubscribe(self.subscription) };
+        if !self.subscription.is_null() {
+            unsafe {
+                let sub = Box::from_raw(self.subscription);
+                if !sub.manager.is_null() {
+                    wl_proxy_marshal_flags(
+                        sub.manager,
+                        ZWLR_MGR_STOP,
+                        ptr::null(),
+                        wl_proxy_get_version(sub.manager),
+                        0,
+                    );
+                    wl_proxy_destroy(sub.manager);
+                }
+                wl_proxy_destroy(sub.registry);
+            }
+        }
     }
 }
 
-// SAFETY for all listeners below: data is the Rc allocation from new().
-// Lifetime is bounded by Tracker::drop and all mutations use RefCell.
-unsafe extern "C" fn opened(data: Data, handle: Handle) {
+unsafe fn opened(data: Data, handle: Handle) {
     let state = unsafe { &*data.cast::<State>() };
     let mut windows = state.windows.borrow_mut();
     windows.last_id += 1;
@@ -225,7 +531,7 @@ unsafe extern "C" fn opened(data: Data, handle: Handle) {
     });
 }
 
-unsafe extern "C" fn reset(data: Data) {
+unsafe fn reset(data: Data) {
     let state = unsafe { &*data.cast::<State>() };
     state.windows.borrow_mut().entries.clear();
     state.notify();
@@ -234,7 +540,6 @@ unsafe extern "C" fn reset(data: Data) {
 unsafe extern "C" fn title(data: Data, handle: Handle, text: *const c_char) {
     let state = unsafe { &*data.cast::<State>() };
     if let Some(entry) = state.windows.borrow_mut().find(handle) {
-        // Wayland supplies non-null, NUL-terminated strings until callback return.
         entry.pending.title = unsafe { CStr::from_ptr(text) }
             .to_string_lossy()
             .into_owned();
@@ -250,14 +555,28 @@ unsafe extern "C" fn app_id(data: Data, handle: Handle, text: *const c_char) {
     }
 }
 
-unsafe extern "C" fn flags(data: Data, handle: Handle, flags: *mut c_void) {
+unsafe extern "C" fn flags(data: Data, handle: Handle, array: *const WlArray) {
     let state = unsafe { &*data.cast::<State>() };
     if let Some(entry) = state.windows.borrow_mut().find(handle) {
-        let (mut active, mut minimized) = (0, 0);
-        // SAFETY: flags is Wayland's wl_array borrowed for this callback.
-        unsafe { plume_toplevel_state(flags, &mut active, &mut minimized) };
-        entry.pending.active = active != 0;
-        entry.pending.minimized = minimized != 0;
+        let mut active = false;
+        let mut minimized = false;
+        if !array.is_null() {
+            let arr = unsafe { &*array };
+            let count = arr.size / std::mem::size_of::<u32>();
+            if !arr.data.is_null() && count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(arr.data.cast::<u32>(), count) };
+                for &val in slice {
+                    if val == ZWLR_STATE_ACTIVATED {
+                        active = true;
+                    }
+                    if val == ZWLR_STATE_MINIMIZED {
+                        minimized = true;
+                    }
+                }
+            }
+        }
+        entry.pending.active = active;
+        entry.pending.minimized = minimized;
     }
 }
 
@@ -288,7 +607,7 @@ unsafe extern "C" fn closed(data: Data, handle: Handle) {
 
 unsafe extern "C" fn output(_: Data, _: Handle, _: *mut c_void) {}
 
-static LISTENER: Listener = Listener {
+static HANDLE_LISTENER: HandleListener = HandleListener {
     title,
     app_id,
     output_enter: output,

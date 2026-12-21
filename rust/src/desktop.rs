@@ -1,18 +1,14 @@
 //! Desktop entries and the pin file shared by the launcher and dock.
 
+use crate::ui;
 use gtk::{
     gio,
     glib::{self, translate::*},
     prelude::*,
 };
-use std::{cell::Cell, ffi::c_char, ptr, rc::Rc, time::Duration};
+use std::{cell::Cell, ffi::c_char, fs, rc::Rc, time::Duration};
 
 unsafe extern "C" {
-    fn plume_read_pins() -> *mut glib::ffi::GPtrArray;
-    fn plume_toggle_pin(
-        id: *const c_char,
-        error: *mut *mut glib::ffi::GError,
-    ) -> glib::ffi::gboolean;
     // GDesktopAppInfo is a Unix-specific implementation of GAppInfo. The
     // cross-platform gio bindings don't expose its constructor or keywords.
     fn g_desktop_app_info_new(id: *const c_char) -> *mut gio::ffi::GAppInfo;
@@ -86,9 +82,22 @@ pub fn app_runs_in_terminal(app: &gio::AppInfo) -> bool {
 }
 
 pub fn read_pins() -> Vec<String> {
-    // SAFETY: copy the strings before unref. The array's destroy function
-    // already frees its elements, so only transfer the container.
-    unsafe { FromGlibPtrContainer::from_glib_container(plume_read_pins()) }
+    let path = glib::user_config_dir().join("plume/pinned");
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for line in content.split('\n') {
+        let id = line.trim();
+        if !id.is_empty()
+            && !id.contains('/')
+            && id.ends_with(".desktop")
+            && !ids.iter().any(|existing| existing == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
 }
 
 pub fn toggle_pin(id: &str) -> Result<(), glib::Error> {
@@ -98,15 +107,20 @@ pub fn toggle_pin(id: &str) -> Result<(), glib::Error> {
             "Неверный идентификатор приложения",
         ));
     }
-    let mut error = ptr::null_mut();
-    // SAFETY: plume_toggle_pin borrows the id and sets an owned GError on failure.
-    unsafe {
-        if from_glib(plume_toggle_pin(id.to_glib_none().0, &mut error)) {
-            Ok(())
-        } else {
-            Err(from_glib_full(error))
-        }
+    let mut ids = read_pins();
+    if let Some(pos) = ids.iter().position(|existing| existing == id) {
+        ids.remove(pos);
+    } else {
+        ids.push(id.to_owned());
     }
+    let mut text = String::new();
+    for item in &ids {
+        text.push_str(item);
+        text.push('\n');
+    }
+    let dir = glib::user_config_dir().join("plume");
+    ui::ensure_dir_0700(&dir)?;
+    ui::atomic_write_0600(&dir.join("pinned"), text.as_bytes())
 }
 
 /// Watch the directory so an atomic rename over the file also updates the UI.
