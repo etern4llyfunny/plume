@@ -56,6 +56,9 @@ jobs:
           cp plume.files.tar.gz plume.files
           ls -la /tmp/plume-repo
 
+      - name: Allow git in workspace for gh
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Publish pacman-rust rolling release
         env:
           GH_TOKEN: ${{ github.token }}
