@@ -102,6 +102,7 @@ pub const DEFAULT_APPS: &[DefaultAppGroup] = &[
 pub const WALLPAPER_FILES: &[&str] = &[
     "flight-dark.png",
     "flight-light.png",
+    "flight-emerald.png",
     "wallpaper.png",
     "wallpaper-light.png",
 ];
@@ -109,6 +110,7 @@ pub const WALLPAPER_FILES: &[&str] = &[
 pub const WALLPAPER_TITLES: &[&str] = &[
     "Перо · ночь",
     "Перо · день",
+    "Перо · изумруд",
     "Классика · ночь",
     "Классика · день",
 ];

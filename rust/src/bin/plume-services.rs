@@ -2,7 +2,10 @@
 
 use plume::{
     json::{self, Value},
-    runtime::{preferences, receive_message, request, runtime_dir, send_message, wayfire_socket},
+    runtime::{
+        preferences, receive_message, request, runtime_dir, send_message, stop_gammastep,
+        wayfire_socket,
+    },
 };
 use std::{
     collections::HashMap,
@@ -195,6 +198,7 @@ fn stop_all(mut processes: Vec<Child>) {
 
 struct Session {
     components: HashMap<String, Component>,
+    color_proc: Option<Child>,
     tasks: Vec<Child>,
     started: bool,
     stopping: bool,
@@ -208,6 +212,7 @@ impl Session {
     fn new() -> Self {
         Self {
             components: HashMap::new(),
+            color_proc: None,
             tasks: Vec::new(),
             started: false,
             stopping: false,
@@ -215,6 +220,37 @@ impl Session {
             retry_watch: Instant::now(),
             refresh_at: None,
             panel_at: None,
+        }
+    }
+
+    fn apply_color(&mut self) {
+        if let Some(proc) = self.color_proc.take() {
+            stop_all(vec![proc]);
+        }
+        stop_gammastep();
+        let color = preferences("color.ini");
+        if color.get("warm").map(String::as_str) != Some("true") {
+            return;
+        }
+        let Some(temp) = color
+            .get("temperature")
+            .filter(|t| {
+                !t.is_empty()
+                    && t.bytes().all(|b| b.is_ascii_digit())
+                    && t.parse::<u32>().is_ok_and(|v| (2500..=6500).contains(&v))
+            })
+        else {
+            return;
+        };
+        if !which_exists("gammastep") {
+            return;
+        }
+        match Command::new("gammastep")
+            .args(["-P", "-O", temp])
+            .spawn()
+        {
+            Ok(child) => self.color_proc = Some(child),
+            Err(err) => log(&format!("gammastep: {err}")),
         }
     }
 
@@ -347,14 +383,7 @@ impl Session {
             {
                 self.once(&["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1"]);
             }
-            let color = preferences("color.ini");
-            if color.get("warm").map(String::as_str) == Some("true")
-                && let Some(temp) = color.get("temperature")
-                && !temp.is_empty()
-                && temp.bytes().all(|b| b.is_ascii_digit())
-            {
-                self.once(&["gammastep", "-P", "-O", temp]);
-            }
+            self.apply_color();
         }
     }
 
@@ -438,6 +467,7 @@ impl Session {
                 }
                 "idle" => self.replace("idle", idle_command()),
                 "clipboard" => self.clipboard(),
+                "color" => self.apply_color(),
                 "keyboard" => {
                     if let Some(c) = self.components.get_mut("waybar") {
                         c.notify(rtmin + 9);
@@ -496,6 +526,11 @@ impl Session {
             let now = Instant::now();
             self.tasks
                 .retain_mut(|t| t.try_wait().ok().flatten().is_none());
+            if let Some(proc) = self.color_proc.as_mut()
+                && proc.try_wait().ok().flatten().is_some()
+            {
+                self.color_proc = None;
+            }
             for comp in self.components.values_mut() {
                 comp.check(now);
             }
@@ -555,6 +590,9 @@ impl Session {
             .into_values()
             .filter_map(|c| c.process)
             .collect();
+        if let Some(proc) = self.color_proc.take() {
+            children.push(proc);
+        }
         children.append(&mut self.tasks);
         stop_all(children);
         stop_all(vec![wm]);

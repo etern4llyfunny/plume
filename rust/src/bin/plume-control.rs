@@ -152,6 +152,7 @@ impl Tile {
                 self.error.set_visible(true);
                 return;
             }
+            let _ = plume::sync_wallpaper_for_mode(active);
         }
         self.button.set_sensitive(false);
         let wifi_argv;

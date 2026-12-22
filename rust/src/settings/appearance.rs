@@ -89,7 +89,8 @@ pub fn update_wall_preview(app: &SettingsApp) {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && Path::new(s).is_file());
     let light = app.mode.borrow().as_str() == "light";
-    let automatic = plume::default_wallpaper(light);
+    let accent = app.accent.borrow().clone();
+    let automatic = plume::default_wallpaper_for(light, &accent);
     let (path, mut title) = match custom {
         Some(ref custom_path) => {
             let base = Path::new(custom_path)
@@ -265,7 +266,7 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                 app.mode.replace(BUILTIN_PROFILES[idx].mode.to_owned());
                 app.accent.replace(BUILTIN_PROFILES[idx].accent.to_owned());
                 save_and_apply_theme(&app);
-                update_wall_preview(&app);
+                apply_wallpaper(&app, None, false);
             }
         ));
         flow.append(&btn);
@@ -311,10 +312,7 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                     && !wall.is_empty()
                     && Path::new(&wall).is_file()
                 {
-                    let dark = plume::default_wallpaper(false);
-                    let light = plume::default_wallpaper(true);
-                    let is_custom =
-                        wall != dark.to_string_lossy() && wall != light.to_string_lossy();
+                    let is_custom = !plume::is_builtin_flight_wallpaper(&wall);
                     apply_wallpaper(&app, Some(&wall), is_custom);
                 } else {
                     apply_wallpaper(&app, None, false);
@@ -386,7 +384,8 @@ fn populate_wallpapers(button: &gtk::MenuButton, app: &Rc<SettingsApp>) {
             }
         }
     ));
-    grid.attach(&reset, 0, 2, 2, 1);
+    let reset_row = (WALLPAPER_FILES.len() as i32 + 1) / 2;
+    grid.attach(&reset, 0, reset_row, 2, 1);
     popover.set_child(Some(&grid));
     button.set_popover(Some(&popover));
 }
@@ -537,7 +536,11 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         move |btn| {
             if btn.is_active() && app.mode.borrow().as_str() != "dark" {
                 app.mode.replace("dark".to_owned());
-                save_and_apply_theme(&app);
+                if save_and_apply_theme(&app)
+                    && let Err(err) = plume::sync_wallpaper_for_mode(false)
+                {
+                    show_error(&app, err.message());
+                }
                 update_wall_preview(&app);
             }
         }
@@ -548,7 +551,11 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         move |btn| {
             if btn.is_active() && app.mode.borrow().as_str() != "light" {
                 app.mode.replace("light".to_owned());
-                save_and_apply_theme(&app);
+                if save_and_apply_theme(&app)
+                    && let Err(err) = plume::sync_wallpaper_for_mode(true)
+                {
+                    show_error(&app, err.message());
+                }
                 update_wall_preview(&app);
             }
         }

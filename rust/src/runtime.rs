@@ -9,12 +9,13 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         net::{UnixDatagram, UnixStream},
     },
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn config_dir() -> PathBuf {
@@ -228,6 +229,10 @@ impl IniDoc {
 
     pub fn remove_section(&mut self, name: &str) {
         self.sections.retain(|(s, _)| s != name);
+    }
+
+    pub fn remove_sections_with_prefix(&mut self, prefix: &str) {
+        self.sections.retain(|(s, _)| !s.starts_with(prefix));
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
@@ -445,6 +450,222 @@ fn set_appearance(config: &mut IniDoc, palette: &HashMap<String, String>) {
     }
 }
 
+fn format_output_scale(scale: f64) -> String {
+    let rounded = (scale * 10000.0).round() / 10000.0;
+    let s = format!("{rounded}");
+    if s.contains('.') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn parse_randr_outputs(raw: &str) -> Option<Vec<(String, Vec<(String, String)>)>> {
+    const TRANSFORMS: &[&str] = &[
+        "normal",
+        "90",
+        "180",
+        "270",
+        "flipped",
+        "flipped-90",
+        "flipped-180",
+        "flipped-270",
+    ];
+    let parsed = json::parse(raw).ok()?;
+    let list = parsed.as_array()?;
+    let mut out = Vec::new();
+    for item in list {
+        let name = item.get("name").and_then(Value::as_str)?;
+        if name.is_empty() || name.contains(['\r', '\n', '[', ']']) {
+            continue;
+        }
+        let section = format!("output:{name}");
+        let enabled = item
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled {
+            out.push((section, vec![("mode".to_owned(), "off".to_owned())]));
+            continue;
+        }
+        let mut entries = Vec::new();
+        if let Some(modes) = item.get("modes").and_then(Value::as_array)
+            && let Some(cur) = modes
+                .iter()
+                .find(|m| m.get("current").and_then(Value::as_bool) == Some(true))
+            && let (Some(w), Some(h)) = (
+                cur.get("width").and_then(Value::as_f64),
+                cur.get("height").and_then(Value::as_f64),
+            )
+            && w > 0.0
+            && h > 0.0
+        {
+            let refresh = cur.get("refresh").and_then(Value::as_f64).unwrap_or(0.0);
+            let mhz = (refresh * 1000.0).round() as i64;
+            let mode = if mhz > 0 {
+                format!("{}x{}@{mhz}", w.round() as i64, h.round() as i64)
+            } else {
+                format!("{}x{}", w.round() as i64, h.round() as i64)
+            };
+            entries.push(("mode".to_owned(), mode));
+        }
+        if let Some(pos) = item.get("position")
+            && let (Some(x), Some(y)) = (
+                pos.get("x").and_then(Value::as_i64),
+                pos.get("y").and_then(Value::as_i64),
+            )
+        {
+            entries.push(("position".to_owned(), format!("{x},{y}")));
+        }
+        if let Some(scale) = item
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite() && *s > 0.0)
+        {
+            entries.push(("scale".to_owned(), format_output_scale(scale)));
+        }
+        if let Some(transform) = item
+            .get("transform")
+            .and_then(Value::as_str)
+            .filter(|t| TRANSFORMS.contains(t))
+        {
+            entries.push(("transform".to_owned(), transform.to_owned()));
+        }
+        if let Some(vrr) = item.get("adaptive_sync").and_then(Value::as_bool) {
+            entries.push(("vrr".to_owned(), if vrr { "true" } else { "false" }.to_owned()));
+        }
+        if !entries.is_empty() {
+            out.push((section, entries));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn read_randr_json() -> Option<String> {
+    let mut child = Command::new("wlr-randr")
+        .arg("--json")
+        .env("LC_ALL", "C")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait().ok()? {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Preserve live monitor settings when rewriting `wayfire.ini`, because
+/// Wayfire re-applies `[output:*]` defaults on every config reload.
+fn sync_outputs_from_randr(config: &mut IniDoc) {
+    let has_session = env::var("WAYFIRE_SOCKET").is_ok_and(|s| !s.is_empty())
+        && env::var("WAYLAND_DISPLAY").is_ok_and(|s| !s.is_empty());
+    if !has_session {
+        return;
+    }
+    let Some(raw) = read_randr_json() else {
+        return;
+    };
+    let Some(outputs) = parse_randr_outputs(&raw) else {
+        return;
+    };
+    config.remove_sections_with_prefix("output:");
+    for (section, entries) in outputs {
+        for (key, value) in entries {
+            config.set(&section, &key, value);
+        }
+    }
+}
+
+fn proc_is_alive_gammastep(pid: u32, uid: u32) -> bool {
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    if fs::metadata(&dir).ok().is_none_or(|m| m.uid() != uid) {
+        return false;
+    }
+    let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+        return false;
+    };
+    if comm.trim() != "gammastep" {
+        return false;
+    }
+    if let Ok(stat) = fs::read_to_string(dir.join("stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+        && rest.trim_start().starts_with('Z')
+    {
+        return false;
+    }
+    true
+}
+
+/// Stop all running `gammastep` processes owned by the current user.
+/// On Wayland, both `gammastep -P -O <temp>` and `gammastep -x` stay resident;
+/// terminating the client lets the compositor release `zwlr_gamma_control_v1`
+/// and restore the neutral 6500K gamma ramp.
+pub fn stop_gammastep() {
+    let my_uid = rustix::process::getuid().as_raw();
+    let self_pid = std::process::id();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = text.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid || !proc_is_alive_gammastep(pid, my_uid) {
+            continue;
+        }
+        if let Some(rpid) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(rpid, rustix::process::Signal::TERM);
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        pids.retain(|&pid| proc_is_alive_gammastep(pid, my_uid));
+        if pids.is_empty() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    for &pid in &pids {
+        if let Some(rpid) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(rpid, rustix::process::Signal::KILL);
+        }
+    }
+    let kill_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < kill_deadline {
+        pids.retain(|&pid| proc_is_alive_gammastep(pid, my_uid));
+        if pids.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn configure_wayfire(
     rt: &Path,
     appearance: Option<&HashMap<String, String>>,
@@ -489,6 +710,10 @@ pub fn configure_wayfire(
 
     if let Some(palette) = appearance {
         set_appearance(&mut config, palette);
+    }
+
+    if !initial {
+        sync_outputs_from_randr(&mut config);
     }
 
     let _ = write_changed(&path, &config.serialize())?;
@@ -538,5 +763,31 @@ mod tests {
 
         let huge = (1u32 << 31).to_le_bytes();
         assert!(receive_message(&mut Cursor::new(huge)).is_err());
+    }
+
+    #[test]
+    fn parse_randr_outputs_maps_active_and_disabled_outputs() {
+        let sample = r#"[
+          {"name":"DP-1","enabled":true,"scale":1.5,"position":{"x":0,"y":0},
+           "transform":"90","adaptive_sync":true,
+           "modes":[{"width":2560,"height":1440,"refresh":143.998,"current":true},
+                    {"width":1920,"height":1080,"refresh":60.0,"current":false}]},
+          {"name":"HDMI-A-1","enabled":false,"scale":1.0,"position":{"x":0,"y":0},
+           "transform":"normal","modes":[]}
+        ]"#;
+        let parsed = parse_randr_outputs(sample).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "output:DP-1");
+        assert!(parsed[0].1.contains(&("mode".into(), "2560x1440@143998".into())));
+        assert!(parsed[0].1.contains(&("position".into(), "0,0".into())));
+        assert!(parsed[0].1.contains(&("scale".into(), "1.5".into())));
+        assert!(parsed[0].1.contains(&("transform".into(), "90".into())));
+        assert!(parsed[0].1.contains(&("vrr".into(), "true".into())));
+        assert_eq!(parsed[1], ("output:HDMI-A-1".into(), vec![("mode".into(), "off".into())]));
+
+        let mut doc = IniDoc::parse("[core]\nvwidth = 5\n\n[output:OLD]\nmode = off\n");
+        doc.remove_sections_with_prefix("output:");
+        assert!(doc.has_section("core"));
+        assert!(!doc.has_section("output:OLD"));
     }
 }

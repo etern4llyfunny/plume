@@ -54,15 +54,17 @@ fn main() -> ExitCode {
         .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
         .unwrap_or_default();
     if wall.is_empty() || !PathBuf::from(&wall).is_file() {
-        wall = root
-            .join("assets")
-            .join(if mode == "light" {
-                "flight-light.png"
-            } else {
-                "flight-dark.png"
-            })
-            .to_string_lossy()
-            .into_owned();
+        let assets = root.join("assets");
+        let chosen = if mode == "light" {
+            assets.join("flight-light.png")
+        } else if accent.eq_ignore_ascii_case("22b573")
+            && assets.join("flight-emerald.png").is_file()
+        {
+            assets.join("flight-emerald.png")
+        } else {
+            assets.join("flight-dark.png")
+        };
+        wall = chosen.to_string_lossy().into_owned();
     }
 
     let (bg, inside, inside_clear, inside_wrong, text, layout_bg, layout_border) = if mode == "light" {

@@ -200,8 +200,28 @@ pub fn default_wallpaper(light: bool) -> PathBuf {
     ui::default_wallpaper(light)
 }
 
+pub fn default_wallpaper_for(light: bool, accent: &str) -> PathBuf {
+    ui::default_wallpaper_for(light, accent)
+}
+
+pub fn theme_wallpaper() -> PathBuf {
+    ui::theme_wallpaper()
+}
+
+pub fn is_builtin_flight_wallpaper(path: &str) -> bool {
+    ui::is_builtin_flight_wallpaper(path)
+}
+
+pub fn sync_wallpaper_for_mode(light: bool) -> Result<(), glib::Error> {
+    ui::sync_wallpaper_for_mode(light)
+}
+
 pub fn set_wallpaper(path: &str) -> Result<(), glib::Error> {
     ui::set_wallpaper(path)
+}
+
+pub fn stop_gammastep() {
+    runtime::stop_gammastep();
 }
 
 pub fn start(program: &CStr, arg: Option<&CStr>) -> bool {

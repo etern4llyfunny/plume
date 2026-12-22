@@ -179,27 +179,84 @@ pub fn ui_font() -> String {
     fonts.into_iter().next().unwrap_or_else(|| "Sans".to_owned())
 }
 
+const EMERALD_ACCENT: &str = "#22b573";
+
+pub fn default_wallpaper_for(light: bool, accent: &str) -> PathBuf {
+    let assets = root_dir().join("assets");
+    if light {
+        return assets.join("flight-light.png");
+    }
+    if accent.eq_ignore_ascii_case(EMERALD_ACCENT) {
+        let emerald = assets.join("flight-emerald.png");
+        if emerald.is_file() {
+            return emerald;
+        }
+    }
+    assets.join("flight-dark.png")
+}
+
 pub fn default_wallpaper(light: bool) -> PathBuf {
-    root_dir()
-        .join("assets")
-        .join(if light {
-            "flight-light.png"
-        } else {
-            "flight-dark.png"
-        })
+    let t = theme();
+    if light {
+        default_wallpaper_for(true, &t.accent)
+    } else {
+        default_wallpaper_for(false, &t.accent)
+    }
+}
+
+pub fn theme_wallpaper() -> PathBuf {
+    let t = theme();
+    default_wallpaper_for(t.light, &t.accent)
+}
+
+pub fn is_builtin_flight_wallpaper(path: &str) -> bool {
+    let assets = root_dir().join("assets");
+    ["flight-dark.png", "flight-light.png", "flight-emerald.png"]
+        .iter()
+        .any(|name| assets.join(name) == Path::new(path))
+}
+
+/// When switching between dark and light mode, update built-in wallpaper pairs
+/// while keeping user-selected custom files untouched.
+pub fn sync_wallpaper_for_mode(light: bool) -> Result<(), glib::Error> {
+    let pref = glib::user_config_dir().join("plume/wallpaper");
+    let chosen = fs::read_to_string(&pref)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    if is_builtin_flight_wallpaper(&chosen) {
+        return set_wallpaper("");
+    }
+    let assets = root_dir().join("assets");
+    let classic_dark = assets.join("wallpaper.png");
+    let classic_light = assets.join("wallpaper-light.png");
+    let chosen_path = Path::new(&chosen);
+    if chosen_path == classic_dark || chosen_path == classic_light {
+        let target = if light { classic_light } else { classic_dark };
+        if target.is_file() {
+            return set_wallpaper(&target.to_string_lossy());
+        }
+        return set_wallpaper("");
+    }
+    Ok(())
 }
 
 pub fn set_wallpaper(path: &str) -> Result<(), glib::Error> {
-    let p = Path::new(path);
-    if !p.is_absolute()
-        || path.contains('\n')
-        || !p.is_file()
-        || gdk_pixbuf::Pixbuf::file_info(p).is_none()
-    {
-        return Err(glib::Error::new(
-            gio::IOErrorEnum::InvalidData,
-            "Не удалось прочитать изображение для фона",
-        ));
+    if !path.is_empty() {
+        let p = Path::new(path);
+        if !p.is_absolute()
+            || path.contains('\n')
+            || !p.is_file()
+            || gdk_pixbuf::Pixbuf::file_info(p).is_none()
+        {
+            return Err(glib::Error::new(
+                gio::IOErrorEnum::InvalidData,
+                "Не удалось прочитать изображение для фона",
+            ));
+        }
     }
     let dir = glib::user_config_dir().join("plume");
     ensure_dir_0700(&dir)?;

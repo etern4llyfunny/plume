@@ -2329,7 +2329,7 @@ impl Desktop {
                 }
                 Err(error) => {
                     eprintln!("Обои: {error}");
-                    desktop.load_background(plume::default_wallpaper(plume::is_light_theme()));
+                    desktop.load_background(plume::theme_wallpaper());
                 }
             }
         });
@@ -2343,7 +2343,7 @@ impl Desktop {
             .filter(|text| !text.is_empty())
             .map(PathBuf::from)
             .filter(|path| Path::is_file(path));
-        let path = chosen.unwrap_or_else(|| plume::default_wallpaper(plume::is_light_theme()));
+        let path = chosen.unwrap_or_else(plume::theme_wallpaper);
         self.load_background(path);
     }
 

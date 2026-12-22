@@ -297,6 +297,7 @@ pub struct SettingsApp {
     pub color_temperature_scale: RefCell<Option<gtk::Scale>>,
     pub color_status_label: RefCell<Option<gtk::Label>>,
     pub color_loading: Cell<bool>,
+    pub color_timeout: Cell<Option<glib::SourceId>>,
 
     // Принтеры
     pub printers_list: RefCell<Option<gtk::Box>>,
@@ -418,6 +419,7 @@ impl SettingsApp {
             color_temperature_scale: RefCell::new(None),
             color_status_label: RefCell::new(None),
             color_loading: Cell::new(false),
+            color_timeout: Cell::new(None),
             printers_list: RefCell::new(None),
             printers_status_label: RefCell::new(None),
             printers_enable_button: RefCell::new(None),
@@ -679,12 +681,16 @@ impl SettingsApp {
                 return;
             };
             let was_light = state.mode.borrow().as_str() == "light";
+            let was_accent = state.accent.borrow().clone();
             let (mode, accent) = load_theme_state();
             let now_light = mode == "light";
+            let now_accent = accent.clone();
             state.mode.replace(mode);
             state.accent.replace(accent);
             appearance::apply_window_css(&state);
-            if state.wall_pic.borrow().is_some() && was_light != now_light {
+            if state.wall_pic.borrow().is_some()
+                && (was_light != now_light || !was_accent.eq_ignore_ascii_case(&now_accent))
+            {
                 appearance::update_wall_preview(&state);
             }
         });

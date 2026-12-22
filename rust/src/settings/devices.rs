@@ -207,23 +207,20 @@ fn save_and_apply_color(app: &SettingsApp) {
     let Some(status) = app.color_status_label.borrow().clone() else {
         return;
     };
+    plume::stop_gammastep();
+    if !enabled {
+        status.set_text("Стандартная цветовая температура восстановлена");
+        return;
+    }
     let Some(program) = find_program("gammastep") else {
         status.set_text("Для применения требуется пакет gammastep");
         return;
     };
     let prog = program.to_string_lossy().into_owned();
     let temp = temperature.to_string();
-    let started = if enabled {
-        run_command_background(&[&prog, "-P", "-O", &temp])
-    } else {
-        run_command_background(&[&prog, "-x"])
-    };
+    let started = run_command_background(&[&prog, "-P", "-O", &temp]);
     status.set_text(if started {
-        if enabled {
-            "Тёплые цвета применены"
-        } else {
-            "Стандартная цветовая температура восстановлена"
-        }
+        "Тёплые цвета применены"
     } else {
         "Не удалось применить цветовую температуру"
     });
@@ -285,6 +282,9 @@ pub fn build_color_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         app,
         move |_| {
             if !app.color_loading.get() {
+                if let Some(id) = app.color_timeout.take() {
+                    id.remove();
+                }
                 save_and_apply_color(&app);
             }
         }
@@ -294,7 +294,20 @@ pub fn build_color_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         app,
         move |_| {
             if !app.color_loading.get() {
-                save_and_apply_color(&app);
+                if let Some(id) = app.color_timeout.take() {
+                    id.remove();
+                }
+                let app_weak = Rc::downgrade(&app);
+                let id = glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(150),
+                    move || {
+                        if let Some(app) = app_weak.upgrade() {
+                            app.color_timeout.take();
+                            save_and_apply_color(&app);
+                        }
+                    },
+                );
+                app.color_timeout.set(Some(id));
             }
         }
     ));
