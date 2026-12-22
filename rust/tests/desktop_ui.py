@@ -204,6 +204,226 @@ class Desktop(nested.NestedSession):
             nested.call("wayfire/destroy-headless-output", {"output": name})
 
 
+class DesktopMultiMonitor(nested.NestedSession):
+    def setUp(self):
+        self.enable_input()
+        desktop = self.window()
+        self.assertEqual(desktop["layer"], "background")
+        self.desktop_pid = desktop["pid"]
+        self.prefs = self.home / ".config/plume"
+
+    def window(self, app=APP, **state):
+        item = nested.wait_for(lambda: view(app, **state), f"{app} {state}")
+        if app in (APP, "org.plume.Desktop"):
+            self.assertEqual(Path(f"/proc/{item['pid']}/exe").resolve(),
+                             (nested.ROOT / APP).resolve())
+        return item
+
+    def test_desktop_multimonitor_marquee_and_drag(self):
+        ini = self.prefs / "desktop.ini"
+        pos_file = self.prefs / "desktop-positions.ini"
+        wall_pref = self.prefs / "wallpaper"
+        desktop_dir = self.home / "Desktop"
+        desktop_dir.mkdir(exist_ok=True)
+        bg = self.home / "dark.png"
+        bg.write_bytes(solid_png((20, 24, 34)))
+        wall_pref.write_text(f"{bg}\n")
+        left_file = desktop_dir / "left.txt"
+        right_file = desktop_dir / "right.txt"
+        left_file.write_text("left\n")
+        right_file.write_text("right\n")
+
+        self.addCleanup(lambda: ini.exists() and ini.unlink())
+        self.addCleanup(lambda: pos_file.exists() and pos_file.unlink())
+        self.addCleanup(lambda: wall_pref.exists() and wall_pref.unlink())
+        self.addCleanup(lambda: left_file.exists() and left_file.unlink())
+        self.addCleanup(lambda: right_file.exists() and right_file.unlink())
+
+        extra = nested.call("wayfire/create-headless-output", {"width": 640, "height": 480})["output"]
+        extra_name = extra["name"]
+        try:
+            nested.wait_for(
+                lambda: len([item for item in nested.call("window-rules/list-views")
+                             if item.get("mapped") and item["app-id"] == APP
+                             and item["pid"] == self.desktop_pid]) >= 2,
+                "background window on secondary output",
+            )
+            outputs = {o["name"]: o["geometry"] for o in nested.call("window-rules/list-outputs")}
+            primary_name = next(name for name in outputs if name != extra_name)
+            g1 = outputs[primary_name]
+            g2 = outputs[extra_name]
+            seam_x = int(g2["x"])
+
+            # Place icons on both sides near the monitor seam by dragging them from their initial slots.
+            left_cols = max(1, (int(g1["width"]) - 24) // 112)
+            left_col = max(2, left_cols - 1)
+            ini.write_text("[Desktop]\nshow_icons=true\n")
+            time.sleep(0.5)
+
+            def grab(x, y, w, h):
+                return subprocess.check_output(
+                    ["grim", "-t", "ppm", "-g", f"{int(x)},{int(y)} {int(w)}x{int(h)}", "-"],
+                    env=self.env,
+                    timeout=3,
+                )
+
+            def drag_steps(x0, y0, x1, y1, steps=6):
+                self.assertEqual(nested.call("stipc/move_cursor", {"x": x0, "y": y0}), {"result": "ok"})
+                self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "press"}), {"result": "ok"})
+                for step in range(1, steps + 1):
+                    self.assertEqual(
+                        nested.call("stipc/move_cursor", {
+                            "x": x0 + (x1 - x0) * step / steps,
+                            "y": y0 + (y1 - y0) * step / steps,
+                        }),
+                        {"result": "ok"},
+                    )
+                    time.sleep(0.05)
+
+            # Moving the first file out of (0, 2) lets the remaining unplaced file occupy (0, 2).
+            slot2_x = g1["x"] + 12 + 52
+            slot2_y = g1["y"] + 52 + 2 * 104 + 48
+            seam_left_icon_x = g1["x"] + 12 + left_col * 112 + 52
+            seam_left_icon_y = g1["y"] + 52 + 1 * 104 + 48
+            seam_right_icon_x = g2["x"] + 12 + 0 * 112 + 52
+            seam_right_icon_y = g2["y"] + 52 + 1 * 104 + 48
+
+            drag_steps(slot2_x, slot2_y, seam_left_icon_x, seam_left_icon_y, steps=6)
+            self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            nested.wait_for(
+                lambda: pos_file.exists() and f"={left_col},1@{primary_name}" in pos_file.read_text(),
+                "first test file dragged near seam on primary output",
+            )
+            time.sleep(0.25)
+            drag_steps(slot2_x, slot2_y, seam_right_icon_x, seam_right_icon_y, steps=6)
+            self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            nested.wait_for(
+                lambda: f"=0,1@{extra_name}" in pos_file.read_text(),
+                "second test file dragged near seam on secondary output",
+            )
+            time.sleep(0.25)
+
+            # 1. Cross-monitor marquee: starts on output 1 empty area, drags across seam into output 2.
+            left_band_before = grab(seam_x - 165, g1["y"] + 100, 155, 220)
+            right_band_before = grab(seam_x + 10, g2["y"] + 100, 150, 220)
+            start_x = seam_x - 170
+            start_y = g1["y"] + 120
+            end_x = seam_x + 150
+            end_y = g2["y"] + 290
+            drag_steps(start_x, start_y, end_x, end_y)
+            try:
+                nested.wait_for(
+                    lambda: grab(seam_x - 165, g1["y"] + 100, 155, 220) != left_band_before
+                    and grab(seam_x + 10, g2["y"] + 100, 150, 220) != right_band_before,
+                    "marquee rendered simultaneously on both monitors",
+                )
+            finally:
+                self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            time.sleep(0.2)
+
+            # Both icons enclosed by the cross-monitor marquee should be trashed together via Delete.
+            self.key("DELETE")
+            nested.wait_for(
+                lambda: not left_file.exists() and not right_file.exists(),
+                "cross-monitor marquee selected and deleted icons on both monitors",
+            )
+
+            # Ctrl+Z restores both files to their respective monitors.
+            self.key("LEFTCTRL", "Z")
+            nested.wait_for(
+                lambda: left_file.exists() and right_file.exists()
+                and f"={left_col},1@{primary_name}" in pos_file.read_text()
+                and f"=0,1@{extra_name}" in pos_file.read_text(),
+                "Ctrl+Z restored trashed files to both monitors",
+            )
+            time.sleep(0.25)
+
+            # 2. Drag builtin:home from output 1 across the seam onto output 2.
+            home_x = g1["x"] + 12 + 52
+            home_y = g1["y"] + 52 + 48
+            seam_left_before = grab(seam_x - 45, g1["y"] + 90, 40, 110)
+            seam_right_before = grab(seam_x + 5, g2["y"] + 90, 40, 110)
+            # Pause midway across the seam and verify the icon preview spans both monitors.
+            drag_steps(home_x, home_y, seam_x, g1["y"] + 145, steps=6)
+            try:
+                nested.wait_for(
+                    lambda: grab(seam_x - 45, g1["y"] + 90, 40, 110) != seam_left_before
+                    and grab(seam_x + 5, g2["y"] + 90, 40, 110) != seam_right_before,
+                    "dragged icon visible on both monitors across the seam",
+                )
+                target_x = g2["x"] + 12 + 1 * 112 + 52
+                target_y = g2["y"] + 52 + 1 * 104 + 48
+                for step in range(1, 5):
+                    self.assertEqual(
+                        nested.call("stipc/move_cursor", {
+                            "x": seam_x + (target_x - seam_x) * step / 4,
+                            "y": (g1["y"] + 145) + (target_y - (g1["y"] + 145)) * step / 4,
+                        }),
+                        {"result": "ok"},
+                    )
+                    time.sleep(0.05)
+            finally:
+                self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            nested.wait_for(
+                lambda: pos_file.exists() and f"builtin:home=1,1@{extra_name}" in pos_file.read_text(),
+                "home icon moved and saved on secondary output",
+            )
+
+            # Ctrl+Z reverts home icon back to output 1.
+            self.key("LEFTCTRL", "Z")
+            nested.wait_for(
+                lambda: pos_file.exists() and f"builtin:home=0,0@{primary_name}" in pos_file.read_text(),
+                "Ctrl+Z reverted cross-monitor icon move back to primary output",
+            )
+            time.sleep(0.2)
+
+            # Drag home icon to output 2 again, then back from output 2 to output 1 (2, 1).
+            drag_steps(home_x, home_y, target_x, target_y, steps=6)
+            self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            nested.wait_for(
+                lambda: f"builtin:home=1,1@{extra_name}" in pos_file.read_text(),
+                "home icon moved to secondary output again",
+            )
+            time.sleep(0.2)
+            back_x = g1["x"] + 12 + 2 * 112 + 52
+            back_y = g1["y"] + 52 + 1 * 104 + 48
+            drag_steps(target_x, target_y, back_x, back_y, steps=6)
+            self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            nested.wait_for(
+                lambda: f"builtin:home=2,1@{primary_name}" in pos_file.read_text(),
+                "home icon dragged back from secondary to primary output",
+            )
+            time.sleep(0.2)
+
+            # 3. Reverse layout: place secondary output to the LEFT of primary (negative local x/dx).
+            subprocess.run(
+                ["wlr-randr", "--output", extra_name, "--pos", "0,0", "--output", primary_name, "--pos", "640,0"],
+                env=self.env,
+                check=True,
+            )
+            nested.wait_for(
+                lambda: next(o["geometry"]["x"] for o in nested.call("window-rules/list-outputs") if o["name"] == primary_name) == 640,
+                "primary moved right of secondary output",
+            )
+            time.sleep(0.4)
+            rev_home_x = 640 + 12 + 2 * 112 + 52
+            rev_home_y = 52 + 1 * 104 + 48
+            rev_target_x = 12 + 1 * 112 + 52
+            rev_target_y = 52 + 0 * 104 + 48
+            drag_steps(rev_home_x, rev_home_y, rev_target_x, rev_target_y, steps=6)
+            self.assertEqual(nested.call("stipc/feed_button", {"combo": "BTN_LEFT", "mode": "release"}), {"result": "ok"})
+            nested.wait_for(
+                lambda: f"builtin:home=1,0@{extra_name}" in pos_file.read_text(),
+                "home icon moved left onto secondary output",
+            )
+        finally:
+            nested.call("wayfire/destroy-headless-output", {"output": extra_name})
+
+        # Disconnecting the secondary output must preserve its saved position entry.
+        time.sleep(0.3)
+        self.assertIn(f"builtin:home=1,0@{extra_name}", pos_file.read_text())
+
+
 class DesktopManagement(nested.NestedSession):
     @classmethod
     def setUpClass(cls):

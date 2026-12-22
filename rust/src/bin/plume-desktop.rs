@@ -308,11 +308,147 @@ fn snapshot_trash_info_names() -> HashSet<OsString> {
         .collect()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct IconPlacement {
+    monitor: Option<String>,
+    cell: GridCell,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutputBounds {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl OutputBounds {
+    fn from_rect(geom: gdk::Rectangle, canvas_w: i32, canvas_h: i32) -> Self {
+        let w = if canvas_w > 0 {
+            canvas_w
+        } else {
+            geom.width()
+        };
+        let h = if canvas_h > 0 {
+            canvas_h
+        } else {
+            geom.height()
+        };
+        Self {
+            x: f64::from(geom.x()),
+            y: f64::from(geom.y()),
+            w: f64::from(w.max(0)),
+            h: f64::from(h.max(0)),
+        }
+    }
+
+    fn contains(self, gx: f64, gy: f64) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && gx >= self.x
+            && gx < self.x + self.w
+            && gy >= self.y
+            && gy < self.y + self.h
+    }
+
+    fn distance_sq(self, gx: f64, gy: f64) -> f64 {
+        let cx = gx.clamp(self.x, self.x + self.w);
+        let cy = gy.clamp(self.y, self.y + self.h);
+        let dx = gx - cx;
+        let dy = gy - cy;
+        dx * dx + dy * dy
+    }
+
+    fn intersects(self, rx: f64, ry: f64, rw: f64, rh: f64) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && rx < self.x + self.w
+            && rx + rw > self.x
+            && ry < self.y + self.h
+            && ry + rh > self.y
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClippedMarquee {
+    rect: SelectionRect,
+    clip_left: bool,
+    clip_right: bool,
+    clip_top: bool,
+    clip_bottom: bool,
+}
+
+fn clip_rect_to_output(global: SelectionRect, out: OutputBounds) -> Option<ClippedMarquee> {
+    if out.w <= 0.0 || out.h <= 0.0 || global.w <= 0.0 || global.h <= 0.0 {
+        return None;
+    }
+    let lx0 = global.x - out.x;
+    let ly0 = global.y - out.y;
+    let lx1 = lx0 + global.w;
+    let ly1 = ly0 + global.h;
+    if lx1 <= 0.0 || ly1 <= 0.0 || lx0 >= out.w || ly0 >= out.h {
+        return None;
+    }
+    let x0 = lx0.max(0.0);
+    let y0 = ly0.max(0.0);
+    let x1 = lx1.min(out.w);
+    let y1 = ly1.min(out.h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(ClippedMarquee {
+        rect: SelectionRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        },
+        clip_left: lx0 < 0.0,
+        clip_right: lx1 > out.w,
+        clip_top: ly0 < 0.0,
+        clip_bottom: ly1 > out.h,
+    })
+}
+
+fn choose_target_output_idx(bounds: &[OutputBounds], gx: f64, gy: f64) -> Option<usize> {
+    if bounds.is_empty() {
+        return None;
+    }
+    if let Some(idx) = bounds.iter().position(|b| b.contains(gx, gy)) {
+        return Some(idx);
+    }
+    bounds
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.w > 0.0 && b.h > 0.0)
+        .min_by(|(_, a), (_, b)| a.distance_sq(gx, gy).total_cmp(&b.distance_sq(gx, gy)))
+        .map(|(idx, _)| idx)
+        .or(Some(0))
+}
+
+fn resolve_output_idx(
+    outputs: &[(Option<String>, OutputBounds)],
+    placement: Option<&IconPlacement>,
+) -> usize {
+    if let Some(conn) = placement.and_then(|p| p.monitor.as_deref())
+        && let Some(idx) = outputs
+            .iter()
+            .position(|(c, _)| c.as_deref() == Some(conn))
+    {
+        return idx;
+    }
+    0
+}
+
+fn valid_monitor_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['\0', '\n', '\r', '='])
+}
+
 fn find_new_trash_item(
     before: &HashSet<OsString>,
     orig_path: &Path,
     key: String,
-    cell: Option<GridCell>,
+    placement: Option<IconPlacement>,
 ) -> Option<TrashedItem> {
     let base = trash_dir();
     let info_dir = base.join("info");
@@ -338,7 +474,7 @@ fn find_new_trash_item(
             trash_info: info_path,
             orig_path: orig_path.to_path_buf(),
             key,
-            cell,
+            placement,
         });
     }
     None
@@ -421,7 +557,7 @@ fn positions_path() -> PathBuf {
         .join("desktop-positions.ini")
 }
 
-fn parse_positions(text: &str) -> HashMap<String, GridCell> {
+fn parse_positions(text: &str) -> HashMap<String, IconPlacement> {
     let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -431,36 +567,63 @@ fn parse_positions(text: &str) -> HashMap<String, GridCell> {
         let Some((key, value)) = line.rsplit_once('=') else {
             continue;
         };
-        let Some((c, r)) = value.split_once(',') else {
+        let (coords, monitor) = match value.split_once('@') {
+            Some((coords, mon)) => {
+                let mon = mon.trim();
+                let monitor = valid_monitor_name(mon).then(|| mon.to_owned());
+                (coords, monitor)
+            }
+            None => (value, None),
+        };
+        let Some((c, r)) = coords.split_once(',') else {
             continue;
         };
         if let (Ok(col), Ok(row)) = (c.trim().parse::<i32>(), r.trim().parse::<i32>())
             && col >= 0
             && row >= 0
         {
-            map.insert(key.to_owned(), GridCell { col, row });
+            map.insert(
+                key.to_owned(),
+                IconPlacement {
+                    monitor,
+                    cell: GridCell { col, row },
+                },
+            );
         }
     }
     map
 }
 
-fn format_positions(map: &HashMap<String, GridCell>) -> String {
-    let mut entries: Vec<(&String, &GridCell)> = map.iter().collect();
+fn format_positions(map: &HashMap<String, IconPlacement>) -> String {
+    let mut entries: Vec<(&String, &IconPlacement)> = map.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut out = String::from("[Positions]\n");
-    for (key, cell) in entries {
-        out.push_str(&format!("{key}={},{}\n", cell.col, cell.row));
+    for (key, placement) in entries {
+        match &placement.monitor {
+            Some(conn) if valid_monitor_name(conn) => {
+                out.push_str(&format!(
+                    "{key}={},{}@{conn}\n",
+                    placement.cell.col, placement.cell.row
+                ));
+            }
+            _ => {
+                out.push_str(&format!(
+                    "{key}={},{}\n",
+                    placement.cell.col, placement.cell.row
+                ));
+            }
+        }
     }
     out
 }
 
-fn load_positions() -> HashMap<String, GridCell> {
+fn load_positions() -> HashMap<String, IconPlacement> {
     fs::read_to_string(positions_path())
         .map(|text| parse_positions(&text))
         .unwrap_or_default()
 }
 
-fn save_positions(map: &HashMap<String, GridCell>) {
+fn save_positions(map: &HashMap<String, IconPlacement>) {
     let path = positions_path();
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
@@ -531,13 +694,13 @@ struct TrashedItem {
     trash_info: PathBuf,
     orig_path: PathBuf,
     key: String,
-    cell: Option<GridCell>,
+    placement: Option<IconPlacement>,
 }
 
 enum UndoAction {
     MoveIcon {
         key: String,
-        from: GridCell,
+        from: IconPlacement,
     },
     RestoreDesktopEntry {
         path: PathBuf,
@@ -547,7 +710,7 @@ enum UndoAction {
         old_path: PathBuf,
         new_path: PathBuf,
         old_key: String,
-        old_cell: Option<GridCell>,
+        old_placement: Option<IconPlacement>,
     },
     RemoveCreated {
         items: Vec<(PathBuf, String)>,
@@ -564,6 +727,7 @@ enum UndoAction {
 struct IconEntry {
     key: String,
     name: String,
+    icon: gio::Icon,
     file: gio::File,
     directory: bool,
     builtin: bool,
@@ -571,6 +735,7 @@ struct IconEntry {
     symlink: bool,
     widget: gtk::Box,
     cell: GridCell,
+    monitor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -596,16 +761,22 @@ impl SelectionRect {
     }
 }
 
-enum DragState {
+enum GlobalDrag {
     Icon {
-        index: usize,
-        start_x: f64,
-        start_y: f64,
+        key: String,
+        name: String,
+        icon: gio::Icon,
+        source_monitor: Option<String>,
+        source_cell: GridCell,
+        origin_gx: f64,
+        origin_gy: f64,
+        pointer_offset_x: f64,
+        pointer_offset_y: f64,
         dragging: bool,
     },
     Marquee {
-        origin_x: f64,
-        origin_y: f64,
+        origin_gx: f64,
+        origin_gy: f64,
         active: bool,
     },
 }
@@ -635,17 +806,23 @@ struct Output {
     monitor: gdk::Monitor,
     picture: gtk::Picture,
     canvas: gtk::Fixed,
+    overlay_layer: gtk::Fixed,
     marquee: gtk::Box,
+    drag_preview: RefCell<Option<gtk::Box>>,
     popover: RefCell<Option<gtk::Popover>>,
-    menu_point: Cell<(f64, f64)>,
     items: RefCell<Vec<IconEntry>>,
-    selected: RefCell<HashSet<String>>,
-    drag: RefCell<Option<DragState>>,
     pending_open: RefCell<Option<(gio::File, bool)>>,
+    monitor_signals: RefCell<Vec<glib::SignalHandlerId>>,
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
+        for id in self.monitor_signals.borrow_mut().drain(..) {
+            self.monitor.disconnect(id);
+        }
+        if let Some(preview) = self.drag_preview.take() {
+            self.overlay_layer.remove(&preview);
+        }
         if let Some(popover) = self.popover.take()
             && popover.parent().is_some()
         {
@@ -656,12 +833,13 @@ impl Drop for Output {
 }
 
 impl Output {
-    fn new(desktop: &Rc<Desktop>, monitor: &gdk::Monitor, primary: bool) -> Rc<Self> {
+    fn new(desktop: &Rc<Desktop>, monitor: &gdk::Monitor) -> Rc<Self> {
         let window = gtk::ApplicationWindow::new(&desktop.app);
         window.add_css_class("plume-desktop-bg");
         plume::desktop_layer_init(&window, monitor);
 
         let area = gtk::Overlay::new();
+        area.set_overflow(gtk::Overflow::Hidden);
         window.set_child(Some(&area));
         let picture = gtk::Picture::new();
         picture.set_can_shrink(true);
@@ -671,32 +849,57 @@ impl Output {
         let canvas = gtk::Fixed::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
+        canvas.set_overflow(gtk::Overflow::Hidden);
         area.add_overlay(&canvas);
 
-        let marquee_layer = gtk::Fixed::new();
-        marquee_layer.set_hexpand(true);
-        marquee_layer.set_vexpand(true);
-        marquee_layer.set_can_target(false);
+        let overlay_layer = gtk::Fixed::new();
+        overlay_layer.set_hexpand(true);
+        overlay_layer.set_vexpand(true);
+        overlay_layer.set_can_target(false);
+        overlay_layer.set_overflow(gtk::Overflow::Hidden);
         let marquee = gtk::Box::new(Orientation::Vertical, 0);
         marquee.add_css_class("desktop-marquee");
         marquee.set_can_target(false);
         marquee.set_visible(false);
-        marquee_layer.put(&marquee, 0.0, 0.0);
-        area.add_overlay(&marquee_layer);
+        overlay_layer.put(&marquee, 0.0, 0.0);
+        area.add_overlay(&overlay_layer);
 
         let output = Rc::new(Self {
             window,
             monitor: monitor.clone(),
             picture,
             canvas,
+            overlay_layer,
             marquee,
+            drag_preview: RefCell::new(None),
             popover: RefCell::new(None),
-            menu_point: Cell::new((0.0, 0.0)),
             items: RefCell::new(Vec::new()),
-            selected: RefCell::new(HashSet::new()),
-            drag: RefCell::new(None),
             pending_open: RefCell::new(None),
+            monitor_signals: RefCell::new(Vec::new()),
         });
+
+        let sig_geom = monitor.connect_geometry_notify(glib::clone!(
+            #[weak]
+            desktop,
+            move |_| desktop.schedule_icons()
+        ));
+        let sig_conn = monitor.connect_connector_notify(glib::clone!(
+            #[weak]
+            desktop,
+            move |_| desktop.schedule_icons()
+        ));
+        let sig_scale = monitor.connect_notify_local(
+            Some("scale"),
+            glib::clone!(
+                #[weak]
+                desktop,
+                move |_, _| desktop.schedule_icons()
+            ),
+        );
+        output
+            .monitor_signals
+            .borrow_mut()
+            .extend([sig_geom, sig_conn, sig_scale]);
 
         let right = gtk::GestureClick::new();
         right.set_button(3);
@@ -714,297 +917,275 @@ impl Output {
                 }
                 if let Some((idx, _)) = output.hit_test(x, y) {
                     let entry = output.items.borrow()[idx].clone();
-                    output.select_single(Some(&entry.key));
+                    desktop.select_single(Some(&entry.key));
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     output.show_item_menu(&desktop, &area, x, y, entry);
                 } else {
-                    output.select_single(None);
+                    desktop.select_single(None);
                     output.show_menu(&desktop, &area, x, y);
                 }
             }
         ));
         area.add_controller(right);
 
-        if primary {
-            let drop_target = gtk::DropTarget::new(
-                gdk::FileList::static_type(),
-                gdk::DragAction::COPY | gdk::DragAction::MOVE,
-            );
-            drop_target.connect_drop(glib::clone!(
-                #[weak]
-                output,
-                #[weak]
-                desktop,
-                #[upgrade_or]
-                false,
-                move |target, value, x, y| {
-                    let Ok(file_list) = value.get::<gdk::FileList>() else {
-                        return false;
-                    };
-                    let files = file_list.files();
-                    if files.is_empty() {
-                        return false;
-                    }
-                    let is_move = target
-                        .current_drop()
-                        .is_some_and(|drop| drop.actions() == gdk::DragAction::MOVE);
-                    let cell = output.metrics(desktop.margins.get()).pixel_to_cell(x, y);
-                    desktop.handle_paste_or_drop(files, is_move, Some(cell));
-                    true
+        let drop_target = gtk::DropTarget::new(
+            gdk::FileList::static_type(),
+            gdk::DragAction::COPY | gdk::DragAction::MOVE,
+        );
+        drop_target.connect_drop(glib::clone!(
+            #[weak]
+            output,
+            #[weak]
+            desktop,
+            #[upgrade_or]
+            false,
+            move |target, value, x, y| {
+                let Ok(file_list) = value.get::<gdk::FileList>() else {
+                    return false;
+                };
+                let files = file_list.files();
+                if files.is_empty() {
+                    return false;
                 }
-            ));
-            output.canvas.add_controller(drop_target);
-            let click = gtk::GestureClick::new();
-            click.set_button(1);
-            click.connect_pressed(glib::clone!(
-                #[weak]
-                output,
-                move |_, n_press, x, y| {
-                    let hit = output.hit_test(x, y);
-                    match hit {
-                        None => {
-                            output.pending_open.replace(None);
-                            output.select_keys(HashSet::new());
-                        }
-                        Some((idx, _)) => {
-                            let (key, file, directory) = {
-                                let items = output.items.borrow();
-                                let item = &items[idx];
-                                (item.key.clone(), item.file.clone(), item.directory)
-                            };
-                            output.select_single(Some(&key));
-                            if n_press == 2 {
-                                output.pending_open.replace(Some((file, directory)));
-                            } else {
-                                output.pending_open.replace(None);
-                            }
-                        }
-                    }
-                }
-            ));
-            click.connect_released(glib::clone!(
-                #[weak]
-                output,
-                move |_, _, _, _| {
-                    if let Some((file, directory)) = output.pending_open.take() {
-                        open_entry(&file, directory);
-                    }
-                }
-            ));
-            output.canvas.add_controller(click);
+                let is_move = target
+                    .current_drop()
+                    .is_some_and(|drop| drop.actions() == gdk::DragAction::MOVE);
+                let cell = output.metrics(desktop.margins.get()).pixel_to_cell(x, y);
+                let placement = IconPlacement {
+                    monitor: output.connector(),
+                    cell,
+                };
+                desktop.handle_paste_or_drop(files, is_move, Some(placement));
+                true
+            }
+        ));
+        output.canvas.add_controller(drop_target);
 
-            let drag = gtk::GestureDrag::new();
-            drag.set_button(1);
-            drag.connect_drag_begin(glib::clone!(
-                #[weak]
-                output,
-                move |_, x, y| {
-                    match output.hit_test(x, y) {
-                        Some((idx, (sx, sy))) => {
-                            let key = output.items.borrow()[idx].key.clone();
-                            output.select_single(Some(&key));
-                            output.drag.replace(Some(DragState::Icon {
-                                index: idx,
-                                start_x: sx,
-                                start_y: sy,
-                                dragging: false,
-                            }));
-                        }
-                        None => {
-                            output.select_keys(HashSet::new());
-                            output.drag.replace(Some(DragState::Marquee {
-                                origin_x: x,
-                                origin_y: y,
-                                active: false,
-                            }));
-                        }
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        click.connect_pressed(glib::clone!(
+            #[weak]
+            output,
+            #[weak]
+            desktop,
+            move |_, n_press, x, y| {
+                let hit = output.hit_test(x, y);
+                match hit {
+                    None => {
+                        output.pending_open.replace(None);
+                        desktop.select_keys(HashSet::new());
                     }
-                }
-            ));
-            drag.connect_drag_update(glib::clone!(
-                #[weak]
-                output,
-                #[weak]
-                desktop,
-                move |_, dx, dy| {
-                    let mut slot = output.drag.borrow_mut();
-                    let Some(state) = slot.as_mut() else {
-                        return;
-                    };
-                    match state {
-                        DragState::Icon {
-                            index,
-                            start_x,
-                            start_y,
-                            dragging,
-                        } => {
-                            if !*dragging && dx.hypot(dy) < DRAG_THRESHOLD {
-                                return;
-                            }
-                            *dragging = true;
+                    Some((idx, _)) => {
+                        let (key, file, directory) = {
+                            let items = output.items.borrow();
+                            let item = &items[idx];
+                            (item.key.clone(), item.file.clone(), item.directory)
+                        };
+                        desktop.select_single(Some(&key));
+                        if n_press == 2 {
+                            output.pending_open.replace(Some((file, directory)));
+                        } else {
                             output.pending_open.replace(None);
-                            let metrics = output.metrics(desktop.margins.get());
-                            let max_x = f64::from(metrics.left + (metrics.cols - 1) * CELL_W);
-                            let max_y = f64::from(metrics.top + (metrics.rows - 1) * CELL_H);
-                            let nx = (*start_x + dx).clamp(f64::from(metrics.left), max_x);
-                            let ny = (*start_y + dy).clamp(f64::from(metrics.top), max_y);
-                            if let Some(item) = output.items.borrow().get(*index) {
-                                item.widget.add_css_class("dragging");
-                                output.canvas.move_(&item.widget, nx, ny);
-                            }
-                        }
-                        DragState::Marquee {
-                            origin_x,
-                            origin_y,
-                            active,
-                        } => {
-                            if !*active && dx.hypot(dy) < DRAG_THRESHOLD {
-                                return;
-                            }
-                            *active = true;
-                            output.pending_open.replace(None);
-                            let rect = SelectionRect::from_points(
-                                *origin_x,
-                                *origin_y,
-                                *origin_x + dx,
-                                *origin_y + dy,
-                            );
-                            if let Some(layer) = output.marquee.parent().and_downcast::<gtk::Fixed>()
-                            {
-                                layer.move_(&output.marquee, rect.x, rect.y);
-                            }
-                            output
-                                .marquee
-                                .set_size_request(rect.w.round() as i32, rect.h.round() as i32);
-                            output.marquee.set_visible(true);
-                            let hits: HashSet<String> = output
-                                .items
-                                .borrow()
-                                .iter()
-                                .filter(|item| {
-                                    let (ix, iy) = output.canvas.child_position(&item.widget);
-                                    rect.intersects(ix, iy, f64::from(ICON_W), f64::from(ICON_H))
-                                })
-                                .map(|item| item.key.clone())
-                                .collect();
-                            output.select_keys(hits);
                         }
                     }
                 }
-            ));
-            drag.connect_drag_end(glib::clone!(
-                #[weak]
-                output,
-                #[weak]
-                desktop,
-                move |_, dx, dy| {
-                    let Some(state) = output.drag.take() else {
-                        return;
-                    };
-                    match state {
-                        DragState::Marquee { .. } => {
-                            output.marquee.set_visible(false);
-                        }
-                        DragState::Icon {
-                            index,
-                            start_x,
-                            start_y,
-                            dragging,
-                        } => {
-                            let metrics = output.metrics(desktop.margins.get());
-                            let mut items = output.items.borrow_mut();
-                            let Some(item) = items.get(index) else {
-                                return;
-                            };
-                            item.widget.remove_css_class("dragging");
-                            if !dragging {
-                                return;
-                            }
-                            let occupied: HashSet<GridCell> = items
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| *i != index)
-                                .map(|(_, entry)| entry.cell)
-                                .collect();
-                            let desired = metrics.pixel_to_cell(start_x + dx, start_y + dy);
-                            let target = metrics.nearest_free_cell(desired, &occupied);
-                            let (px, py) = metrics.cell_to_pixel(target);
-                            output.canvas.move_(&item.widget, px, py);
-                            let key = item.key.clone();
-                            let old_cell = item.cell;
-                            items[index].cell = target;
-                            drop(items);
-                            if target != old_cell {
-                                let mut positions = desktop.positions.borrow_mut();
-                                positions.insert(key.clone(), target);
-                                save_positions(&positions);
-                                drop(positions);
-                                desktop.push_undo(UndoAction::MoveIcon { key, from: old_cell });
-                            }
-                        }
-                    }
+            }
+        ));
+        click.connect_released(glib::clone!(
+            #[weak]
+            output,
+            move |_, _, _, _| {
+                if let Some((file, directory)) = output.pending_open.take() {
+                    open_entry(&file, directory);
                 }
-            ));
-            output.canvas.add_controller(drag);
+            }
+        ));
+        output.canvas.add_controller(click);
 
-            let keys = gtk::EventControllerKey::new();
-            keys.connect_key_pressed(glib::clone!(
-                #[weak]
-                output,
-                #[weak]
-                desktop,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, key, _, modifiers| {
-                    if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
-                        && !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
-                        && matches!(
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(1);
+        drag.connect_drag_begin(glib::clone!(
+            #[weak]
+            output,
+            #[weak]
+            desktop,
+            move |_, x, y| {
+                let bounds = output.bounds();
+                match output.hit_test(x, y) {
+                    Some((idx, (sx, sy))) => {
+                        let (key, name, icon, cell, monitor) = {
+                            let items = output.items.borrow();
+                            let item = &items[idx];
+                            (
+                                item.key.clone(),
+                                item.name.clone(),
+                                item.icon.clone(),
+                                item.cell,
+                                item.monitor.clone(),
+                            )
+                        };
+                        desktop.select_single(Some(&key));
+                        desktop.active_drag.replace(Some(GlobalDrag::Icon {
                             key,
-                            gdk::Key::z
-                                | gdk::Key::Z
-                                | gdk::Key::Cyrillic_ya
-                                | gdk::Key::Cyrillic_YA
-                        )
-                    {
-                        desktop.undo();
-                        return glib::Propagation::Stop;
+                            name,
+                            icon,
+                            source_monitor: monitor,
+                            source_cell: cell,
+                            origin_gx: bounds.x + sx,
+                            origin_gy: bounds.y + sy,
+                            pointer_offset_x: x - sx,
+                            pointer_offset_y: y - sy,
+                            dragging: false,
+                        }));
                     }
-                    if !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
-                        return glib::Propagation::Proceed;
+                    None => {
+                        desktop.select_keys(HashSet::new());
+                        desktop.active_drag.replace(Some(GlobalDrag::Marquee {
+                            origin_gx: bounds.x + x,
+                            origin_gy: bounds.y + y,
+                            active: false,
+                        }));
                     }
-                    let entries = output.selected_deletable_entries();
-                    if entries.is_empty() {
-                        return glib::Propagation::Proceed;
-                    }
-                    if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
-                        desktop.prompt_delete_entries(entries);
-                    } else {
-                        desktop.trash_entries(&entries);
-                    }
-                    glib::Propagation::Stop
                 }
-            ));
-            output.window.add_controller(keys);
-        }
+            }
+        ));
+        drag.connect_drag_update(glib::clone!(
+            #[weak]
+            output,
+            #[weak]
+            desktop,
+            move |_, dx, dy| {
+                let mut slot = desktop.active_drag.borrow_mut();
+                let Some(state) = slot.as_mut() else {
+                    return;
+                };
+                match state {
+                    GlobalDrag::Icon {
+                        key,
+                        name,
+                        icon,
+                        origin_gx,
+                        origin_gy,
+                        dragging,
+                        ..
+                    } => {
+                        if !*dragging && dx.hypot(dy) < DRAG_THRESHOLD {
+                            return;
+                        }
+                        *dragging = true;
+                        output.pending_open.replace(None);
+                        let gx = *origin_gx + dx;
+                        let gy = *origin_gy + dy;
+                        let key = key.clone();
+                        let name = name.clone();
+                        let icon = icon.clone();
+                        drop(slot);
+                        desktop.update_icon_drag(&key, &name, &icon, gx, gy);
+                    }
+                    GlobalDrag::Marquee {
+                        origin_gx,
+                        origin_gy,
+                        active,
+                    } => {
+                        if !*active && dx.hypot(dy) < DRAG_THRESHOLD {
+                            return;
+                        }
+                        *active = true;
+                        output.pending_open.replace(None);
+                        let rect = SelectionRect::from_points(
+                            *origin_gx,
+                            *origin_gy,
+                            *origin_gx + dx,
+                            *origin_gy + dy,
+                        );
+                        drop(slot);
+                        desktop.update_marquee(rect);
+                    }
+                }
+            }
+        ));
+        drag.connect_drag_end(glib::clone!(
+            #[weak]
+            desktop,
+            move |_, dx, dy| {
+                desktop.finish_drag(dx, dy);
+            }
+        ));
+        drag.connect_cancel(glib::clone!(
+            #[weak]
+            desktop,
+            move |_, _| {
+                desktop.cancel_drag();
+            }
+        ));
+        output.canvas.add_controller(drag);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            desktop,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, modifiers| {
+                if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                    && !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                    && matches!(
+                        key,
+                        gdk::Key::z
+                            | gdk::Key::Z
+                            | gdk::Key::Cyrillic_ya
+                            | gdk::Key::Cyrillic_YA
+                    )
+                {
+                    desktop.undo();
+                    return glib::Propagation::Stop;
+                }
+                if !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
+                    return glib::Propagation::Proceed;
+                }
+                let entries = desktop.selected_deletable_entries();
+                if entries.is_empty() {
+                    return glib::Propagation::Proceed;
+                }
+                if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+                    desktop.prompt_delete_entries(entries);
+                } else {
+                    desktop.trash_entries(&entries);
+                }
+                glib::Propagation::Stop
+            }
+        ));
+        output.window.add_controller(keys);
 
         output.window.present();
         output
     }
 
+    fn connector(&self) -> Option<String> {
+        self.monitor
+            .connector()
+            .map(|s| s.to_string())
+            .filter(|s| valid_monitor_name(s))
+    }
+
+    fn bounds(&self) -> OutputBounds {
+        OutputBounds::from_rect(
+            self.monitor.geometry(),
+            self.canvas.width(),
+            self.canvas.height(),
+        )
+    }
+
     fn metrics(&self, margins: (i32, i32, i32)) -> GridMetrics {
         let (top, bottom, left) = margins;
-        let geom = self.monitor.geometry();
-        let width = if self.canvas.width() > 0 {
-            self.canvas.width()
-        } else {
-            geom.width()
-        };
-        let height = if self.canvas.height() > 0 {
-            self.canvas.height()
-        } else {
-            geom.height()
-        };
-        GridMetrics::from_bounds(width, height, top, bottom, left)
+        let bounds = self.bounds();
+        GridMetrics::from_bounds(
+            bounds.w.round() as i32,
+            bounds.h.round() as i32,
+            top,
+            bottom,
+            left,
+        )
     }
 
     fn hit_test(&self, x: f64, y: f64) -> Option<(usize, (f64, f64))> {
@@ -1018,41 +1199,59 @@ impl Output {
         None
     }
 
-    fn select_keys(&self, keys: HashSet<String>) {
-        for item in self.items.borrow().iter() {
-            if keys.contains(&item.key) {
-                item.widget.add_css_class("selected");
-            } else {
-                item.widget.remove_css_class("selected");
-            }
-        }
-        self.selected.replace(keys);
-    }
-
-    fn select_single(&self, key: Option<&str>) {
-        let mut keys = HashSet::new();
-        if let Some(k) = key {
-            keys.insert(k.to_owned());
-        }
-        self.select_keys(keys);
-    }
-
-    fn selected_deletable_entries(&self) -> Vec<IconEntry> {
-        let selected = self.selected.borrow();
-        self.items
-            .borrow()
-            .iter()
-            .filter(|item| !item.builtin && selected.contains(&item.key))
-            .cloned()
-            .collect()
-    }
-
-    fn clear_icons(&self) {
-        let keep_marquee = matches!(*self.drag.borrow(), Some(DragState::Marquee { .. }));
-        if !keep_marquee {
-            self.drag.replace(None);
+    fn set_marquee(&self, clipped: Option<ClippedMarquee>) {
+        let Some(clipped) = clipped else {
             self.marquee.set_visible(false);
+            for cls in ["clip-left", "clip-right", "clip-top", "clip-bottom"] {
+                self.marquee.remove_css_class(cls);
+            }
+            return;
+        };
+        let set_clip = |cls: &str, active: bool| {
+            if active {
+                self.marquee.add_css_class(cls);
+            } else {
+                self.marquee.remove_css_class(cls);
+            }
+        };
+        set_clip("clip-left", clipped.clip_left);
+        set_clip("clip-right", clipped.clip_right);
+        set_clip("clip-top", clipped.clip_top);
+        set_clip("clip-bottom", clipped.clip_bottom);
+        self.overlay_layer
+            .move_(&self.marquee, clipped.rect.x, clipped.rect.y);
+        self.marquee.set_size_request(
+            (clipped.rect.w.ceil() as i32).max(1),
+            (clipped.rect.h.ceil() as i32).max(1),
+        );
+        self.marquee.set_visible(true);
+    }
+
+    fn show_drag_preview(&self, name: &str, icon: &gio::Icon, lx: f64, ly: f64) {
+        let mut slot = self.drag_preview.borrow_mut();
+        let preview = slot.get_or_insert_with(|| {
+            let widget = Output::build_icon_widget(name, icon);
+            widget.add_css_class("selected");
+            widget.add_css_class("dragging");
+            widget.set_can_target(false);
+            self.overlay_layer.put(&widget, lx, ly);
+            widget
+        });
+        self.overlay_layer.move_(preview, lx, ly);
+        preview.set_visible(true);
+    }
+
+    fn clear_drag_preview(&self) {
+        if let Some(preview) = self.drag_preview.borrow_mut().take() {
+            self.overlay_layer.remove(&preview);
         }
+    }
+
+    fn clear_icons(&self, keep_marquee: bool) {
+        if !keep_marquee {
+            self.set_marquee(None);
+        }
+        self.clear_drag_preview();
         self.pending_open.replace(None);
         let items = std::mem::take(&mut *self.items.borrow_mut());
         for item in items {
@@ -1175,7 +1374,9 @@ impl Output {
     }
 
     fn show_menu(&self, desktop: &Rc<Desktop>, anchor: &gtk::Overlay, x: f64, y: f64) {
-        self.menu_point.set((x, y));
+        desktop
+            .menu_target
+            .replace((self.connector(), (x, y)));
         let mut slot = self.popover.borrow_mut();
         let popover = slot.get_or_insert_with(|| {
             let pop = gtk::Popover::new();
@@ -1304,7 +1505,10 @@ struct Desktop {
     path: RefCell<Option<PathBuf>>,
     show_icons: Cell<bool>,
     margins: Cell<(i32, i32, i32)>,
-    positions: RefCell<HashMap<String, GridCell>>,
+    positions: RefCell<HashMap<String, IconPlacement>>,
+    selected: RefCell<HashSet<String>>,
+    active_drag: RefCell<Option<GlobalDrag>>,
+    menu_target: RefCell<(Option<String>, (f64, f64))>,
     undo_stack: RefCell<Vec<UndoAction>>,
     clipboard_provider: RefCell<Option<gdk::ContentProvider>>,
     pending: RefCell<Option<glib::SourceId>>,
@@ -1319,6 +1523,209 @@ impl Drop for Desktop {
 }
 
 impl Desktop {
+    fn select_keys(&self, keys: HashSet<String>) {
+        for output in self.outputs.borrow().iter() {
+            for item in output.items.borrow().iter() {
+                if keys.contains(&item.key) {
+                    item.widget.add_css_class("selected");
+                } else {
+                    item.widget.remove_css_class("selected");
+                }
+            }
+        }
+        self.selected.replace(keys);
+    }
+
+    fn select_single(&self, key: Option<&str>) {
+        let mut keys = HashSet::new();
+        if let Some(k) = key {
+            keys.insert(k.to_owned());
+        }
+        self.select_keys(keys);
+    }
+
+    fn selected_deletable_entries(&self) -> Vec<IconEntry> {
+        let selected = self.selected.borrow();
+        let mut out = Vec::new();
+        for output in self.outputs.borrow().iter() {
+            for item in output.items.borrow().iter() {
+                if !item.builtin && selected.contains(&item.key) {
+                    out.push(item.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn update_marquee(&self, rect: SelectionRect) {
+        let mut hits = HashSet::new();
+        for output in self.outputs.borrow().iter() {
+            let bounds = output.bounds();
+            output.set_marquee(clip_rect_to_output(rect, bounds));
+            for item in output.items.borrow().iter() {
+                let (ix, iy) = output.canvas.child_position(&item.widget);
+                if rect.intersects(
+                    bounds.x + ix,
+                    bounds.y + iy,
+                    f64::from(ICON_W),
+                    f64::from(ICON_H),
+                ) {
+                    hits.insert(item.key.clone());
+                }
+            }
+        }
+        self.select_keys(hits);
+    }
+
+    fn update_icon_drag(&self, key: &str, name: &str, icon: &gio::Icon, gx: f64, gy: f64) {
+        for output in self.outputs.borrow().iter() {
+            for item in output.items.borrow().iter() {
+                if item.key == key {
+                    item.widget.add_css_class("drag-source");
+                }
+            }
+            let bounds = output.bounds();
+            if bounds.intersects(gx, gy, f64::from(ICON_W), f64::from(ICON_H)) {
+                output.show_drag_preview(name, icon, gx - bounds.x, gy - bounds.y);
+            } else {
+                output.clear_drag_preview();
+            }
+        }
+    }
+
+    fn cancel_drag(&self) {
+        let Some(state) = self.active_drag.take() else {
+            return;
+        };
+        for output in self.outputs.borrow().iter() {
+            match state {
+                GlobalDrag::Marquee { .. } => output.set_marquee(None),
+                GlobalDrag::Icon { ref key, .. } => {
+                    output.clear_drag_preview();
+                    for item in output.items.borrow().iter() {
+                        if item.key == *key {
+                            item.widget.remove_css_class("drag-source");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_drag(&self, dx: f64, dy: f64) {
+        let Some(state) = self.active_drag.take() else {
+            return;
+        };
+        match state {
+            GlobalDrag::Marquee { .. } => {
+                for output in self.outputs.borrow().iter() {
+                    output.set_marquee(None);
+                }
+            }
+            GlobalDrag::Icon {
+                key,
+                source_monitor,
+                source_cell,
+                origin_gx,
+                origin_gy,
+                pointer_offset_x,
+                pointer_offset_y,
+                dragging,
+                ..
+            } => {
+                for output in self.outputs.borrow().iter() {
+                    output.clear_drag_preview();
+                    for item in output.items.borrow().iter() {
+                        if item.key == key {
+                            item.widget.remove_css_class("drag-source");
+                        }
+                    }
+                }
+                if !dragging {
+                    return;
+                }
+                let gx = origin_gx + dx;
+                let gy = origin_gy + dy;
+                let cursor_gx = gx + pointer_offset_x;
+                let cursor_gy = gy + pointer_offset_y;
+                let placement_opt = {
+                    let outputs = self.outputs.borrow();
+                    let all_bounds: Vec<OutputBounds> =
+                        outputs.iter().map(|o| o.bounds()).collect();
+                    choose_target_output_idx(&all_bounds, cursor_gx, cursor_gy).map(|idx| {
+                        let target_out = &outputs[idx];
+                        let tb = all_bounds[idx];
+                        let metrics = target_out.metrics(self.margins.get());
+                        let occupied: HashSet<GridCell> = target_out
+                            .items
+                            .borrow()
+                            .iter()
+                            .filter(|entry| entry.key != key)
+                            .map(|entry| entry.cell)
+                            .collect();
+                        let desired = metrics.pixel_to_cell(gx - tb.x, gy - tb.y);
+                        let cell = metrics.nearest_free_cell(desired, &occupied);
+                        IconPlacement {
+                            monitor: target_out.connector(),
+                            cell,
+                        }
+                    })
+                };
+                let Some(new_placement) = placement_opt else {
+                    return;
+                };
+                let old_placement = IconPlacement {
+                    monitor: source_monitor,
+                    cell: source_cell,
+                };
+                if new_placement != old_placement {
+                    let mut positions = self.positions.borrow_mut();
+                    positions.insert(key.clone(), new_placement);
+                    save_positions(&positions);
+                    drop(positions);
+                    self.push_undo(UndoAction::MoveIcon {
+                        key,
+                        from: old_placement,
+                    });
+                }
+                self.refresh_icons();
+            }
+        }
+    }
+
+    fn menu_placement(&self) -> Option<IconPlacement> {
+        let (target_conn, (x, y)) = self.menu_target.borrow().clone();
+        let outputs = self.outputs.borrow();
+        let out = target_conn
+            .as_deref()
+            .and_then(|conn| outputs.iter().find(|o| o.connector().as_deref() == Some(conn)))
+            .or_else(|| outputs.first())?;
+        let cell = out.metrics(self.margins.get()).pixel_to_cell(x, y);
+        Some(IconPlacement {
+            monitor: out.connector(),
+            cell,
+        })
+    }
+
+    fn occupied_cells_for_output(&self, conn: Option<&str>) -> HashSet<GridCell> {
+        let outputs = self.outputs.borrow();
+        let target = conn
+            .and_then(|c| outputs.iter().find(|o| o.connector().as_deref() == Some(c)))
+            .or_else(|| outputs.first());
+        match target {
+            Some(out) => out.items.borrow().iter().map(|i| i.cell).collect(),
+            None => HashSet::new(),
+        }
+    }
+
+    fn metrics_for_output(&self, conn: Option<&str>) -> Option<GridMetrics> {
+        let outputs = self.outputs.borrow();
+        let target = conn
+            .and_then(|c| outputs.iter().find(|o| o.connector().as_deref() == Some(c)))
+            .or_else(|| outputs.first())?;
+        Some(target.metrics(self.margins.get()))
+    }
+
     fn push_undo(&self, action: UndoAction) {
         let mut stack = self.undo_stack.borrow_mut();
         if stack.len() >= 50 {
@@ -1350,7 +1757,7 @@ impl Desktop {
                 old_path,
                 new_path,
                 old_key,
-                old_cell,
+                old_placement,
             } => {
                 if fs::symlink_metadata(&old_path).is_ok() {
                     self.show_error("Не удалось отменить переименование: исходное имя уже занято.");
@@ -1363,8 +1770,8 @@ impl Desktop {
                 let new_uri = gio::File::for_path(&new_path).uri().to_string();
                 let mut positions = self.positions.borrow_mut();
                 positions.remove(&new_uri);
-                if let Some(cell) = old_cell {
-                    positions.insert(old_key, cell);
+                if let Some(placement) = old_placement {
+                    positions.insert(old_key, placement);
                 }
                 save_positions(&positions);
                 drop(positions);
@@ -1472,8 +1879,8 @@ impl Desktop {
                     match res {
                         Ok(()) => {
                             let _ = fs::remove_file(&item.trash_info);
-                            if let Some(cell) = item.cell {
-                                self.positions.borrow_mut().insert(item.key, cell);
+                            if let Some(placement) = item.placement {
+                                self.positions.borrow_mut().insert(item.key, placement);
                             }
                             changed = true;
                         }
@@ -1511,16 +1918,29 @@ impl Desktop {
     }
 
     fn refresh_icons(&self) {
+        if matches!(*self.active_drag.borrow(), Some(GlobalDrag::Icon { .. })) {
+            self.cancel_drag();
+        }
+        let keep_marquee = matches!(*self.active_drag.borrow(), Some(GlobalDrag::Marquee { .. }));
         let outputs = self.outputs.borrow();
-        let Some(first) = outputs.first() else {
+        if outputs.is_empty() {
             return;
-        };
-        let prev_selected = first.selected.borrow().clone();
-        first.clear_icons();
+        }
+        for output in outputs.iter() {
+            output.clear_icons(keep_marquee);
+        }
         if !self.show_icons.get() {
             return;
         }
-        let metrics = first.metrics(self.margins.get());
+        let margins = self.margins.get();
+        let output_meta: Vec<(Option<String>, OutputBounds)> = outputs
+            .iter()
+            .map(|o| (o.connector(), o.bounds()))
+            .collect();
+        let output_metrics: Vec<GridMetrics> = outputs
+            .iter()
+            .map(|o| o.metrics(margins))
+            .collect();
         let mut raw_items: Vec<(String, gio::File, String, gio::Icon, bool, bool, bool, bool)> = vec![
             (
                 "builtin:home".to_owned(),
@@ -1607,40 +2027,44 @@ impl Desktop {
             ));
         }
 
+        let prev_selected = self.selected.borrow().clone();
         let positions = self.positions.borrow();
-        let mut occupied = HashSet::new();
-        let mut placed: Vec<(usize, GridCell)> = Vec::with_capacity(raw_items.len());
+        let mut occupied: Vec<HashSet<GridCell>> = vec![HashSet::new(); outputs.len()];
+        let mut placed: Vec<(usize, usize, GridCell)> = Vec::with_capacity(raw_items.len());
         let mut unplaced = Vec::new();
         for (idx, item) in raw_items.iter().enumerate() {
-            if let Some(&saved) = positions.get(&item.0) {
-                let cell = metrics.nearest_free_cell(saved, &occupied);
-                occupied.insert(cell);
-                placed.push((idx, cell));
+            if let Some(saved) = positions.get(&item.0) {
+                let out_idx = resolve_output_idx(&output_meta, Some(saved));
+                let cell = output_metrics[out_idx].nearest_free_cell(saved.cell, &occupied[out_idx]);
+                occupied[out_idx].insert(cell);
+                placed.push((idx, out_idx, cell));
             } else {
                 unplaced.push(idx);
             }
         }
         for idx in unplaced {
-            let cell = metrics.first_free_cell(&occupied);
-            occupied.insert(cell);
-            placed.push((idx, cell));
+            let cell = output_metrics[0].first_free_cell(&occupied[0]);
+            occupied[0].insert(cell);
+            placed.push((idx, 0, cell));
         }
         drop(positions);
-        placed.sort_by_key(|(idx, _)| *idx);
+        placed.sort_by_key(|(idx, _, _)| *idx);
 
-        let mut entries = Vec::with_capacity(raw_items.len());
-        for (idx, cell) in placed {
+        let mut entries_per_output: Vec<Vec<IconEntry>> =
+            (0..outputs.len()).map(|_| Vec::new()).collect();
+        for (idx, out_idx, cell) in placed {
             let (key, file, name, icon, directory, builtin, desktop_entry, symlink) =
                 raw_items[idx].clone();
             let widget = Output::build_icon_widget(&name, &icon);
             if prev_selected.contains(&key) {
                 widget.add_css_class("selected");
             }
-            let (px, py) = metrics.cell_to_pixel(cell);
-            first.canvas.put(&widget, px, py);
-            entries.push(IconEntry {
+            let (px, py) = output_metrics[out_idx].cell_to_pixel(cell);
+            outputs[out_idx].canvas.put(&widget, px, py);
+            entries_per_output[out_idx].push(IconEntry {
                 key,
                 name,
+                icon,
                 file,
                 directory,
                 builtin,
@@ -1648,9 +2072,12 @@ impl Desktop {
                 symlink,
                 widget,
                 cell,
+                monitor: output_meta[out_idx].0.clone(),
             });
         }
-        first.items.replace(entries);
+        for (out_idx, entries) in entries_per_output.into_iter().enumerate() {
+            outputs[out_idx].items.replace(entries);
+        }
     }
 
     fn show_error(&self, message: &str) {
@@ -1709,7 +2136,7 @@ impl Desktop {
         self: &Rc<Self>,
         files: Vec<gio::File>,
         is_move: bool,
-        desired_cell: Option<GridCell>,
+        desired: Option<IconPlacement>,
     ) {
         let desktop_ref = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1721,19 +2148,21 @@ impl Desktop {
             };
             match outcome {
                 Ok(created) => {
-                    if let Some(cell) = desired_cell {
+                    if let Some(placement) = desired {
+                        let metrics = desktop.metrics_for_output(placement.monitor.as_deref());
+                        let mut used = desktop.occupied_cells_for_output(placement.monitor.as_deref());
                         let mut positions = desktop.positions.borrow_mut();
-                        let occupied: HashSet<GridCell> = positions.values().copied().collect();
-                        let metrics = desktop
-                            .outputs
-                            .borrow()
-                            .first()
-                            .map(|o| o.metrics(desktop.margins.get()));
-                        let mut used = occupied;
                         for (_, file) in &created {
-                            let target = metrics.map_or(cell, |m| m.nearest_free_cell(cell, &used));
+                            let target = metrics
+                                .map_or(placement.cell, |m| m.nearest_free_cell(placement.cell, &used));
                             used.insert(target);
-                            positions.insert(file.uri().to_string(), target);
+                            positions.insert(
+                                file.uri().to_string(),
+                                IconPlacement {
+                                    monitor: placement.monitor.clone(),
+                                    cell: target,
+                                },
+                            );
                         }
                         save_positions(&positions);
                     }
@@ -1767,10 +2196,7 @@ impl Desktop {
         let Some(display) = gdk::Display::default() else {
             return;
         };
-        let desired_cell = self.outputs.borrow().first().map(|out| {
-            let (x, y) = out.menu_point.get();
-            out.metrics(self.margins.get()).pixel_to_cell(x, y)
-        });
+        let desired = self.menu_placement();
         let clipboard = display.clipboard();
         let formats = clipboard.formats();
         let mime = if formats.contain_mime_type("x-special/gnome-copied-files") {
@@ -1807,7 +2233,7 @@ impl Desktop {
                         if !files.is_empty()
                             && let Some(desktop) = desktop_ref.upgrade()
                         {
-                            desktop.handle_paste_or_drop(files, is_move, desired_cell);
+                            desktop.handle_paste_or_drop(files, is_move, desired);
                         }
                     },
                 );
@@ -1933,9 +2359,9 @@ impl Desktop {
                             .map(|_| {
                                 let new_uri = gio::File::for_path(&new_path).uri().to_string();
                                 let mut positions = desktop.positions.borrow_mut();
-                                let old_cell = positions.remove(&entry.key);
-                                if let Some(cell) = old_cell {
-                                    positions.insert(new_uri, cell);
+                                let old_placement = positions.remove(&entry.key);
+                                if let Some(placement) = old_placement.clone() {
+                                    positions.insert(new_uri, placement);
                                     save_positions(&positions);
                                 }
                                 drop(positions);
@@ -1943,7 +2369,7 @@ impl Desktop {
                                     old_path: old_path.clone(),
                                     new_path,
                                     old_key: entry.key.clone(),
-                                    old_cell,
+                                    old_placement,
                                 });
                             })
                             .map_err(|e| e.to_string())
@@ -1981,10 +2407,19 @@ impl Desktop {
                     first_error = Some(err.message().to_owned());
                 }
             } else {
-                let saved_cell = self.positions.borrow_mut().remove(&entry.key);
+                let saved_placement = self.positions.borrow_mut().remove(&entry.key);
                 if let Some(path) = orig_path
-                    && let Some(item) =
-                        find_new_trash_item(&before, &path, entry.key.clone(), saved_cell.or(Some(entry.cell)))
+                    && let Some(item) = find_new_trash_item(
+                        &before,
+                        &path,
+                        entry.key.clone(),
+                        saved_placement.or_else(|| {
+                            Some(IconPlacement {
+                                monitor: entry.monitor.clone(),
+                                cell: entry.cell,
+                            })
+                        }),
+                    )
                 {
                     trashed.push(item);
                 }
@@ -2118,10 +2553,7 @@ impl Desktop {
         let Some(dir) = desktop_dir() else {
             return;
         };
-        let desired_cell = self.outputs.borrow().first().map(|out| {
-            let (x, y) = out.menu_point.get();
-            out.metrics(self.margins.get()).pixel_to_cell(x, y)
-        });
+        let desired = self.menu_placement();
         let title = if is_folder {
             "Новая папка"
         } else {
@@ -2229,9 +2661,9 @@ impl Desktop {
                 match result {
                     Ok(()) => {
                         let uri = gio::File::for_path(&target).uri().to_string();
-                        if let Some(cell) = desired_cell {
+                        if let Some(placement) = desired.clone() {
                             let mut positions = desktop.positions.borrow_mut();
-                            positions.insert(uri.clone(), cell);
+                            positions.insert(uri.clone(), placement);
                             save_positions(&positions);
                         }
                         desktop.push_undo(UndoAction::RemoveCreated {
@@ -2280,20 +2712,27 @@ impl Desktop {
         if hints.is_empty() {
             return;
         }
-        let metrics = self
+        let primary_conn = self
             .outputs
             .borrow()
             .first()
-            .map(|o| o.metrics(self.margins.get()));
+            .and_then(|o| o.connector());
+        let metrics = self.metrics_for_output(primary_conn.as_deref());
+        let mut occupied = self.occupied_cells_for_output(primary_conn.as_deref());
         let mut positions = self.positions.borrow_mut();
-        let mut occupied: HashSet<GridCell> = positions.values().copied().collect();
         for (uri, x, y) in hints {
             let cell = match metrics {
                 Some(m) => m.nearest_free_cell(m.pixel_to_cell(x, y), &occupied),
                 None => GridCell { col: 0, row: 0 },
             };
             occupied.insert(cell);
-            positions.insert(uri, cell);
+            positions.insert(
+                uri,
+                IconPlacement {
+                    monitor: primary_conn.clone(),
+                    cell,
+                },
+            );
         }
         save_positions(&positions);
         drop(positions);
@@ -2348,11 +2787,12 @@ impl Desktop {
     }
 
     fn monitors_changed(self: &Rc<Self>, monitors: &gio::ListModel) {
+        self.cancel_drag();
         self.outputs.borrow_mut().clear();
         let mut created = Vec::with_capacity(monitors.n_items() as usize);
         for index in 0..monitors.n_items() {
             if let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() {
-                created.push(Output::new(self, &monitor, index == 0));
+                created.push(Output::new(self, &monitor));
             }
         }
         self.outputs.replace(created);
@@ -2369,7 +2809,12 @@ fn install_desktop_css() {
             ".desktop-item.selected { background: alpha(@plume_accent, 0.32); box-shadow: inset 0 0 0 1px alpha(@plume_accent, 0.78); border-radius: 10px; }\n\
              .desktop-item.selected:hover { background: alpha(@plume_accent, 0.38); }\n\
              .desktop-item.dragging { opacity: 0.85; }\n\
-             .desktop-marquee { background: alpha(@plume_accent, 0.22); border: 1px solid alpha(@plume_accent, 0.85); border-radius: 4px; }\n",
+             .desktop-item.drag-source { opacity: 0.0; }\n\
+             .desktop-marquee { background: alpha(@plume_accent, 0.22); border: 1px solid alpha(@plume_accent, 0.85); border-radius: 4px; }\n\
+             .desktop-marquee.clip-left { border-left-style: none; border-top-left-radius: 0; border-bottom-left-radius: 0; }\n\
+             .desktop-marquee.clip-right { border-right-style: none; border-top-right-radius: 0; border-bottom-right-radius: 0; }\n\
+             .desktop-marquee.clip-top { border-top-style: none; border-top-left-radius: 0; border-top-right-radius: 0; }\n\
+             .desktop-marquee.clip-bottom { border-bottom-style: none; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }\n",
         );
         gtk::style_context_add_provider_for_display(
             &display,
@@ -2397,6 +2842,9 @@ fn activate(app: &gtk::Application) {
         show_icons: Cell::new(false),
         margins: Cell::new(icon_margins(plume::panel_edge(), 100)),
         positions: RefCell::new(load_positions()),
+        selected: RefCell::new(HashSet::new()),
+        active_drag: RefCell::new(None),
+        menu_target: RefCell::new((None, (0.0, 0.0))),
         undo_stack: RefCell::new(Vec::new()),
         clipboard_provider: RefCell::new(None),
         pending: RefCell::new(None),
@@ -2504,9 +2952,50 @@ mod tests {
             GridCell { col: 1, row: 0 }
         );
         let mut map = HashMap::new();
-        map.insert("builtin:home".to_owned(), GridCell { col: 2, row: 1 });
+        map.insert(
+            "builtin:home".to_owned(),
+            IconPlacement {
+                monitor: None,
+                cell: GridCell { col: 2, row: 1 },
+            },
+        );
+        map.insert(
+            "builtin:trash".to_owned(),
+            IconPlacement {
+                monitor: Some("HDMI-A-1".to_owned()),
+                cell: GridCell { col: 3, row: 0 },
+            },
+        );
         let text = format_positions(&map);
+        assert!(text.contains("builtin:home=2,1\n"));
+        assert!(text.contains("builtin:trash=3,0@HDMI-A-1\n"));
         assert_eq!(parse_positions(&text), map);
+        assert_eq!(
+            parse_positions("legacy=1,2\nwith_mon=4,5@DP-1\nbad=1,2@\n"),
+            HashMap::from([
+                (
+                    "legacy".to_owned(),
+                    IconPlacement {
+                        monitor: None,
+                        cell: GridCell { col: 1, row: 2 },
+                    },
+                ),
+                (
+                    "with_mon".to_owned(),
+                    IconPlacement {
+                        monitor: Some("DP-1".to_owned()),
+                        cell: GridCell { col: 4, row: 5 },
+                    },
+                ),
+                (
+                    "bad".to_owned(),
+                    IconPlacement {
+                        monitor: None,
+                        cell: GridCell { col: 1, row: 2 },
+                    },
+                ),
+            ])
+        );
         assert!(valid_entry_name("notes.txt"));
         assert!(!valid_entry_name("../oops"));
         assert!(!valid_entry_name("a/b"));
@@ -2573,5 +3062,77 @@ mod tests {
             Some(PathBuf::from("/tmp/Файл.txt"))
         );
         assert_eq!(trashinfo_original_path("[Other]\nPath=/tmp/a\n"), None);
+    }
+
+    #[test]
+    fn multimonitor_marquee_clipping_and_target_output_selection() {
+        let left = OutputBounds {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let right = OutputBounds {
+            x: 800.0,
+            y: 100.0,
+            w: 640.0,
+            h: 480.0,
+        };
+        let rect = SelectionRect::from_points(700.0, 200.0, 950.0, 400.0);
+        let c_left = clip_rect_to_output(rect, left).expect("left clip");
+        assert_eq!(
+            c_left,
+            ClippedMarquee {
+                rect: SelectionRect {
+                    x: 700.0,
+                    y: 200.0,
+                    w: 100.0,
+                    h: 200.0,
+                },
+                clip_left: false,
+                clip_right: true,
+                clip_top: false,
+                clip_bottom: false,
+            }
+        );
+        let c_right = clip_rect_to_output(rect, right).expect("right clip");
+        assert_eq!(
+            c_right,
+            ClippedMarquee {
+                rect: SelectionRect {
+                    x: 0.0,
+                    y: 100.0,
+                    w: 150.0,
+                    h: 200.0,
+                },
+                clip_left: true,
+                clip_right: false,
+                clip_top: false,
+                clip_bottom: false,
+            }
+        );
+        assert!(clip_rect_to_output(SelectionRect::from_points(10.0, 10.0, 50.0, 50.0), right).is_none());
+
+        let bounds = [left, right];
+        assert_eq!(choose_target_output_idx(&bounds, 799.0, 300.0), Some(0));
+        assert_eq!(choose_target_output_idx(&bounds, 800.0, 300.0), Some(1));
+        assert_eq!(choose_target_output_idx(&bounds, 1000.0, 20.0), Some(1));
+        assert_eq!(choose_target_output_idx(&bounds, 400.0, 900.0), Some(0));
+
+        let outputs = vec![
+            (Some("HEADLESS-1".to_owned()), left),
+            (Some("HEADLESS-2".to_owned()), right),
+        ];
+        let on_second = IconPlacement {
+            monitor: Some("HEADLESS-2".to_owned()),
+            cell: GridCell { col: 1, row: 1 },
+        };
+        let on_missing = IconPlacement {
+            monitor: Some("DP-9".to_owned()),
+            cell: GridCell { col: 1, row: 1 },
+        };
+        assert_eq!(resolve_output_idx(&outputs, Some(&on_second)), 1);
+        assert_eq!(resolve_output_idx(&outputs, Some(&on_missing)), 0);
+        assert_eq!(resolve_output_idx(&outputs, None), 0);
     }
 }
