@@ -11,11 +11,23 @@ const SERVICE: &str = "org.freedesktop.Notifications";
 const OBJECT: &str = "/fr/emersion/Mako";
 const INTERFACE: &str = "fr.emersion.Mako";
 
-fn read_quiet(toggle: &gtk::Switch, status: &gtk::Label) {
+fn read_quiet(toggle: &gtk::Switch, status: &gtk::Label, epoch: &Rc<Cell<u64>>, busy: &Rc<Cell<bool>>) {
+    if busy.get() {
+        return;
+    }
+    let my_epoch = epoch.get().wrapping_add(1);
+    epoch.set(my_epoch);
+    let epoch_ref = epoch.clone();
+    let busy_ref = busy.clone();
     let toggle_ref = toggle.clone();
     let status_ref = status.clone();
     query(toggle, &["makoctl", "mode"], move |output| {
-        let quiet = output.as_deref().is_some_and(|o| o.contains("do-not-disturb"));
+        if busy_ref.get() || epoch_ref.get() != my_epoch {
+            return;
+        }
+        let quiet = output
+            .as_deref()
+            .is_some_and(|o| o.lines().any(|l| l.trim() == "do-not-disturb"));
         toggle_ref.set_sensitive(false);
         toggle_ref.set_active(quiet);
         toggle_ref.set_sensitive(output.is_some());
@@ -35,16 +47,24 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
     toggle.set_valign(gtk::Align::Center);
     toggle.set_sensitive(false);
     toggle.update_property(&[gtk::accessible::Property::Label("Не беспокоить")]);
+    let epoch = Rc::new(Cell::new(0u64));
+    let busy = Rc::new(Cell::new(false));
 
     let status_toggle = status.clone();
+    let epoch_toggle = epoch.clone();
+    let busy_toggle = busy.clone();
     toggle.connect_active_notify(move |sw| {
         if !sw.is_sensitive() {
             return;
         }
         let state = sw.is_active();
         sw.set_sensitive(false);
+        busy_toggle.set(true);
+        epoch_toggle.set(epoch_toggle.get().wrapping_add(1));
         let sw_done = sw.clone();
         let st_done = status_toggle.clone();
+        let epoch_done = epoch_toggle.clone();
+        let busy_done = busy_toggle.clone();
         query(
             sw,
             &[
@@ -53,7 +73,10 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
                 if state { "-a" } else { "-r" },
                 "do-not-disturb",
             ],
-            move |_| read_quiet(&sw_done, &st_done),
+            move |_| {
+                busy_done.set(false);
+                read_quiet(&sw_done, &st_done, &epoch_done, &busy_done);
+            },
         );
     });
 
@@ -65,16 +88,18 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
         {
             let sw_weak = sw.downgrade();
             let st_weak = status_map.downgrade();
+            let epoch_win = epoch.clone();
+            let busy_win = busy.clone();
             root.connect_is_active_notify(move |win| {
                 if win.is_active()
                     && let (Some(sw), Some(st)) = (sw_weak.upgrade(), st_weak.upgrade())
                     && sw.is_mapped()
                 {
-                    read_quiet(&sw, &st);
+                    read_quiet(&sw, &st, &epoch_win, &busy_win);
                 }
             });
         }
-        read_quiet(sw, &status_map);
+        read_quiet(sw, &status_map, &epoch, &busy);
     });
 
     toggle.upcast()
@@ -272,14 +297,15 @@ fn refresh(center: &Rc<Center>) {
                 gio::Cancellable::NONE,
                 move |hist_res| {
                     let reply = hist_res.ok();
+                    center_done.loading.set(false);
+                    let active_var = center_done.active.borrow_mut().take();
                     if center_done.view.root().is_none() {
+                        center_done.again.set(false);
                         return;
                     }
-                    center_done.loading.set(false);
                     while let Some(child) = center_done.list.first_child() {
                         center_done.list.remove(&child);
                     }
-                    let active_var = center_done.active.borrow_mut().take();
                     let active = append_group(&center_done, active_var.as_ref(), true);
                     let history = append_group(&center_done, reply.as_ref(), false);
                     center_done.dismiss.set_sensitive(active > 0);
@@ -400,8 +426,15 @@ pub fn notification_list() -> gtk::Widget {
         }
     });
 
-    // Keep Center alive for the lifetime of `view`.
-    // SAFETY: private key on `view` drops `Rc<Center>` when `view` is finalized.
+    // Keep Center alive without a strong view -> Center -> view cycle.
+    // SAFETY: private key on `view` drops `Rc<Center>` when `view` is finalized;
+    // release early on destroy so `view` can finish finalizing.
     unsafe { view.set_data("plume-center", center) };
+    let view_destroy = view.clone();
+    view.connect_destroy(move |_| {
+        unsafe {
+            let _ = view_destroy.steal_data::<Rc<Center>>("plume-center");
+        }
+    });
     view.upcast()
 }

@@ -182,6 +182,10 @@ impl ImageApp {
     }
 
     fn load_path(self: &Rc<Self>, path: PathBuf, rescan: bool) {
+        self.load_path_at(path, rescan, None);
+    }
+
+    fn load_path_at(self: &Rc<Self>, path: PathBuf, rescan: bool, next_index: Option<usize>) {
         if path.as_os_str().is_empty() {
             return;
         }
@@ -213,11 +217,15 @@ impl ImageApp {
                             );
                             app.folder_files.replace(list);
                             app.cur_index.set(Some(idx));
+                        } else if let Some(idx) = next_index {
+                            app.cur_index.set(Some(idx));
                         }
                         app.texture.replace(Some(texture));
                         app.path.replace(Some(path.clone()));
                         app.fit_mode.set(true);
                         app.zoom.set(1.0);
+                        app.center_x.set(0.5);
+                        app.center_y.set(0.5);
                         let base = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -241,6 +249,7 @@ impl ImageApp {
                     }
                 }
                 Err(error) => {
+                    app.render();
                     app.info_lbl.set_text("Не удалось открыть изображение");
                     app.info_lbl.set_tooltip_text(Some(error.message()));
                     show_alert(
@@ -254,7 +263,7 @@ impl ImageApp {
     }
 
     fn step(self: &Rc<Self>, delta: isize) {
-        let target = {
+        let (target, next) = {
             let files = self.folder_files.borrow();
             let Some(current) = self.cur_index.get() else {
                 return;
@@ -264,10 +273,9 @@ impl ImageApp {
             }
             let n = files.len() as isize;
             let next = (current as isize + delta).rem_euclid(n) as usize;
-            self.cur_index.set(Some(next));
-            files[next].clone()
+            (files[next].clone(), next)
         };
-        self.load_path(target, false);
+        self.load_path_at(target, false, Some(next));
     }
 
     fn change_zoom(&self, factor: f64) {
@@ -338,11 +346,12 @@ impl ImageApp {
             return glib::Propagation::Proceed;
         }
         let key = key.to_lower();
-        if mods.contains(gdk::ModifierType::CONTROL_MASK)
-            && matches!(key, gdk::Key::o | gdk::Key::Cyrillic_shcha)
-        {
-            self.open_dialog();
-            return glib::Propagation::Stop;
+        if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+            if matches!(key, gdk::Key::o | gdk::Key::Cyrillic_shcha) {
+                self.open_dialog();
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
         }
         match key {
             gdk::Key::_1 => self.change_zoom(0.0),

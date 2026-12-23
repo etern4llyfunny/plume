@@ -2,7 +2,7 @@
 
 use crate::ui;
 use gtk::glib;
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::{FlockOperation, OFlags, flock};
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -15,8 +15,6 @@ const MAX_CLIPS: usize = 30;
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_IMAGE: usize = 16 * 1024 * 1024;
 const MAX_HISTORY: u64 = (MAX_CLIPS * (MAX_TEXT * 2 + 256)) as u64;
-const O_NOFOLLOW: i32 = 0o400000;
-const O_CLOEXEC: i32 = 0o2000000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipItem {
@@ -79,7 +77,7 @@ fn lock_cache(dir: &Path) -> Option<File> {
         .write(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
         .open(lock_path)
         .ok()?;
     flock(&file, FlockOperation::LockExclusive).ok()?;
@@ -219,7 +217,7 @@ pub fn bytes(item: &ClipItem) -> Option<glib::Bytes> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
         .open(&item.data)
         .ok()?;
     let data = read_limited(file, MAX_IMAGE)?;

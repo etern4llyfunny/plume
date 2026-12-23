@@ -25,8 +25,14 @@ struct ProgressState {
 }
 
 fn name_available(file: &gio::File) -> bool {
-    file.query_file_type(gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS, gio::Cancellable::NONE)
-        == gio::FileType::Unknown
+    match file.query_info(
+        "standard::type",
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(_) => false,
+        Err(err) => err.matches(gio::IOErrorEnum::NotFound),
+    }
 }
 
 fn unique_destination(directory: &gio::File, source: &gio::File) -> Option<gio::File> {
@@ -145,6 +151,7 @@ fn archive_files(files: &[gio::File], destination: &gio::File, name: Option<&str
         args.push(format!("./{}", base.to_string_lossy()));
     }
     let result = run_archive_command(&directory, &args).and_then(|()| {
+        plume::sync_path(&staged_path).map_err(|e| e.message().to_owned())?;
         staged
             .move_(
                 &archive,
@@ -152,7 +159,8 @@ fn archive_files(files: &[gio::File], destination: &gio::File, name: Option<&str
                 gio::Cancellable::NONE,
                 None,
             )
-            .map_err(|e| e.message().to_owned())
+            .map_err(|e| e.message().to_owned())?;
+        plume::sync_dir(&directory).map_err(|e| e.message().to_owned())
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&staged_path);
@@ -190,7 +198,12 @@ fn extract_archives(files: &[gio::File], destination: &gio::File) -> Result<(), 
             "-C".to_owned(),
             folder_path.to_string_lossy().into_owned(),
         ];
-        run_archive_command(&directory, &args)?;
+        if let Err(err) = run_archive_command(&directory, &args) {
+            let _ = std::fs::remove_dir(&folder_path);
+            return Err(err);
+        }
+        let _ = plume::sync_dir(&folder_path);
+        let _ = plume::sync_dir(&directory);
     }
     Ok(())
 }
@@ -202,29 +215,45 @@ fn run_job_worker(
     name: Option<&str>,
     cancel: &gio::Cancellable,
     progress: &Arc<Mutex<ProgressState>>,
-) -> Result<(), glib::Error> {
+) -> Result<Vec<String>, glib::Error> {
     let io_err = |msg: String| glib::Error::new(gio::IOErrorEnum::Failed, &msg);
     let destination = dest_uri.map(gio::File::for_uri);
     let files: Vec<gio::File> = file_uris.iter().map(|u| gio::File::for_uri(u)).collect();
+    let mut affected = Vec::new();
+    let mut record = |f: &gio::File| {
+        let uri = f.uri().to_string();
+        if !affected.contains(&uri) {
+            affected.push(uri);
+        }
+    };
+    if let Some(dest) = destination.as_ref() {
+        record(dest);
+    }
 
     match kind {
         JobKind::Mkdir => {
             let dest = destination.ok_or_else(|| io_err("Нет целевой папки.".into()))?;
             let folder_name = name.ok_or_else(|| io_err("Нет имени папки.".into()))?;
-            return dest
-                .child(folder_name)
-                .make_directory(gio::Cancellable::NONE);
+            dest.child(folder_name)
+                .make_directory(gio::Cancellable::NONE)?;
+            if let Some(path) = dest.path() {
+                let _ = plume::sync_dir(&path);
+            }
+            return Ok(affected);
         }
         JobKind::Archive => {
             let dest = destination.ok_or_else(|| io_err("Нет целевой папки.".into()))?;
-            return archive_files(&files, &dest, name).map_err(io_err);
+            archive_files(&files, &dest, name).map_err(io_err)?;
+            return Ok(affected);
         }
         JobKind::Extract => {
             let dest = destination.ok_or_else(|| io_err("Нет целевой папки.".into()))?;
-            return extract_archives(&files, &dest).map_err(io_err);
+            extract_archives(&files, &dest).map_err(io_err)?;
+            return Ok(affected);
         }
         JobKind::EmptyTrash => {
             let trash = gio::File::for_uri("trash:///");
+            record(&trash);
             let enumerator = trash.enumerate_children(
                 "standard::name",
                 gio::FileQueryInfoFlags::NONE,
@@ -233,7 +262,7 @@ fn run_job_worker(
             while let Some(info) = enumerator.next_file(gio::Cancellable::NONE)? {
                 delete_recursive(&trash.child(info.name())).map_err(io_err)?;
             }
-            return Ok(());
+            return Ok(affected);
         }
         _ => {}
     }
@@ -245,14 +274,19 @@ fn run_job_worker(
                 "Операция отменена.",
             ));
         }
+        if let Some(parent) = file.parent() {
+            record(&parent);
+        }
         match kind {
             JobKind::Trash => {
+                record(&gio::File::for_uri("trash:///"));
                 file.trash(gio::Cancellable::NONE)?;
             }
             JobKind::Delete => {
                 delete_recursive(file).map_err(io_err)?;
             }
             JobKind::Restore => {
+                record(&gio::File::for_uri("trash:///"));
                 let info = file.query_info(
                     "trash::orig-path",
                     gio::FileQueryInfoFlags::NONE,
@@ -264,8 +298,12 @@ fn run_job_worker(
                         "Исходное расположение файла неизвестно.",
                     ));
                 };
+                let orig_file = gio::File::for_path(orig);
+                if let Some(orig_parent) = orig_file.parent() {
+                    record(&orig_parent);
+                }
                 file.move_(
-                    &gio::File::for_path(orig),
+                    &orig_file,
                     gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
                     gio::Cancellable::NONE,
                     None,
@@ -282,6 +320,9 @@ fn run_job_worker(
                         gio::Cancellable::NONE,
                         None,
                     )?;
+                    if let Some(path) = parent.path() {
+                        let _ = plume::sync_dir(&path);
+                    }
                 }
             }
             JobKind::Copy | JobKind::Move => {
@@ -319,7 +360,7 @@ fn run_job_worker(
             _ => unreachable!(),
         }
     }
-    Ok(())
+    Ok(affected)
 }
 
 pub fn start_job(
@@ -410,6 +451,8 @@ pub fn start_job(
     let app_weak = Rc::downgrade(app);
     let gtk_app = app.application.clone();
     let job_cancel = cancel.clone();
+    let dest_uri_hint = dest_uri.clone();
+    let file_uris_hint = file_uris.clone();
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
             run_job_worker(
@@ -436,8 +479,8 @@ pub fn start_job(
             }
         }
 
-        match result {
-            Ok(()) => {
+        let affected_uris = match result {
+            Ok(uris) => {
                 if let Some(app) = app_weak.upgrade()
                     && kind == JobKind::Move
                     && app.clipboard_cut.get()
@@ -461,6 +504,7 @@ pub fn start_job(
                         app.clipboard_cut.set(false);
                     }
                 }
+                uris
             }
             Err(error) => {
                 if !error.matches(gio::IOErrorEnum::Cancelled) {
@@ -474,15 +518,29 @@ pub fn start_job(
                         gtk_app.send_notification(None, &note);
                     }
                 }
+                let mut uris = Vec::new();
+                if let Some(dest) = dest_uri_hint {
+                    uris.push(dest);
+                }
+                for u in &file_uris_hint {
+                    if let Some(parent) = gio::File::for_uri(u).parent() {
+                        uris.push(parent.uri().to_string());
+                    }
+                }
+                uris
             }
-        }
+        };
 
         if let Some(app) = app_weak.upgrade()
             && app.window.borrow().is_some()
         {
+            let affected_files: Vec<gio::File> = affected_uris
+                .iter()
+                .map(|u| gio::File::for_uri(u))
+                .collect();
             for tab in app.tabs.borrow().iter() {
                 let loc = tab.location.borrow().clone();
-                if !loc.is_native() {
+                if !loc.is_native() || affected_files.iter().any(|f| f.equal(&loc)) {
                     tab.directory.set_file(gio::File::NONE);
                     tab.directory.set_file(Some(&loc));
                 }

@@ -8,7 +8,7 @@ use std::{
     ffi::{CStr, CString, OsString},
     fs,
     io::Write,
-    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
+    os::unix::{ffi::OsStringExt, fs::{OpenOptionsExt, PermissionsExt}},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -156,9 +156,10 @@ fn parse_desktop_entry_meta(content: &str) -> DesktopEntryMeta {
     meta
 }
 
-fn update_desktop_entry_name(content: &str, new_name: &str) -> String {
+fn update_desktop_entry_name(content: &str, new_name: &str) -> Option<String> {
     let mut out = Vec::new();
     let mut in_main = false;
+    let mut saw_main = false;
     let mut wrote_name = false;
     for line in content.lines() {
         let trimmed = line.trim();
@@ -168,22 +169,29 @@ fn update_desktop_entry_name(content: &str, new_name: &str) -> String {
                 wrote_name = true;
             }
             in_main = trimmed == "[Desktop Entry]";
+            if in_main {
+                saw_main = true;
+            }
             out.push(line.to_owned());
             continue;
         }
-        if in_main {
-            if trimmed.starts_with("Name=") {
+        if in_main && let Some((k, _)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if key == "Name" {
                 if !wrote_name {
                     out.push(format!("Name={new_name}"));
                     wrote_name = true;
                 }
                 continue;
             }
-            if trimmed.starts_with("Name[") && trimmed.contains('=') {
+            if key.starts_with("Name[") && key.ends_with(']') {
                 continue;
             }
         }
         out.push(line.to_owned());
+    }
+    if !saw_main {
+        return None;
     }
     if in_main && !wrote_name {
         out.push(format!("Name={new_name}"));
@@ -192,13 +200,13 @@ fn update_desktop_entry_name(content: &str, new_name: &str) -> String {
     if content.ends_with('\n') || !text.is_empty() {
         text.push('\n');
     }
-    text
+    Some(text)
 }
 
-fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+fn unique_dest_path(dir: &Path, filename: &str) -> Option<PathBuf> {
     let candidate = dir.join(filename);
     if fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
+        return Some(candidate);
     }
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
@@ -210,10 +218,10 @@ fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
         };
         let next = dir.join(name);
         if fs::symlink_metadata(&next).is_err() {
-            return next;
+            return Some(next);
         }
     }
-    candidate
+    None
 }
 
 fn parse_clipboard_uris(text: &str, gnome_files: bool) -> (bool, Vec<gio::File>) {
@@ -496,21 +504,27 @@ fn transfer_into_desktop(
         let src_path = source.path();
         let is_shortcut = src_path.as_deref().is_some_and(is_desktop_file);
         let dest_path = if is_move
-            && source.parent().is_some_and(|p| p == gio::File::for_path(&dir))
+            && source
+                .parent()
+                .is_some_and(|p| p.equal(&gio::File::for_path(&dir)))
         {
             continue;
         } else {
             unique_dest_path(&dir, &base_str)
+                .ok_or_else(|| "Не удалось подобрать свободное имя файла.".to_owned())?
         };
         let dest = gio::File::for_path(&dest_path);
         if is_shortcut && !is_move {
             let src = src_path.unwrap();
-            fs::copy(&src, &dest_path).map_err(|e| e.to_string())?;
-            if let Ok(meta) = fs::metadata(&dest_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(perms.mode() | 0o111);
-                let _ = fs::set_permissions(&dest_path, perms);
-            }
+            let bytes = fs::read(&src).map_err(|e| e.to_string())?;
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&dest_path)
+                .map_err(|e| e.to_string())?;
+            out.write_all(&bytes).map_err(|e| e.to_string())?;
+            let _ = out.sync_all();
         } else {
             plume::transfer_file(source, &dest, is_move, &cancel, |_, _| {})
                 .map_err(|e| e.message().to_owned())?;
@@ -625,14 +639,8 @@ fn load_positions() -> HashMap<String, IconPlacement> {
 
 fn save_positions(map: &HashMap<String, IconPlacement>) {
     let path = positions_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("ini.tmp");
-    if let Ok(mut file) = fs::File::create(&tmp)
-        && file.write_all(format_positions(map).as_bytes()).is_ok()
-    {
-        let _ = fs::rename(&tmp, &path);
+    if let Err(err) = plume::runtime::write_changed(&path, &format_positions(map)) {
+        eprintln!("plume-desktop: positions: {err}");
     }
 }
 
@@ -932,6 +940,25 @@ impl Output {
             gdk::FileList::static_type(),
             gdk::DragAction::COPY | gdk::DragAction::MOVE,
         );
+        let chosen_action = Rc::new(Cell::new(gdk::DragAction::COPY));
+        let action_motion = chosen_action.clone();
+        drop_target.connect_motion(move |target, _, _| {
+            let action = target
+                .current_drop()
+                .map(|drop| drop.actions())
+                .map(|actions| {
+                    if actions.contains(gdk::DragAction::MOVE)
+                        && !actions.contains(gdk::DragAction::COPY)
+                    {
+                        gdk::DragAction::MOVE
+                    } else {
+                        gdk::DragAction::COPY
+                    }
+                })
+                .unwrap_or(gdk::DragAction::COPY);
+            action_motion.set(action);
+            action
+        });
         drop_target.connect_drop(glib::clone!(
             #[weak]
             output,
@@ -947,9 +974,11 @@ impl Output {
                 if files.is_empty() {
                     return false;
                 }
-                let is_move = target
-                    .current_drop()
-                    .is_some_and(|drop| drop.actions() == gdk::DragAction::MOVE);
+                let is_move = chosen_action.get() == gdk::DragAction::MOVE
+                    || target.current_drop().is_some_and(|drop| {
+                        let a = drop.actions();
+                        a.contains(gdk::DragAction::MOVE) && !a.contains(gdk::DragAction::COPY)
+                    });
                 let cell = output.metrics(desktop.margins.get()).pixel_to_cell(x, y);
                 let placement = IconPlacement {
                     monitor: output.connector(),
@@ -1512,12 +1541,20 @@ struct Desktop {
     undo_stack: RefCell<Vec<UndoAction>>,
     clipboard_provider: RefCell<Option<gdk::ContentProvider>>,
     pending: RefCell<Option<glib::SourceId>>,
+    desktop_monitor: RefCell<Option<gio::FileMonitor>>,
+    reload_timer: RefCell<Option<glib::SourceId>>,
 }
 
 impl Drop for Desktop {
     fn drop(&mut self) {
         if let Some(id) = self.pending.borrow_mut().take() {
             id.remove();
+        }
+        if let Some(id) = self.reload_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(mon) = self.desktop_monitor.borrow_mut().take() {
+            mon.cancel();
         }
     }
 }
@@ -2216,27 +2253,49 @@ impl Desktop {
                 let Ok((stream, _)) = res else {
                     return;
                 };
-                let mut buf = Vec::with_capacity(64 * 1024);
-                let _ = stream.read_all_async(
-                    vec![0u8; 64 * 1024],
-                    glib::Priority::DEFAULT,
-                    gio::Cancellable::NONE,
-                    move |read_res| {
-                        let Ok((chunk, count, None)) = read_res else {
-                            return;
-                        };
-                        buf.extend_from_slice(&chunk[..count]);
-                        let Ok(text) = String::from_utf8(buf) else {
-                            return;
-                        };
-                        let (is_move, files) = parse_clipboard_uris(&text, gnome_files);
-                        if !files.is_empty()
-                            && let Some(desktop) = desktop_ref.upgrade()
-                        {
-                            desktop.handle_paste_or_drop(files, is_move, desired);
-                        }
-                    },
-                );
+                const CLIP_LIMIT: usize = 4 * 1024 * 1024;
+                fn read_more(
+                    stream: gio::InputStream,
+                    mut buf: Vec<u8>,
+                    gnome_files: bool,
+                    desktop_ref: std::rc::Weak<Desktop>,
+                    desired: Option<IconPlacement>,
+                ) {
+                    stream.clone().read_all_async(
+                        vec![0u8; 64 * 1024],
+                        glib::Priority::DEFAULT,
+                        gio::Cancellable::NONE,
+                        move |read_res| {
+                            let Ok((chunk, count, None)) = read_res else {
+                                return;
+                            };
+                            if buf.len().saturating_add(count) > CLIP_LIMIT {
+                                if let Some(desktop) = desktop_ref.upgrade() {
+                                    desktop.show_error("Список файлов в буфере слишком большой.");
+                                }
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..count]);
+                            if count == chunk.len() {
+                                read_more(stream, buf, gnome_files, desktop_ref, desired);
+                                return;
+                            }
+                            let Ok(text) = String::from_utf8(buf) else {
+                                if let Some(desktop) = desktop_ref.upgrade() {
+                                    desktop.show_error("Не удалось прочитать список файлов из буфера.");
+                                }
+                                return;
+                            };
+                            let (is_move, files) = parse_clipboard_uris(&text, gnome_files);
+                            if !files.is_empty()
+                                && let Some(desktop) = desktop_ref.upgrade()
+                            {
+                                desktop.handle_paste_or_drop(files, is_move, desired);
+                            }
+                        },
+                    );
+                }
+                read_more(stream, Vec::new(), gnome_files, desktop_ref, desired);
             },
         );
     }
@@ -2331,19 +2390,41 @@ impl Desktop {
                 }
                 let result: Result<(), String> = if entry.desktop_entry {
                     fs::read_to_string(&old_path)
+                        .map_err(|e| e.to_string())
                         .and_then(|old_content| {
-                            let updated = update_desktop_entry_name(&old_content, &name);
+                            let updated = update_desktop_entry_name(&old_content, &name)
+                                .ok_or_else(|| "В ярлыке отсутствует секция [Desktop Entry].".to_owned())?;
                             if updated == old_content {
                                 return Ok(());
                             }
-                            fs::write(&old_path, updated).map(|_| {
-                                desktop.push_undo(UndoAction::RestoreDesktopEntry {
-                                    path: old_path.clone(),
-                                    old_content,
-                                });
-                            })
+                            let mode = fs::metadata(&old_path)
+                                .map(|m| m.permissions().mode() & 0o777)
+                                .unwrap_or(0o644);
+                            let tmp = old_path.with_file_name(format!(
+                                ".plume-desktop-{}.tmp",
+                                glib::uuid_string_random()
+                            ));
+                            fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(mode)
+                                .open(&tmp)
+                                .and_then(|mut f| {
+                                    f.write_all(updated.as_bytes())?;
+                                    f.sync_all()
+                                })
+                                .and_then(|_| fs::rename(&tmp, &old_path))
+                                .map(|_| {
+                                    desktop.push_undo(UndoAction::RestoreDesktopEntry {
+                                        path: old_path.clone(),
+                                        old_content,
+                                    });
+                                })
+                                .map_err(|e| {
+                                    let _ = fs::remove_file(&tmp);
+                                    e.to_string()
+                                })
                         })
-                        .map_err(|e| e.to_string())
                 } else {
                     let Some(parent) = old_path.parent() else {
                         return;
@@ -2740,9 +2821,53 @@ impl Desktop {
     }
 
     fn update_icons(self: &Rc<Self>) {
+        if let Some(id) = self.reload_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(mon) = self.desktop_monitor.borrow_mut().take() {
+            mon.cancel();
+        }
         let enabled = plume::pref(c"desktop.ini", c"show_icons", c"false") == "true";
         self.show_icons.set(enabled);
         let folder = enabled.then(desktop_dir).flatten().map(gio::File::for_path);
+        // GtkDirectoryList's internal monitor stops updating after an atomic
+        // rename replaces a tracked file (observed on GTK 4.24.2 / GLib 2.90.2).
+        if let Some(dir) = folder.as_ref()
+            && let Ok(monitor) =
+                dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+        {
+            self.files.set_monitored(false);
+            let weak = Rc::downgrade(self);
+            let watch_dir = dir.clone();
+            monitor.connect_changed(move |_, _, _, event| {
+                if event == gio::FileMonitorEvent::ChangesDoneHint {
+                    return;
+                }
+                let Some(desktop) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(id) = desktop.reload_timer.borrow_mut().take() {
+                    id.remove();
+                }
+                let weak_inner = Rc::downgrade(&desktop);
+                let reload_dir = watch_dir.clone();
+                let id = glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                    let Some(desktop) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    desktop.reload_timer.borrow_mut().take();
+                    if !desktop.show_icons.get() {
+                        return;
+                    }
+                    desktop.files.set_file(gio::File::NONE);
+                    desktop.files.set_file(Some(&reload_dir));
+                });
+                desktop.reload_timer.replace(Some(id));
+            });
+            self.desktop_monitor.replace(Some(monitor));
+        } else {
+            self.files.set_monitored(true);
+        }
         self.files.set_file(folder.as_ref());
         self.schedule_icons();
     }
@@ -2788,7 +2913,8 @@ impl Desktop {
 
     fn monitors_changed(self: &Rc<Self>, monitors: &gio::ListModel) {
         self.cancel_drag();
-        self.outputs.borrow_mut().clear();
+        let old = std::mem::take(&mut *self.outputs.borrow_mut());
+        drop(old);
         let mut created = Vec::with_capacity(monitors.n_items() as usize);
         for index in 0..monitors.n_items() {
             if let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() {
@@ -2848,6 +2974,8 @@ fn activate(app: &gtk::Application) {
         undo_stack: RefCell::new(Vec::new()),
         clipboard_provider: RefCell::new(None),
         pending: RefCell::new(None),
+        desktop_monitor: RefCell::new(None),
+        reload_timer: RefCell::new(None),
     });
 
     desktop.files.connect_items_changed(glib::clone!(
@@ -3010,7 +3138,7 @@ mod tests {
         assert_eq!(meta.name.as_deref(), Some("Docs"));
         assert_eq!(meta.icon.as_deref(), Some("folder"));
         assert_eq!(meta.url.as_deref(), Some("file:///home/u/Docs"));
-        let updated = update_desktop_entry_name(src, "Проекты");
+        let updated = update_desktop_entry_name(src, "Проекты").unwrap();
         assert!(updated.contains("Name=Проекты\n"));
         assert!(!updated.contains("Name[ru]="));
         assert!(updated.contains("URL=file:///home/u/Docs\n"));

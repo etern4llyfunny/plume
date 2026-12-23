@@ -41,8 +41,9 @@ fn activate(app: &gtk::Application) {
             #[weak]
             window,
             move |_| {
-                plume::start(c"plume-settings", Some(page));
-                window.close();
+                if plume::start(c"plume-settings", Some(page)) {
+                    window.close();
+                }
             }
         ));
         footer.append(&button);

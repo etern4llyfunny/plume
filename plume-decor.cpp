@@ -20,6 +20,7 @@
 extern "C" {
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_keyboard.h>
+#include <wlr/interfaces/wlr_keyboard.h>
 }
 
 #include <linux/input-event-codes.h>
@@ -30,6 +31,7 @@ extern "C" {
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -770,6 +772,31 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         return info;
     }
 
+    static std::string json_escape(const std::string& input) {
+        std::string out;
+        out.reserve(input.size() + 4);
+        for (unsigned char c : input) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[7];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out.push_back((char)c);
+                    }
+            }
+        }
+        return out;
+    }
+
     void sync_kbd_runtime_and_signal(bool trigger_caps_osd) {
         KbdInfo info = query_kbd_info();
         const bool group_changed = ((int)info.group != last_kbd_group);
@@ -780,13 +807,21 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
             last_kbd_group = (int)info.group;
             const char *rt = std::getenv("PLUME_RUNTIME");
             if (rt && *rt) {
-                std::ofstream out(std::string(rt) + "/kbd_layout.json", std::ios::trunc);
+                std::string final_path = std::string(rt) + "/kbd_layout.json";
+                std::string tmp_path = final_path + ".tmp";
+                std::ofstream out(tmp_path, std::ios::trunc);
                 if (out) {
                     out << "{\"group\":" << info.group
                         << ",\"count\":" << info.count
-                        << ",\"code\":\"" << info.code << "\""
-                        << ",\"name\":\"" << info.name << "\""
+                        << ",\"code\":\"" << json_escape(info.code) << "\""
+                        << ",\"name\":\"" << json_escape(info.name) << "\""
                         << ",\"caps\":" << (info.caps ? "true" : "false") << "}\n";
+                    out.close();
+                    if (out) {
+                        std::rename(tmp_path.c_str(), final_path.c_str());
+                    } else {
+                        std::remove(tmp_path.c_str());
+                    }
                 }
             }
             if (rt && *rt && last_caps_state != -1)
@@ -796,8 +831,7 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
             bool first_init = (last_caps_state == -1);
             last_caps_state = (int)info.caps;
             if (!first_init && trigger_caps_osd) {
-                std::string cmd = std::string("plume-osd caps ") + (info.caps ? "on" : "off") + " >/dev/null 2>&1 &";
-                std::system(cmd.c_str());
+                wf::get_core().run(std::string("plume-osd caps ") + (info.caps ? "on" : "off"));
             }
         }
     }
@@ -935,15 +969,11 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
             if (kbd && kbd->keymap) {
                 uint32_t count = std::max<uint32_t>(1, xkb_keymap_num_layouts(kbd->keymap));
                 uint32_t next = (kbd->modifiers.group + 1) % count;
-                kbd->modifiers.group = next;
-                if (kbd->xkb_state) {
-                    xkb_state_update_mask(kbd->xkb_state,
-                        kbd->modifiers.depressed,
-                        kbd->modifiers.latched,
-                        kbd->modifiers.locked,
-                        0, 0, next);
-                }
-                wlr_seat_keyboard_notify_modifiers(wf::get_core().seat->seat, &kbd->modifiers);
+                wlr_keyboard_notify_modifiers(kbd,
+                    kbd->modifiers.depressed,
+                    kbd->modifiers.latched,
+                    kbd->modifiers.locked,
+                    next);
             }
             sync_kbd_runtime_and_signal(false);
             KbdInfo info = query_kbd_info();

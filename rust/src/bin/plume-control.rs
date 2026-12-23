@@ -66,7 +66,8 @@ fn parse_status(kind: TileKind, output: Option<&str>, is_light: bool) -> TileVie
         }
         TileKind::Quiet => {
             let available = output.is_some();
-            let active = available && output.is_some_and(|text| text.contains("do-not-disturb"));
+            let active =
+                available && output.is_some_and(|text| text.lines().any(|l| l.trim() == "do-not-disturb"));
             let icon = if active {
                 "notifications-disabled-symbolic"
             } else {
@@ -147,12 +148,35 @@ impl Tile {
         let active = self.active.get();
         let action = if active { "off" } else { "on" };
         if self.kind == TileKind::Dark {
+            let prev_mode = if active { c"dark" } else { c"light" };
             let next_mode = if active { c"light" } else { c"dark" };
             if plume::set_pref(c"theme.ini", c"mode", next_mode).is_err() {
                 self.error.set_visible(true);
                 return;
             }
-            let _ = plume::sync_wallpaper_for_mode(active);
+            if plume::sync_wallpaper_for_mode(active).is_err() {
+                let _ = plume::set_pref(c"theme.ini", c"mode", prev_mode);
+                self.error.set_visible(true);
+                return;
+            }
+            self.button.set_sensitive(false);
+            let weak = Rc::downgrade(self);
+            if let Ok(proc) = gio::Subprocess::newv(
+                &[std::ffi::OsStr::new("plume-apply-theme")],
+                gio::SubprocessFlags::NONE,
+            ) {
+                proc.wait_check_async(gio::Cancellable::NONE, move |res| {
+                    if let Some(tile) = weak.upgrade() {
+                        tile.error.set_visible(res.is_err());
+                        tile.refresh();
+                    }
+                });
+            } else {
+                let _ = plume::set_pref(c"theme.ini", c"mode", prev_mode);
+                self.error.set_visible(true);
+                self.refresh();
+            }
+            return;
         }
         self.button.set_sensitive(false);
         let wifi_argv;
@@ -167,7 +191,7 @@ impl Tile {
                 &bt_argv
             }
             TileKind::Quiet => &["makoctl", "mode", "-t", "do-not-disturb"],
-            TileKind::Dark => &["plume-apply-theme"],
+            TileKind::Dark => unreachable!(),
         };
         let weak = Rc::downgrade(self);
         plume::query(&self.button, command, move |output| {
@@ -232,7 +256,7 @@ fn open_button(
 }
 
 fn activate(app: &gtk::Application) {
-    if let Some(previous) = app.active_window() {
+    if let Some(previous) = app.windows().first() {
         previous.close();
         return;
     }

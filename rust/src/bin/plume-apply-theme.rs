@@ -272,14 +272,23 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
     let _ = fs::create_dir_all(&dir);
     let mut css = fs::read_to_string(root_dir().join("config/waybar/style.css")).unwrap_or_default();
     let alpha_byte = ((255.0 * (panel.opacity as f64) / 100.0).round() as i64).clamp(0, 255);
-    let base_hex = format!("{}{:02x}", p["base"], alpha_byte);
+    let base_hex = &p["base"];
+    let br = u8::from_str_radix(&base_hex[1..3], 16).unwrap_or(22);
+    let bg = u8::from_str_radix(&base_hex[3..5], 16).unwrap_or(24);
+    let bb = u8::from_str_radix(&base_hex[5..7], 16).unwrap_or(28);
+    let alpha_css = format!("{:.3}", (alpha_byte as f64) / 255.0);
+    let base_color = if alpha_byte >= 255 {
+        base_hex.clone()
+    } else {
+        format!("rgba({br}, {bg}, {bb}, {alpha_css})")
+    };
     let warning = if p["mode"] == "light" {
         "#925400"
     } else {
         "#f1bf6a"
     };
     for (name, color) in [
-        ("base", base_hex.as_str()),
+        ("base", base_color.as_str()),
         ("border", p["border"].as_str()),
         ("hover", p["hover"].as_str()),
         ("text", p["fg"].as_str()),

@@ -300,6 +300,19 @@ impl OsdState {
                 return;
             };
             self.phase.set(Phase::Backlight);
+            let weak_wd = Rc::downgrade(self);
+            let watchdog = glib::timeout_add_seconds_local_once(6, move || {
+                if let Some(state) = weak_wd.upgrade() {
+                    state.watchdog.borrow_mut().take();
+                    state.show(
+                        "display-brightness-symbolic",
+                        "Подсветка не отвечает",
+                        -1,
+                        Some(""),
+                    );
+                }
+            });
+            self.watchdog.replace(Some(watchdog));
             let delta = if command == Command::Lighter {
                 "+5%"
             } else {
@@ -313,6 +326,9 @@ impl OsdState {
             let weak = Rc::downgrade(self);
             plume::query(&window, argv, move |output| {
                 let Some(state) = weak.upgrade() else { return };
+                if let Some(id) = state.watchdog.borrow_mut().take() {
+                    id.remove();
+                }
                 match output.as_deref().and_then(plume::brightness_percent) {
                     Some(percent) => {
                         state.show("display-brightness-symbolic", "Яркость экрана", percent, None);
@@ -365,8 +381,32 @@ fn main() -> glib::ExitCode {
     let handler_state = Rc::new(OsdState::default());
     app.connect_command_line(move |app, cmdline| {
         let args = cmdline.arguments();
-        let kind = args.get(1).and_then(|s| s.to_str()).unwrap_or("volume");
-        let action = args.get(2).and_then(|s| s.to_str()).unwrap_or("");
+        let kind = match args.get(1) {
+            Some(arg) => match arg.to_str() {
+                Some(s) => s,
+                None => {
+                    plume::cmdline_printerr(
+                        cmdline,
+                        c"plume-osd volume [up|down|mute] | mic [toggle] | brightness [up|down] | caps on|off\n",
+                    );
+                    return glib::ExitCode::from(2);
+                }
+            },
+            None => "volume",
+        };
+        let action = match args.get(2) {
+            Some(arg) => match arg.to_str() {
+                Some(s) => s,
+                None => {
+                    plume::cmdline_printerr(
+                        cmdline,
+                        c"plume-osd volume [up|down|mute] | mic [toggle] | brightness [up|down] | caps on|off\n",
+                    );
+                    return glib::ExitCode::from(2);
+                }
+            },
+            None => "",
+        };
         let command = (args.len() <= 3).then(|| Command::parse(kind, action)).flatten();
         let Some(command) = command else {
             plume::cmdline_printerr(

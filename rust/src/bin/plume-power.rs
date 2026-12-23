@@ -59,25 +59,48 @@ impl Action {
         }
     }
 
-    fn failed(self, error: glib::Error) {
+    fn failed(self, error: glib::Error, status_label: Option<&gtk::Label>) {
         let title = self.icon_and_title().1.to_string_lossy();
         let message = format!("Не удалось выполнить действие «{title}»");
-        eprintln!("plume-power: {message}: {error}");
+        let detail = format!("{message}: {}", error.message());
+        eprintln!("plume-power: {detail}");
+        if let Some(lbl) = status_label {
+            lbl.set_text(&detail);
+            lbl.set_visible(true);
+        }
         let argv = [OsStr::new("notify-send"), OsStr::new(&message)];
         let _ = gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE);
     }
 
-    fn run(self, window: &gtk::ApplicationWindow, pending: Rc<Cell<bool>>) {
+    fn run(
+        self,
+        window: &gtk::ApplicationWindow,
+        pending: Rc<Cell<bool>>,
+        status_label: &gtk::Label,
+    ) {
         let argv: Vec<_> = self.command().iter().map(OsStr::new).collect();
         let process = match gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE) {
             Ok(process) => process,
-            Err(error) => return self.failed(error),
+            Err(error) => return self.failed(error, Some(status_label)),
         };
         pending.set(true);
         let hold = window.application().unwrap().hold();
+        let pending_timeout = pending.clone();
+        let watchdog = if matches!(self, Self::Lock | Self::Suspend) {
+            Some(glib::timeout_add_seconds_local_once(5, move || {
+                pending_timeout.set(false);
+            }))
+        } else {
+            None
+        };
+        let status_weak = status_label.downgrade();
         process.wait_check_async(gio::Cancellable::NONE, move |result| {
+            if let Some(id) = watchdog {
+                id.remove();
+            }
             if let Err(error) = result {
-                self.failed(error);
+                let lbl = status_weak.upgrade();
+                self.failed(error, lbl.as_ref());
             }
             pending.set(false);
             drop(hold);
@@ -173,6 +196,9 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
     heading.set_margin_bottom(6);
     card.append(&heading);
 
+    let status_label = plume::label("", "error");
+    status_label.set_wrap(true);
+    status_label.set_visible(false);
     let confirmation = Rc::new(Confirmation::default());
     for &action in Action::available(nested) {
         let (icon, title) = action.icon_and_title();
@@ -180,6 +206,7 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
         if action == Action::PowerOff {
             button.add_css_class("destructive");
         }
+        let status_click = status_label.clone();
         button.connect_clicked(glib::clone!(
             #[weak]
             window,
@@ -189,12 +216,14 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
             pending,
             move |button| {
                 if window.is_visible() && !pending.get() && confirmation.confirmed(action, button) {
-                    action.run(&window, pending.clone());
+                    status_click.set_visible(false);
+                    action.run(&window, pending.clone(), &status_click);
                 }
             }
         ));
         card.append(&button);
     }
+    card.append(&status_label);
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);

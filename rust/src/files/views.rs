@@ -40,6 +40,25 @@ pub fn add_drop_target(widget: &impl IsA<gtk::Widget>, tab: &Rc<FileTab>) {
         gdk::FileList::static_type(),
         gdk::DragAction::COPY | gdk::DragAction::MOVE,
     );
+    let chosen_action = std::rc::Rc::new(std::cell::Cell::new(gdk::DragAction::COPY));
+    let action_motion = chosen_action.clone();
+    target.connect_motion(move |target, _, _| {
+        let action = target
+            .current_drop()
+            .map(|drop| drop.actions())
+            .map(|actions| {
+                if actions.contains(gdk::DragAction::MOVE)
+                    && !actions.contains(gdk::DragAction::COPY)
+                {
+                    gdk::DragAction::MOVE
+                } else {
+                    gdk::DragAction::COPY
+                }
+            })
+            .unwrap_or(gdk::DragAction::COPY);
+        action_motion.set(action);
+        action
+    });
     target.connect_drop(glib::clone!(
         #[weak]
         tab,
@@ -53,9 +72,13 @@ pub fn add_drop_target(widget: &impl IsA<gtk::Widget>, tab: &Rc<FileTab>) {
             if files.is_empty() {
                 return false;
             }
-            let is_move = target
-                .current_drop()
-                .is_some_and(|drop| drop.actions() == gdk::DragAction::MOVE);
+            let is_move = chosen_action.get() == gdk::DragAction::MOVE
+                || target
+                    .current_drop()
+                    .is_some_and(|drop| {
+                        let a = drop.actions();
+                        a.contains(gdk::DragAction::MOVE) && !a.contains(gdk::DragAction::COPY)
+                    });
             let Some(app) = tab.app.upgrade() else {
                 return false;
             };

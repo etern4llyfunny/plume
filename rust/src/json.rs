@@ -321,6 +321,9 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated unicode escape".to_owned())?;
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hex escape".to_owned());
+        }
         let s = std::str::from_utf8(slice).map_err(|_| "invalid unicode escape".to_owned())?;
         let val = u16::from_str_radix(s, 16).map_err(|_| "invalid hex escape".to_owned())?;
         self.pos += 4;

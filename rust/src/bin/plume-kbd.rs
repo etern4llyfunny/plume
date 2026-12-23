@@ -15,8 +15,20 @@ fn main() -> ExitCode {
         request("keyboard", Vec::new());
         return ExitCode::SUCCESS;
     }
+    if cmd != "get" {
+        eprintln!("plume-kbd: ожидалось get или next");
+        return ExitCode::from(2);
+    }
 
-    let info = call("plume/get-keyboard", None).unwrap_or_else(|_| Value::Object(Vec::new()));
+    let Ok(info) = call("plume/get-keyboard", None) else {
+        let payload = Value::obj(vec![
+            ("text", Value::Str("?".to_owned())),
+            ("tooltip", Value::Str("Раскладка недоступна".to_owned())),
+            ("class", Value::Str("unavailable".to_owned())),
+        ]);
+        println!("{}", payload.to_compact_string());
+        return ExitCode::SUCCESS;
+    };
     let code = info
         .get("code")
         .and_then(Value::as_str)
@@ -26,7 +38,7 @@ fn main() -> ExitCode {
             c,
             info.get("name").and_then(Value::as_str).unwrap_or(""),
         ),
-        None => ("EN", "English (US)"),
+        None => ("?", "Неизвестно"),
     };
     let caps = info
         .get("caps")

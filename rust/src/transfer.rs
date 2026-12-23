@@ -1,7 +1,7 @@
 //! Safe file copy and cross-device move (pure Rust replacement for `plume-transfer.c`).
 
 use gtk::{gio, glib, prelude::*};
-use std::{fs, os::unix::fs::DirBuilderExt};
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
 const ATTRIBUTES: &str = "standard::type,id::file,etag::value,unix::mode";
 
@@ -52,6 +52,34 @@ fn io_to_glib(err: std::io::Error) -> glib::Error {
     glib::Error::new(enum_val, &err.to_string())
 }
 
+pub fn sync_path(path: &Path) -> Result<(), glib::Error> {
+    let meta = fs::symlink_metadata(path).map_err(io_to_glib)?;
+    if meta.file_type().is_file() {
+        let file = fs::File::open(path).map_err(io_to_glib)?;
+        file.sync_all().map_err(io_to_glib)?;
+    } else if meta.file_type().is_dir() {
+        sync_dir(path)?;
+    }
+    Ok(())
+}
+
+pub fn sync_dir(path: &Path) -> Result<(), glib::Error> {
+    let dir = match fs::File::open(path) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if matches!(err.raw_os_error(), Some(22 | 30 | 95 | 9)) {
+                return Ok(());
+            }
+            return Err(io_to_glib(err));
+        }
+    };
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(22 | 30 | 95 | 9)) => Ok(()),
+        Err(err) => Err(io_to_glib(err)),
+    }
+}
+
 fn copy_file<F: FnMut(i64, i64)>(
     source: &gio::File,
     target: &gio::File,
@@ -86,6 +114,12 @@ fn copy_file<F: FnMut(i64, i64)>(
         }
         return Err(err);
     }
+    if let Some(tmp_path) = tmp.path()
+        && let Err(err) = sync_path(&tmp_path)
+    {
+        let _ = tmp.delete(gio::Cancellable::NONE);
+        return Err(err);
+    }
     if let Err(err) = tmp.move_(
         target,
         gio::FileCopyFlags::NOFOLLOW_SYMLINKS | gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE,
@@ -94,6 +128,9 @@ fn copy_file<F: FnMut(i64, i64)>(
     ) {
         let _ = tmp.delete(gio::Cancellable::NONE);
         return Err(err);
+    }
+    if let Some(parent_path) = parent.path() {
+        sync_dir(&parent_path)?;
     }
     Ok(())
 }
@@ -141,6 +178,11 @@ fn copy_tree<F: FnMut(i64, i64)>(
             gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
             Some(cancel),
         );
+        if target.is_native()
+            && let Some(path) = target.path()
+        {
+            sync_dir(&path)?;
+        }
     } else if ftype == gio::FileType::Regular || ftype == gio::FileType::SymbolicLink {
         copy_file(source, target, cancel, progress)?;
     } else {

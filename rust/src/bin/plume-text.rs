@@ -81,6 +81,7 @@ struct TextApp {
     pending: RefCell<Option<Rc<TextTab>>>,
     closing: Cell<Closing>,
     close_index: Cell<usize>,
+    pending_gen: Cell<u64>,
     opening: Cell<bool>,
 }
 
@@ -174,17 +175,25 @@ impl TextApp {
     }
 
     fn open_file(self: &Rc<Self>, file: &gio::File) {
-        let Some(path) = file.path() else {
+        let Some(raw_path) = file.path() else {
             self.show_error(
                 "Не удалось открыть документ",
                 "Выбери файл на подключённом диске.",
             );
             return;
         };
+        let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
         let existing = {
             let tabs = self.tabs.borrow();
             tabs.iter()
-                .position(|tab| tab.path.borrow().as_deref() == Some(path.as_path()))
+                .position(|tab| {
+                    tab.path
+                        .borrow()
+                        .as_deref()
+                        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                        .as_deref()
+                        == Some(path.as_path())
+                })
                 .map(|idx| (idx as u32, tabs[idx].view.clone()))
         };
         if let Some((idx, view)) = existing {
@@ -192,27 +201,57 @@ impl TextApp {
             view.grab_focus();
             return;
         }
-        let (bytes, etag) = match file.load_contents(gio::Cancellable::NONE) {
-            Ok(data) => data,
+        let info = match file.query_info(
+            "standard::type,standard::size",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        ) {
+            Ok(info) => info,
             Err(error) => {
                 self.show_error("Не удалось открыть документ", error.message());
                 return;
             }
         };
-        let text = if bytes.len() <= i32::MAX as usize {
-            std::str::from_utf8(&bytes).ok()
-        } else {
-            None
-        };
-        let Some(text) = text else {
+        const MAX_DOC_BYTES: i64 = 64 * 1024 * 1024;
+        if info.file_type() != gio::FileType::Regular {
             self.show_error(
                 "Не удалось открыть документ",
-                "Нужен текстовый файл в кодировке UTF-8.",
+                "Выбери обычный текстовый файл.",
             );
             return;
-        };
-        let tab = self.add_tab(Some(path), text);
-        tab.etag.replace(etag);
+        }
+        if info.size() > MAX_DOC_BYTES {
+            self.show_error(
+                "Файл слишком большой",
+                "Редактор поддерживает текстовые файлы размером до 64 МиБ.",
+            );
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        file.load_contents_async(gio::Cancellable::NONE, move |res| {
+            let Some(app) = weak.upgrade() else { return };
+            let (bytes, etag) = match res {
+                Ok(data) => data,
+                Err(error) => {
+                    app.show_error("Не удалось открыть документ", error.message());
+                    return;
+                }
+            };
+            let text = if bytes.len() <= MAX_DOC_BYTES as usize && !bytes.contains(&0) {
+                std::str::from_utf8(&bytes).ok()
+            } else {
+                None
+            };
+            let Some(text) = text else {
+                app.show_error(
+                    "Не удалось открыть документ",
+                    "Нужен текстовый файл в кодировке UTF-8 без нулевых байтов.",
+                );
+                return;
+            };
+            let tab = app.add_tab(Some(path), text);
+            tab.etag.replace(etag);
+        });
     }
 
     fn save_tab(&self, tab: &Rc<TextTab>, file: &gio::File) -> bool {
@@ -258,6 +297,7 @@ impl TextApp {
     }
 
     fn cancel_operation(&self) {
+        self.pending_gen.set(self.pending_gen.get().wrapping_add(1));
         self.pending.borrow_mut().take();
         self.closing.set(Closing::None);
     }
@@ -309,8 +349,12 @@ impl TextApp {
         }
         let dialog = builder.build();
         let weak = Rc::downgrade(self);
+        let epoch = self.pending_gen.get();
         dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
             let Some(app) = weak.upgrade() else { return };
+            if app.pending_gen.get() != epoch {
+                return;
+            }
             match result {
                 Ok(file) => {
                     let ok = app
@@ -393,8 +437,12 @@ impl TextApp {
             .default_button(2)
             .build();
         let weak = Rc::downgrade(self);
+        let epoch = self.pending_gen.get();
         dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |choice| {
             let Some(app) = weak.upgrade() else { return };
+            if app.pending_gen.get() != epoch {
+                return;
+            }
             match choice {
                 Ok(2) => app.save_pending(false),
                 Ok(1) => app.finish_operation(true),
@@ -609,6 +657,7 @@ fn ensure_window(gtk_app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<TextApp
         pending: RefCell::default(),
         closing: Cell::new(Closing::None),
         close_index: Cell::new(0),
+        pending_gen: Cell::new(0),
         opening: Cell::new(false),
     });
 
@@ -731,7 +780,7 @@ fn main() -> glib::ExitCode {
         move |gtk_app, files, _| {
             let app = ensure_window(gtk_app, &state);
             if app.closing.get() == Closing::Window {
-                app.closing.set(Closing::None);
+                app.cancel_operation();
             }
             for file in files {
                 app.open_file(file);

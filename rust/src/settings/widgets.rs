@@ -205,6 +205,8 @@ pub fn run_command_capture(argv: &[&str]) -> String {
     Command::new(prog)
         .args(args)
         .output()
+        .ok()
+        .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
 }
@@ -220,16 +222,15 @@ pub fn run_command_success(argv: &[&str]) -> bool {
 }
 
 pub fn run_command_background(argv: &[&str]) -> bool {
-    let Some((prog, args)) = argv.split_first() else {
+    let os_args: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsStr::new).collect();
+    if os_args.is_empty() {
         return false;
-    };
-    Command::new(prog)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+    }
+    gtk::gio::Subprocess::newv(
+        &os_args,
+        gtk::gio::SubprocessFlags::STDOUT_SILENCE | gtk::gio::SubprocessFlags::STDERR_SILENCE,
+    )
+    .is_ok()
 }
 
 pub fn format_units_scale(scale: &gtk::Scale, unit: &'static str) {

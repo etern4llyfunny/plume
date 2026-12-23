@@ -542,8 +542,11 @@ fn file_arguments(files: &gdk::FileList) -> Option<String> {
 
 fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
     // Intercept paste-clipboard to confirm multiline pastes.
-    let term_paste = terminal.clone();
+    let term_paste = terminal.downgrade();
     terminal.connect_local("paste-clipboard", false, move |_| {
+        let Some(term_paste) = term_paste.upgrade() else {
+            return None;
+        };
         let confirm = unsafe {
             term_paste
                 .data::<bool>("confirm-paste")
@@ -562,10 +565,13 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
             return None;
         }
         unsafe { term_paste.set_data("paste-pending", true) };
-        let term_cb = term_paste.clone();
+        let term_cb = term_paste.downgrade();
         term_paste
             .clipboard()
             .read_text_async(gio::Cancellable::NONE, move |res| {
+                let Some(term_cb) = term_cb.upgrade() else {
+                    return;
+                };
                 let text = res.ok().flatten();
                 let Some(text) = text.filter(|t| !t.is_empty()) else {
                     unsafe { term_cb.set_data("paste-pending", false) };
@@ -588,9 +594,12 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
                     .detail("При вставке терминал может сразу выполнить одну или несколько команд.")
                     .build();
                 let root = term_cb.root().and_downcast::<gtk::Window>();
-                let term_ans = term_cb.clone();
+                let term_ans = term_cb.downgrade();
                 let saved = text.to_string();
                 dialog.choose(root.as_ref(), gio::Cancellable::NONE, move |ans| {
+                    let Some(term_ans) = term_ans.upgrade() else {
+                        return;
+                    };
                     unsafe { term_ans.set_data("paste-pending", false) };
                     if ans == Ok(1) && can_paste(&term_ans) {
                         paste_text(&term_ans, &saved);
@@ -603,8 +612,11 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
     // File drag-and-drop -> shell-quoted arguments.
     let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     target.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let term_drop = terminal.clone();
+    let term_drop = terminal.downgrade();
     target.connect_drop(move |_, value, _, _| {
+        let Some(term_drop) = term_drop.upgrade() else {
+            return false;
+        };
         if !can_paste(&term_drop) {
             return false;
         }
@@ -640,8 +652,11 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
     let click = gtk::GestureClick::new();
     click.set_button(0);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let term_click = terminal.clone();
+    let term_click = terminal.downgrade();
     click.connect_pressed(move |gesture, presses, x, y| {
+        let Some(term_click) = term_click.upgrade() else {
+            return;
+        };
         if !gesture
             .current_event_state()
             .contains(gdk::ModifierType::CONTROL_MASK)
@@ -666,16 +681,16 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
 
     let group = gio::SimpleActionGroup::new();
     let open_act = gio::SimpleAction::new("open", Some(glib::VariantTy::STRING));
-    let term_open = terminal.clone();
+    let term_open = terminal.downgrade();
     open_act.connect_activate(move |_, param| {
-        if let Some(addr) = param.and_then(|v| v.get::<String>()) {
+        if let (Some(term_open), Some(addr)) = (term_open.upgrade(), param.and_then(|v| v.get::<String>())) {
             open_link(&term_open, &addr);
         }
     });
     let copy_act = gio::SimpleAction::new("copy", Some(glib::VariantTy::STRING));
-    let term_copy = terminal.clone();
+    let term_copy = terminal.downgrade();
     copy_act.connect_activate(move |_, param| {
-        if let Some(addr) = param.and_then(|v| v.get::<String>()) {
+        if let (Some(term_copy), Some(addr)) = (term_copy.upgrade(), param.and_then(|v| v.get::<String>())) {
             term_copy.clipboard().set_text(&addr);
         }
     });
@@ -1163,6 +1178,12 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
     form.custom_cursor.set(ccur);
 
     unsafe { window.set_data("terminal-form", form) };
+    let win_destroy = window.clone();
+    window.connect_destroy(move |_| {
+        unsafe {
+            let _ = win_destroy.steal_data::<Rc<Form>>("terminal-form");
+        }
+    });
     window.present();
 }
 
@@ -1281,8 +1302,11 @@ pub fn connect_exit(terminal: &gtk::Widget, callback: impl Fn(i32) + 'static) {
 }
 
 pub fn connect_title(terminal: &gtk::Widget, callback: impl Fn(&str) + 'static) {
-    let term = terminal.clone();
+    let term = terminal.downgrade();
     terminal.connect_local("termprop-changed::xterm.title", false, move |values| {
+        let Some(term) = term.upgrade() else {
+            return None;
+        };
         if term.root().is_none() {
             return None;
         }

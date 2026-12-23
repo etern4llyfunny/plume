@@ -327,8 +327,8 @@ impl Network {
     }
 
     fn finish(self: &Rc<Self>, error: Option<glib::Error>) {
+        self.set_busy(false);
         if self.root.root().is_some() {
-            self.set_busy(false);
             self.render();
             if let Some(err) = error {
                 self.set_message(Some(err.message()));
@@ -457,12 +457,12 @@ impl Network {
             if personal || owe {
                 let security = nm_setting_wireless_security_new();
                 let security_obj: glib::Object = from_glib_none(security);
-                let method = if owe {
-                    "owe"
-                } else if flags & NM_802_11_AP_SEC_KEY_MGMT_SAE != 0 {
+                let method = if flags & NM_802_11_AP_SEC_KEY_MGMT_SAE != 0 {
                     "sae"
-                } else {
+                } else if personal {
                     "wpa-psk"
+                } else {
+                    "owe"
                 };
                 security_obj.set_property("key-mgmt", method);
                 if let Some(pw) = password
@@ -701,11 +701,10 @@ impl Network {
                     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
                 })
                 .unwrap_or_else(|| iface.clone().into_owned());
-            let mut ip = unsafe { nm_device_get_ip4_config(dev.ptr()) };
-            if ip.is_null() {
-                ip = unsafe { nm_device_get_ip6_config(dev.ptr()) };
-            }
-            let address = if !ip.is_null() {
+            let first_ip_addr = |ip: *mut GObject| -> Option<String> {
+                if ip.is_null() {
+                    return None;
+                }
                 let addrs = unsafe { nm_ip_config_get_addresses(ip) };
                 if !addrs.is_null() && unsafe { (*addrs).len } > 0 {
                     let first = unsafe { *(*addrs).pdata };
@@ -714,9 +713,10 @@ impl Network {
                 } else {
                     None
                 }
-            } else {
-                None
             };
+            let ip4 = unsafe { nm_device_get_ip4_config(dev.ptr()) };
+            let address = first_ip_addr(ip4)
+                .or_else(|| first_ip_addr(unsafe { nm_device_get_ip6_config(dev.ptr()) }));
             let desc = address.as_deref().unwrap_or(if active.is_some() {
                 "Подключение…"
             } else {

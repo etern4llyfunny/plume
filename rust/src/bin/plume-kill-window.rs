@@ -78,14 +78,32 @@ fn terminate_pid(raw_pid: i32, grace_ms: c_int) -> Result<(), String> {
 
     process::pidfd_send_signal(&fd, Signal::TERM).map_err(|e| e.to_string())?;
 
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(grace_ms.max(0) as u64);
     let mut pfd = PollFd {
         fd: fd.as_raw_fd(),
         events: POLLIN,
         revents: 0,
     };
-    let rc = unsafe { poll(&mut pfd, 1, grace_ms) };
-    if rc == 0 {
-        let _ = process::pidfd_send_signal(&fd, Signal::KILL);
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let _ = process::pidfd_send_signal(&fd, Signal::KILL);
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let timeout_ms = rem.as_millis().clamp(1, c_int::MAX as u128) as c_int;
+        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            break;
+        }
+        if rc == 0 {
+            let _ = process::pidfd_send_signal(&fd, Signal::KILL);
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            let _ = process::pidfd_send_signal(&fd, Signal::KILL);
+            break;
+        }
     }
     Ok(())
 }

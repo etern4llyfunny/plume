@@ -32,8 +32,9 @@ pub fn input_saved(app: &Rc<SettingsApp>, label: Option<&gtk::Label>, saved: boo
         .borrow()
         .as_ref()
         .is_some_and(|access| access == label);
+    let merged_typography = app.input_typography.get() || is_typography;
     app.input_status.replace(Some(label.clone()));
-    app.input_typography.set(is_typography);
+    app.input_typography.set(merged_typography);
     let label_weak = label.downgrade();
     let app_weak = Rc::downgrade(app);
     let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
@@ -41,13 +42,13 @@ pub fn input_saved(app: &Rc<SettingsApp>, label: Option<&gtk::Label>, saved: boo
             return;
         };
         app.input_timeout.set(None);
-        let Some(target) = label_weak.upgrade() else {
-            return;
-        };
-        let flag = if is_typography {
+        let flag = if app.input_typography.replace(false) {
             "--typography"
         } else {
             "--input"
+        };
+        let Some(target) = label_weak.upgrade() else {
+            return;
         };
         let cb_label = target.downgrade();
         plume::query(&target, &["plume-apply-theme", flag], move |output| {
@@ -77,8 +78,15 @@ fn save_and_apply_keyboard(app: &Rc<SettingsApp>) {
         .as_ref()
         .map_or(0, |d| d.selected() as usize);
     let toggle = TOGGLE_IDS.get(t_idx).copied().unwrap_or(TOGGLE_IDS[0]);
-    let body = format!("XKB_DEFAULT_LAYOUT={csv}\nXKB_DEFAULT_OPTIONS={toggle}\n");
-    let saved = fs::write(config_dir().join("keyboard.env"), body).is_ok();
+    let kbd_path = config_dir().join("keyboard.env");
+    let mut existing_opts = None;
+    let mut _existing_layout = None;
+    if let Ok(raw) = fs::read_to_string(&kbd_path) {
+        parse_env_for_kbd(&raw, &mut _existing_layout, &mut existing_opts);
+    }
+    let merged_opts = super::model::merge_xkb_options(existing_opts.as_deref(), toggle);
+    let body = format!("XKB_DEFAULT_LAYOUT={csv}\nXKB_DEFAULT_OPTIONS={merged_opts}\n");
+    let saved = super::model::write_private_file(&kbd_path, &body).is_ok();
     let label = app.kbd_status_lbl.borrow().clone();
     input_saved(app, label.as_ref(), saved);
 }
@@ -447,16 +455,20 @@ fn save_and_apply_accessibility(app: &Rc<SettingsApp>) {
         .access_cursor_size_scale
         .borrow()
         .as_ref()
-        .map_or(24, |s| s.value() as i32);
+        .map_or(24, |s| s.value().round() as i32);
 
-    let key = glib::KeyFile::new();
+    let access_path = config_dir().join("accessibility.ini");
+    let key = load_keyfile(&access_path, glib::KeyFileFlags::KEEP_COMMENTS).unwrap_or_default();
     key.set_boolean("Accessibility", "large_text", large_text);
     key.set_boolean("Accessibility", "reduce_motion", reduce_motion);
     key.set_integer("Accessibility", "cursor_size", cursor_size);
-    let saved = key.save_to_file(config_dir().join("accessibility.ini")).is_ok();
+    let saved = super::model::write_private_file(&access_path, &key.to_data()).is_ok();
     let label = app.access_status_label.borrow().clone();
     input_saved(app, label.as_ref(), saved);
-    if !saved || std::env::var_os("PLUME_RUNTIME").is_none() {
+    if !saved
+        || std::env::var_os("PLUME_RUNTIME").is_none()
+        || std::env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref())
+    {
         return;
     }
     if let Some(source) = gio::SettingsSchemaSource::default()

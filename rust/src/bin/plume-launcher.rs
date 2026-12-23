@@ -5,7 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -99,10 +99,10 @@ impl SearchText {
     }
 }
 
-fn unique_desktop_target(dir: &Path, filename: &str) -> PathBuf {
+fn unique_desktop_target(dir: &Path, filename: &str) -> Option<PathBuf> {
     let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
+    if fs::symlink_metadata(&candidate).is_err() {
+        return Some(candidate);
     }
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
@@ -113,14 +113,15 @@ fn unique_desktop_target(dir: &Path, filename: &str) -> PathBuf {
             None => format!("{stem}-{i}"),
         };
         let next = dir.join(name);
-        if !next.exists() {
-            return next;
+        if fs::symlink_metadata(&next).is_err() {
+            return Some(next);
         }
     }
-    candidate
+    None
 }
 
 fn copy_shortcut_file_to_desktop(src: &Path) -> Result<PathBuf, String> {
+    use std::io::Write;
     let desktop = glib::user_special_dir(glib::UserDirectory::Desktop)
         .filter(|dir| dir != &glib::home_dir())
         .ok_or_else(|| "Папка рабочего стола не настроена.".to_owned())?;
@@ -129,13 +130,17 @@ fn copy_shortcut_file_to_desktop(src: &Path) -> Result<PathBuf, String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("app.desktop");
-    let dest = unique_desktop_target(&desktop, filename);
-    fs::copy(src, &dest).map_err(|e| e.to_string())?;
-    if let Ok(meta) = fs::metadata(&dest) {
-        let mut perms = meta.permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        let _ = fs::set_permissions(&dest, perms);
-    }
+    let dest = unique_desktop_target(&desktop, filename)
+        .ok_or_else(|| "Не удалось подобрать свободное имя ярлыка.".to_owned())?;
+    let bytes = fs::read(src).map_err(|e| e.to_string())?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&dest)
+        .map_err(|e| e.to_string())?;
+    out.write_all(&bytes).map_err(|e| e.to_string())?;
+    let _ = out.sync_all();
     Ok(dest)
 }
 
@@ -151,12 +156,10 @@ fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
         return;
     }
     let path = dir.join("desktop-drop.ini");
-    let tmp = dir.join("desktop-drop.ini.tmp");
+    let mut content = fs::read_to_string(&path).unwrap_or_default();
     let uri = gio::File::for_path(dest).uri();
-    let content = format!("{uri}={x:.0},{y:.0}\n");
-    if fs::write(&tmp, content).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    content.push_str(&format!("{uri}={x:.0},{y:.0}\n"));
+    let _ = plume::runtime::write_changed(&path, &content);
 }
 
 fn install_launcher_css() {
@@ -705,9 +708,12 @@ fn activate(app: &gtk::Application, daemon: bool) {
             match copy_shortcut_file_to_desktop(&src) {
                 Ok(dest) => {
                     write_desktop_drop_hint(&dest, x, y);
-                    if let Some(win) = launcher.window.upgrade() {
-                        win.close();
-                    }
+                    let win_weak = launcher.window.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(win) = win_weak.upgrade() {
+                            win.close();
+                        }
+                    });
                     true
                 }
                 Err(err) => {

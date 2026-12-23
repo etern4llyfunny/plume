@@ -90,14 +90,15 @@ impl Edge {
         };
         bar.set_orientation(orientation);
         row.set_orientation(orientation);
-        let (width, height) = WidgetExt::display(window)
-            .monitors()
-            .item(0)
-            .and_downcast::<gdk::Monitor>()
-            .map_or((1024, 720), |monitor| {
-                let area = monitor.geometry();
-                (area.width(), area.height())
-            });
+        let display = WidgetExt::display(window);
+        let monitor = window
+            .surface()
+            .and_then(|surface| display.monitor_at_surface(&surface))
+            .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>());
+        let (width, height) = monitor.map_or((1024, 720), |monitor| {
+            let area = monitor.geometry();
+            (area.width(), area.height())
+        });
         if vertical {
             scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
             scroll.set_max_content_width(-1);

@@ -2,7 +2,7 @@ use super::{
     SettingsApp,
     model::{
         POWER_PROFILE_LABELS, POWER_PROFILES, config_dir, load_keyfile, parse_default_printer,
-        parse_power_profiles, read_battery_status,
+        parse_power_profiles, read_battery_status, write_private_file,
     },
     widgets::{
         clear_box, device_page, find_program, format_units_scale, make_field_header,
@@ -10,7 +10,7 @@ use super::{
         set_choice, setting_with_hint, settings_page,
     },
 };
-use gtk::{Align, Orientation, glib, prelude::*};
+use gtk::{Align, Orientation, gio, glib, prelude::*};
 use std::rc::Rc;
 
 pub fn build_wifi_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
@@ -185,7 +185,7 @@ pub fn build_power_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     scroll
 }
 
-fn save_and_apply_color(app: &SettingsApp) {
+pub fn save_and_apply_color(app: &SettingsApp) {
     let enabled = app
         .color_warm_switch
         .borrow()
@@ -198,31 +198,52 @@ fn save_and_apply_color(app: &SettingsApp) {
         .color_temperature_scale
         .borrow()
         .as_ref()
-        .map_or(4500, |s| s.value() as i32);
-    let key = glib::KeyFile::new();
+        .map_or(4500, |s| s.value().round() as i32);
+    let path = config_dir().join("color.ini");
+    let key = load_keyfile(&path, glib::KeyFileFlags::KEEP_COMMENTS).unwrap_or_default();
     key.set_boolean("Color", "warm", enabled);
     key.set_integer("Color", "temperature", temperature);
-    let _ = key.save_to_file(config_dir().join("color.ini"));
+    let saved = write_private_file(&path, &key.to_data()).is_ok();
 
     let Some(status) = app.color_status_label.borrow().clone() else {
         return;
     };
-    plume::stop_gammastep();
-    if !enabled {
-        status.set_text("Стандартная цветовая температура восстановлена");
+    if !saved {
+        status.set_text("Не удалось сохранить настройки ночного света");
         return;
     }
-    let Some(program) = find_program("gammastep") else {
+    if enabled && find_program("gammastep").is_none() {
         status.set_text("Для применения требуется пакет gammastep");
         return;
-    };
-    let prog = program.to_string_lossy().into_owned();
+    }
+    if std::env::var_os("PLUME_RUNTIME").is_some() {
+        let ok = run_command_background(&["plume-services", "color"]);
+        status.set_text(if !ok {
+            "Не удалось обновить цветовую температуру"
+        } else if enabled {
+            "Тёплые цвета применены"
+        } else {
+            "Стандартная цветовая температура восстановлена"
+        });
+        return;
+    }
+    let status_weak = status.downgrade();
     let temp = temperature.to_string();
-    let started = run_command_background(&[&prog, "-P", "-O", &temp]);
-    status.set_text(if started {
-        "Тёплые цвета применены"
-    } else {
-        "Не удалось применить цветовую температуру"
+    glib::spawn_future_local(async move {
+        let _ = gio::spawn_blocking(|| plume::stop_gammastep()).await;
+        let Some(status) = status_weak.upgrade() else {
+            return;
+        };
+        if !enabled {
+            status.set_text("Стандартная цветовая температура восстановлена");
+            return;
+        }
+        let started = run_command_background(&["gammastep", "-P", "-O", &temp]);
+        status.set_text(if started {
+            "Тёплые цвета применены"
+        } else {
+            "Не удалось применить цветовую температуру"
+        });
     });
 }
 
@@ -314,6 +335,21 @@ pub fn build_color_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     scroll
 }
 
+fn valid_printer_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.len() <= 127
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn valid_printer_uri(uri: &str) -> bool {
+    (uri.starts_with("ipp://") || uri.starts_with("ipps://"))
+        && uri.len() > 7
+        && !uri.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 fn make_printer_row(app: &Rc<SettingsApp>, name: &str, is_default: bool) -> gtk::Box {
     let row = gtk::Box::new(Orientation::Horizontal, 8);
     row.add_css_class("ps-card");
@@ -322,7 +358,9 @@ fn make_printer_row(app: &Rc<SettingsApp>, name: &str, is_default: bool) -> gtk:
     icon.add_css_class("ps-tool-icon");
     let text = gtk::Box::new(Orientation::Vertical, 2);
     text.set_hexpand(true);
-    text.append(&plume::label(name, "ps-card-title"));
+    let title = plume::label(name, "ps-card-title");
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text.append(&title);
     text.append(&plume::label(
         if is_default {
             "Принтер по умолчанию"
@@ -340,14 +378,27 @@ fn make_printer_row(app: &Rc<SettingsApp>, name: &str, is_default: bool) -> gtk:
         set_default.connect_clicked(glib::clone!(
             #[weak]
             app,
-            move |_| {
-                let ok = run_command_success(&["lpoptions", "-d", &printer]);
-                refresh_printers(&app);
-                if !ok
-                    && let Some(lbl) = app.printers_status_label.borrow().as_ref()
-                {
-                    lbl.set_text("Не удалось изменить принтер по умолчанию");
+            move |btn| {
+                if !valid_printer_name(&printer) {
+                    return;
                 }
+                btn.set_sensitive(false);
+                let printer_job = printer.clone();
+                let app_weak = Rc::downgrade(&app);
+                glib::spawn_future_local(async move {
+                    let ok = gio::spawn_blocking(move || {
+                        run_command_success(&["lpoptions", "-d", &printer_job])
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let Some(app) = app_weak.upgrade() else { return };
+                    refresh_printers(&app);
+                    if !ok
+                        && let Some(lbl) = app.printers_status_label.borrow().as_ref()
+                    {
+                        lbl.set_text("Не удалось изменить принтер по умолчанию");
+                    }
+                });
             }
         ));
         row.append(&set_default);
@@ -358,14 +409,44 @@ fn make_printer_row(app: &Rc<SettingsApp>, name: &str, is_default: bool) -> gtk:
     remove.connect_clicked(glib::clone!(
         #[weak]
         app,
-        move |_| {
-            let ok = run_command_success(&["pkexec", "lpadmin", "-x", &printer]);
-            refresh_printers(&app);
-            if !ok
-                && let Some(lbl) = app.printers_status_label.borrow().as_ref()
-            {
-                lbl.set_text("Не удалось удалить принтер");
+        move |btn| {
+            if !valid_printer_name(&printer) {
+                return;
             }
+            let Some(parent) = app.window.borrow().clone() else {
+                return;
+            };
+            let dialog = gtk::AlertDialog::builder()
+                .message(format!("Удалить принтер «{printer}»?"))
+                .buttons(["Отмена", "Удалить"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            let printer_del = printer.clone();
+            let app_weak = Rc::downgrade(&app);
+            let btn_weak = btn.downgrade();
+            dialog.choose(Some(&parent), gio::Cancellable::NONE, move |choice| {
+                if choice != Ok(1) {
+                    return;
+                }
+                if let Some(btn) = btn_weak.upgrade() {
+                    btn.set_sensitive(false);
+                }
+                glib::spawn_future_local(async move {
+                    let ok = gio::spawn_blocking(move || {
+                        run_command_success(&["pkexec", "lpadmin", "-x", &printer_del])
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let Some(app) = app_weak.upgrade() else { return };
+                    refresh_printers(&app);
+                    if !ok
+                        && let Some(lbl) = app.printers_status_label.borrow().as_ref()
+                    {
+                        lbl.set_text("Не удалось удалить принтер");
+                    }
+                });
+            });
         }
     ));
     row.append(&remove);
@@ -389,41 +470,64 @@ pub fn refresh_printers(app: &Rc<SettingsApp>) {
         }
         return;
     }
-    let active = run_command_capture(&["systemctl", "is-active", "cups.service"]).trim() == "active";
-    if let Some(btn) = app.printers_enable_button.borrow().as_ref() {
-        btn.set_visible(!active);
-    }
-    if let Some(btn) = app.printers_add_button.borrow().as_ref() {
-        btn.set_sensitive(active);
-    }
-    if !active {
-        if let Some(lbl) = app.printers_status_label.borrow().as_ref() {
-            lbl.set_text("Служба печати CUPS выключена");
-        }
-        list.append(&plume::label(
-            "Включи службу печати, чтобы добавлять и использовать принтеры.",
-            "ps-muted",
-        ));
-        return;
-    }
-    let output = run_command_capture(&["lpstat", "-e"]);
-    let default_name = parse_default_printer(&run_command_capture(&["lpstat", "-d"]));
-    let mut count = 0usize;
-    for raw in output.lines() {
-        let name = raw.trim();
-        if name.is_empty() {
-            continue;
-        }
-        list.append(&make_printer_row(app, name, name == default_name));
-        count += 1;
-    }
     if let Some(lbl) = app.printers_status_label.borrow().as_ref() {
-        lbl.set_text(if count > 0 {
-            "Принтеры CUPS готовы к работе"
-        } else {
-            "Принтеры пока не добавлены"
-        });
+        lbl.set_text("Проверка CUPS…");
     }
+    let app_weak = Rc::downgrade(app);
+    glib::spawn_future_local(async move {
+        let data = gio::spawn_blocking(|| {
+            let active =
+                run_command_capture(&["systemctl", "is-active", "cups.service"]).trim() == "active";
+            if !active {
+                return (false, String::new(), String::new());
+            }
+            let output = run_command_capture(&["lpstat", "-e"]);
+            let default_name = parse_default_printer(&run_command_capture(&["lpstat", "-d"]));
+            (true, output, default_name)
+        })
+        .await
+        .unwrap_or((false, String::new(), String::new()));
+
+        let Some(app) = app_weak.upgrade() else { return };
+        let Some(list) = app.printers_list.borrow().clone() else {
+            return;
+        };
+        clear_box(&list);
+        let (active, output, default_name) = data;
+        if let Some(btn) = app.printers_enable_button.borrow().as_ref() {
+            btn.set_visible(!active);
+            btn.set_sensitive(true);
+        }
+        if let Some(btn) = app.printers_add_button.borrow().as_ref() {
+            btn.set_sensitive(active);
+        }
+        if !active {
+            if let Some(lbl) = app.printers_status_label.borrow().as_ref() {
+                lbl.set_text("Служба печати CUPS выключена");
+            }
+            list.append(&plume::label(
+                "Включи службу печати, чтобы добавлять и использовать принтеры.",
+                "ps-muted",
+            ));
+            return;
+        }
+        let mut count = 0usize;
+        for raw in output.lines() {
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            list.append(&make_printer_row(&app, name, name == default_name));
+            count += 1;
+        }
+        if let Some(lbl) = app.printers_status_label.borrow().as_ref() {
+            lbl.set_text(if count > 0 {
+                "Принтеры CUPS готовы к работе"
+            } else {
+                "Принтеры пока не добавлены"
+            });
+        }
+    });
 }
 
 fn open_add_printer_dialog(app: &Rc<SettingsApp>) {
@@ -443,6 +547,9 @@ fn open_add_printer_dialog(app: &Rc<SettingsApp>) {
     let uri = gtk::Entry::new();
     uri.add_css_class("ps-entry");
     uri.set_placeholder_text(Some("Адрес IPP, например ipp://192.168.1.50/ipp/print"));
+    let error = plume::label("", "ps-muted");
+    error.set_wrap(true);
+    error.set_visible(false);
     let actions = gtk::Box::new(Orientation::Horizontal, 8);
     actions.set_halign(Align::End);
     let cancel = gtk::Button::with_label("Отмена");
@@ -454,6 +561,7 @@ fn open_add_printer_dialog(app: &Rc<SettingsApp>) {
     form.append(&title);
     form.append(&name);
     form.append(&uri);
+    form.append(&error);
     form.append(&actions);
     window.set_child(Some(&form));
 
@@ -471,33 +579,51 @@ fn open_add_printer_dialog(app: &Rc<SettingsApp>) {
         name,
         #[weak]
         uri,
-        move |_| {
-            let pname = name.text();
-            let puri = uri.text();
-            if pname.is_empty() || puri.is_empty() {
-                if let Some(lbl) = app.printers_status_label.borrow().as_ref() {
-                    lbl.set_text("Укажи название и IPP-адрес принтера");
-                }
+        #[weak]
+        error,
+        move |btn| {
+            let pname = name.text().trim().to_owned();
+            let puri = uri.text().trim().to_owned();
+            if !valid_printer_name(&pname) {
+                error.set_text("Имя принтера должно содержать только латиницу, цифры, «_», «.» или «-» и не начинаться с «-».");
+                error.set_visible(true);
                 return;
             }
-            let ok = run_command_success(&[
-                "pkexec",
-                "lpadmin",
-                "-p",
-                pname.as_str(),
-                "-E",
-                "-v",
-                puri.as_str(),
-                "-m",
-                "everywhere",
-            ]);
-            window.destroy();
-            refresh_printers(&app);
-            if !ok
-                && let Some(lbl) = app.printers_status_label.borrow().as_ref()
-            {
-                lbl.set_text("Не удалось добавить принтер: проверь название и адрес");
+            if !valid_printer_uri(&puri) {
+                error.set_text("Укажи корректный адрес вида ipp://... или ipps://...");
+                error.set_visible(true);
+                return;
             }
+            btn.set_sensitive(false);
+            let app_weak = Rc::downgrade(&app);
+            let win_weak = window.downgrade();
+            glib::spawn_future_local(async move {
+                let ok = gio::spawn_blocking(move || {
+                    run_command_success(&[
+                        "pkexec",
+                        "lpadmin",
+                        "-p",
+                        &pname,
+                        "-E",
+                        "-v",
+                        &puri,
+                        "-m",
+                        "everywhere",
+                    ])
+                })
+                .await
+                .unwrap_or(false);
+                if let Some(win) = win_weak.upgrade() {
+                    win.destroy();
+                }
+                let Some(app) = app_weak.upgrade() else { return };
+                refresh_printers(&app);
+                if !ok
+                    && let Some(lbl) = app.printers_status_label.borrow().as_ref()
+                {
+                    lbl.set_text("Не удалось добавить принтер: проверь название и адрес");
+                }
+            });
         }
     ));
     window.present();
@@ -514,14 +640,23 @@ pub fn build_printers_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     enable.connect_clicked(glib::clone!(
         #[weak]
         app,
-        move |_| {
-            let ok = run_command_success(&["pkexec", "systemctl", "enable", "--now", "cups.service"]);
-            refresh_printers(&app);
-            if !ok
-                && let Some(lbl) = app.printers_status_label.borrow().as_ref()
-            {
-                lbl.set_text("Не удалось включить службу печати");
-            }
+        move |btn| {
+            btn.set_sensitive(false);
+            let app_weak = Rc::downgrade(&app);
+            glib::spawn_future_local(async move {
+                let ok = gio::spawn_blocking(|| {
+                    run_command_success(&["pkexec", "systemctl", "enable", "--now", "cups.service"])
+                })
+                .await
+                .unwrap_or(false);
+                let Some(app) = app_weak.upgrade() else { return };
+                refresh_printers(&app);
+                if !ok
+                    && let Some(lbl) = app.printers_status_label.borrow().as_ref()
+                {
+                    lbl.set_text("Не удалось включить службу печати");
+                }
+            });
         }
     ));
     let add = gtk::Button::with_label("Добавить IPP-принтер");

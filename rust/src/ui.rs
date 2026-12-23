@@ -81,9 +81,28 @@ pub fn pref_str(file: &str, key: &str, fallback: &str) -> String {
 }
 
 pub fn set_pref_str(file: &str, key: &str, value: &str) -> Result<(), glib::Error> {
+    if key.is_empty()
+        || key.contains(['\0', '\n', '\r', '='])
+        || value.contains(['\0', '\n', '\r'])
+    {
+        return Err(glib::Error::new(
+            gio::IOErrorEnum::InvalidArgument,
+            "Недопустимые символы в параметре настройки",
+        ));
+    }
     let dir = glib::user_config_dir().join("plume");
     ensure_dir_0700(&dir)?;
     let path = dir.join(file);
+    let lock_path = dir.join(format!(".{file}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+        .ok();
+    if let Some(ref f) = lock_file {
+        let _ = rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive);
+    }
     let old = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

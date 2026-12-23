@@ -66,8 +66,13 @@ fn notify(message: &str) {
 
 fn main() -> ExitCode {
     let mode = env::args().nth(1).unwrap_or_else(|| "full".to_owned());
+    if !matches!(mode.as_str(), "full" | "area" | "open") {
+        eprintln!("plume-screenshot: неизвестный режим «{mode}» (full|area|open)");
+        return ExitCode::from(2);
+    }
     let dir = pictures_dir().join("Screenshots");
     if fs::create_dir_all(&dir).is_err() {
+        notify("Не удалось создать папку для скриншотов");
         return ExitCode::from(1);
     }
 
@@ -79,11 +84,16 @@ fn main() -> ExitCode {
 
     let mut grim_args: Vec<String> = Vec::new();
     if mode == "area" {
-        let Ok(out) = Command::new("slurp")
+        let out = match Command::new("slurp")
             .args(["-b", "#13161c99", "-c", "#2f7fe6ff", "-w", "1"])
             .output()
-        else {
-            return ExitCode::SUCCESS;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("plume-screenshot: slurp: {err}");
+                notify("Для выбора области нужен slurp");
+                return ExitCode::from(1);
+            }
         };
         if !out.status.success() {
             return ExitCode::SUCCESS;
@@ -97,16 +107,23 @@ fn main() -> ExitCode {
     }
 
     let Some(file_path) = create_unique_png(&dir) else {
+        notify("Не удалось создать файл скриншота");
         return ExitCode::from(1);
     };
 
-    let grim_ok = Command::new("grim")
+    let grim_status = Command::new("grim")
         .args(&grim_args)
         .arg(&file_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !grim_ok {
+        .status();
+    if !grim_status.as_ref().is_ok_and(|s| s.success()) {
         let _ = fs::remove_file(&file_path);
+        match grim_status {
+            Err(err) => {
+                eprintln!("plume-screenshot: grim: {err}");
+                notify("Для создания скриншота нужен grim");
+            }
+            Ok(_) => notify("Не удалось сделать снимок экрана"),
+        }
         return ExitCode::from(1);
     }
 

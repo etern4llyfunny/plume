@@ -23,6 +23,8 @@ const PA_SUBSCRIPTION_MASK_SOURCE: c_uint = 2;
 const PA_SUBSCRIPTION_MASK_SERVER: c_uint = 128;
 
 // Verified offsets from <pulse/introspect.h> on Linux x86_64.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("plume::sound struct offsets are only verified on x86_64 Linux");
 const OFF_SERVER_DEFAULT_SINK: usize = 48;
 const OFF_SERVER_DEFAULT_SOURCE: usize = 56;
 const OFF_SINK_NAME: usize = 0;

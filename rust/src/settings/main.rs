@@ -813,12 +813,19 @@ impl SettingsApp {
             move |_| {
                 if let Some(id) = state.input_timeout.take() {
                     id.remove();
-                    let flag = if state.input_typography.get() {
+                    let flag = if state.input_typography.replace(false) {
                         c"--typography"
                     } else {
                         c"--input"
                     };
                     plume::start(c"plume-apply-theme", Some(flag));
+                }
+                if let Some(id) = state.color_timeout.take() {
+                    id.remove();
+                    devices::save_and_apply_color(&state);
+                }
+                if let Some(id) = state.system_check_timeout.take() {
+                    id.remove();
                 }
                 system::stop_system_check(&state);
                 state.system_process.replace(None);

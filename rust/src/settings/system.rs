@@ -138,8 +138,11 @@ pub fn stop_system_check(app: &SettingsApp) {
     if app.system_installing.get() {
         return;
     }
-    if let Some(process) = app.system_process.borrow().as_ref() {
-        plume::kill_group(process);
+    if let Some(process) = app.system_process.borrow().clone() {
+        plume::kill_group(&process);
+        glib::timeout_add_seconds_local_once(2, move || {
+            process.force_exit();
+        });
     }
 }
 

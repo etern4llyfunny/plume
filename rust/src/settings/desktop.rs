@@ -6,8 +6,8 @@ use super::{
     },
     widgets::{
         clear_box, launch_tool, make_field_header, make_page_header, make_section_title,
-        run_command_background, run_command_capture, set_choice, setting_row, setting_with_hint,
-        settings_page, shortcut_label, show_error,
+        run_command_background, run_command_capture, run_command_success, set_choice, setting_row,
+        setting_with_hint, settings_page, shortcut_label, show_error,
     },
 };
 use gtk::{Align, Orientation, PolicyType, gio, glib, pango, prelude::*};
@@ -181,17 +181,17 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let test = gtk::Button::with_label("Тестовое уведомление");
     test.add_css_class("ps-btn-primary");
     test.connect_clicked(|_| {
-        let _ = run_command_capture(&["notify-send", "Plume", "Тестовое уведомление работает"]);
+        let _ = run_command_background(&["notify-send", "Plume", "Тестовое уведомление работает"]);
     });
     let dismiss = gtk::Button::with_label("Закрыть все");
     dismiss.add_css_class("ps-btn");
     dismiss.connect_clicked(|_| {
-        let _ = run_command_capture(&["makoctl", "dismiss", "-a"]);
+        let _ = run_command_background(&["makoctl", "dismiss", "-a"]);
     });
     let restore = gtk::Button::with_label("Вернуть последнее");
     restore.add_css_class("ps-btn");
     restore.connect_clicked(|_| {
-        let _ = run_command_capture(&["makoctl", "restore"]);
+        let _ = run_command_background(&["makoctl", "restore"]);
     });
     buttons.append(&test);
     buttons.append(&dismiss);
@@ -561,8 +561,8 @@ fn open_add_command_dialog(app: &Rc<SettingsApp>) {
         #[weak]
         terminal,
         move |_| {
-            let n = name.text();
-            let c = command.text();
+            let n = name.text().trim().to_owned();
+            let c = command.text().trim().to_owned();
             if n.is_empty() || c.is_empty() {
                 if n.is_empty() {
                     name.grab_focus();
@@ -800,18 +800,27 @@ AccuracySec=30s\n\n[Install]\nWantedBy=timers.target\n"
 }
 
 pub fn refresh_wellbeing_status(app: &Rc<SettingsApp>) {
-    let out = run_command_capture(&["systemctl", "--user", "is-active", "plume-break-reminder.timer"]);
-    let active = out.starts_with("active");
-    if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
-        lbl.set_text(if active {
-            "Напоминания запущены"
-        } else {
-            "Напоминания выключены"
-        });
-    }
+    let app_weak = Rc::downgrade(app);
+    glib::spawn_future_local(async move {
+        let out = gio::spawn_blocking(|| {
+            run_command_capture(&["systemctl", "--user", "is-active", "plume-break-reminder.timer"])
+        })
+        .await
+        .unwrap_or_default();
+        let active = out.trim() == "active";
+        if let Some(app) = app_weak.upgrade()
+            && let Some(lbl) = app.wellbeing_status_label.borrow().as_ref()
+        {
+            lbl.set_text(if active {
+                "Напоминания запущены"
+            } else {
+                "Напоминания выключены"
+            });
+        }
+    });
 }
 
-fn save_and_apply_wellbeing(app: &Rc<SettingsApp>) {
+fn save_and_apply_wellbeing(app: &Rc<SettingsApp>, interval_changed: bool) {
     let enabled = app
         .wellbeing_switch
         .borrow()
@@ -825,37 +834,67 @@ fn save_and_apply_wellbeing(app: &Rc<SettingsApp>) {
         .borrow()
         .as_ref()
         .map_or(1, |d| d.selected() as usize);
-    let interval = WELLBEING_INTERVALS.get(idx).copied().unwrap_or(30);
-    let key = glib::KeyFile::new();
+    let path = config_dir().join("wellbeing.ini");
+    let key = load_keyfile(&path, glib::KeyFileFlags::KEEP_COMMENTS).unwrap_or_default();
+    let existing = key.integer("Wellbeing", "interval_minutes").ok();
+    let interval = if !interval_changed
+        && let Some(i) = existing
+        && (5..=240).contains(&i)
+        && !WELLBEING_INTERVALS.contains(&(i as u32))
+    {
+        i as u32
+    } else {
+        WELLBEING_INTERVALS.get(idx).copied().unwrap_or(30)
+    };
     key.set_boolean("Wellbeing", "enabled", enabled);
     key.set_integer("Wellbeing", "interval_minutes", interval as i32);
-    let _ = key.save_to_file(config_dir().join("wellbeing.ini"));
-    write_break_timer(interval);
-    let _ = run_command_capture(&["systemctl", "--user", "daemon-reload"]);
-    if enabled {
-        let _ = run_command_capture(&[
-            "systemctl",
-            "--user",
-            "enable",
-            "--now",
-            "plume-break-reminder.timer",
-        ]);
-        let _ = run_command_capture(&[
-            "systemctl",
-            "--user",
-            "restart",
-            "plume-break-reminder.timer",
-        ]);
-    } else {
-        let _ = run_command_capture(&[
-            "systemctl",
-            "--user",
-            "disable",
-            "--now",
-            "plume-break-reminder.timer",
-        ]);
+    if write_private_file(&path, &key.to_data()).is_err() {
+        if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
+            lbl.set_text("Не удалось сохранить настройки напоминаний");
+        }
+        return;
     }
-    refresh_wellbeing_status(app);
+    write_break_timer(interval);
+    let app_weak = Rc::downgrade(app);
+    glib::spawn_future_local(async move {
+        let ok = gio::spawn_blocking(move || {
+            let reload = run_command_success(&["systemctl", "--user", "daemon-reload"]);
+            if enabled {
+                reload
+                    && run_command_success(&[
+                        "systemctl",
+                        "--user",
+                        "enable",
+                        "--now",
+                        "plume-break-reminder.timer",
+                    ])
+                    && run_command_success(&[
+                        "systemctl",
+                        "--user",
+                        "restart",
+                        "plume-break-reminder.timer",
+                    ])
+            } else {
+                reload
+                    && run_command_success(&[
+                        "systemctl",
+                        "--user",
+                        "disable",
+                        "--now",
+                        "plume-break-reminder.timer",
+                    ])
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if let Some(app) = app_weak.upgrade() {
+            if ok {
+                refresh_wellbeing_status(&app);
+            } else if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
+                lbl.set_text("Не удалось обновить таймер напоминаний");
+            }
+        }
+    });
 }
 
 pub fn build_wellbeing_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
@@ -902,7 +941,7 @@ pub fn build_wellbeing_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     test.add_css_class("ps-btn-primary");
     test.set_halign(Align::Start);
     test.connect_clicked(|_| {
-        let _ = run_command_capture(&[
+        let _ = run_command_background(&[
             "notify-send",
             "-a",
             "Plume",
@@ -921,7 +960,7 @@ pub fn build_wellbeing_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         app,
         move |_| {
             if !app.wellbeing_loading.get() {
-                save_and_apply_wellbeing(&app);
+                save_and_apply_wellbeing(&app, false);
             }
         }
     ));
@@ -930,7 +969,7 @@ pub fn build_wellbeing_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         app,
         move |_| {
             if !app.wellbeing_loading.get() {
-                save_and_apply_wellbeing(&app);
+                save_and_apply_wellbeing(&app, true);
             }
         }
     ));
@@ -956,6 +995,17 @@ fn save_and_apply_privacy(app: &SettingsApp, changed: &gtk::Widget) {
         .borrow()
         .as_ref()
         .map_or(1, |d| d.selected() as usize);
+    let path = config_dir().join("privacy.ini");
+    let key = match load_keyfile(&path, glib::KeyFileFlags::KEEP_COMMENTS) {
+        Some(k) => k,
+        None if path.exists() => {
+            if let Some(lbl) = app.privacy_status_label.borrow().as_ref() {
+                lbl.set_text("Не удалось прочитать privacy.ini — файл не изменён");
+            }
+            return;
+        }
+        None => glib::KeyFile::new(),
+    };
     let delay = PRIVACY_DELAYS.get(selected).copied().unwrap_or(300);
     let clipboard_history = app
         .privacy_clipboard_switch
@@ -967,13 +1017,22 @@ fn save_and_apply_privacy(app: &SettingsApp, changed: &gtk::Widget) {
         .borrow()
         .as_ref()
         .is_some_and(gtk::Switch::is_active);
+    let keep_custom_delay = app
+        .privacy_lock_delay
+        .borrow()
+        .as_ref()
+        .is_some_and(|w| w.upcast_ref::<gtk::Widget>() != changed)
+        && key
+            .integer("Privacy", "lock_delay")
+            .ok()
+            .is_some_and(|d| (30..=86400).contains(&d) && !PRIVACY_DELAYS.contains(&(d as u32)));
 
-    let path = config_dir().join("privacy.ini");
-    let key = load_keyfile(&path, glib::KeyFileFlags::KEEP_COMMENTS).unwrap_or_default();
     key.set_boolean("Privacy", "clipboard_history", clipboard_history);
     key.set_boolean("Privacy", "auto_lock", auto_lock);
     key.set_boolean("Privacy", "lock_on_suspend", lock_sleep);
-    key.set_integer("Privacy", "lock_delay", delay as i32);
+    if !keep_custom_delay {
+        key.set_integer("Privacy", "lock_delay", delay as i32);
+    }
     key.set_boolean("Privacy", "microphone_blocked", mic_blocked);
     let data = key.to_data();
     if write_private_file(&path, data.as_str()).is_err() {

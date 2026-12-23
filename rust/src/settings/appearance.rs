@@ -62,7 +62,7 @@ fn save_and_apply_theme(app: &SettingsApp) -> bool {
         app.mode.borrow(),
         app.accent.borrow()
     );
-    if let Err(err) = fs::write(&ini, body) {
+    if let Err(err) = super::model::write_private_file(&ini, &body) {
         let (mode, accent) = load_theme_state();
         app.mode.replace(mode);
         app.accent.replace(accent);
@@ -153,37 +153,37 @@ fn on_panel_apply(app: &SettingsApp) {
         .panel_scale
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let opacity = app
         .panel_opacity
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let dock_opacity = app
         .dock_opacity
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let launcher_scale = app
         .launcher_scale
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let launcher_opacity = app
         .launcher_opacity
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let popup_scale = app
         .popup_scale
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let popup_opacity = app
         .popup_opacity
         .borrow()
         .as_ref()
-        .map_or(100, |s| s.value() as i32);
+        .map_or(100, |s| s.value().round() as i32);
     let memory = app
         .panel_memory
         .borrow()
@@ -205,14 +205,22 @@ fn on_panel_apply(app: &SettingsApp) {
     let opacities = app.popup_opacities.borrow();
     for (i, id) in POPUP_IDS.iter().enumerate() {
         if let Some(s) = scales[i].as_ref() {
-            body.push_str(&format!("{id}_scale={}\n", s.value() as i32));
+            body.push_str(&format!("{id}_scale={}\n", s.value().round() as i32));
         }
         if let Some(s) = opacities[i].as_ref() {
-            body.push_str(&format!("{id}_opacity={}\n", s.value() as i32));
+            body.push_str(&format!("{id}_opacity={}\n", s.value().round() as i32));
         }
     }
-    let saved = fs::write(config_dir().join("panel.ini"), body).is_ok();
-    if saved && plume::start(c"plume-apply-theme", None) {
+    let saved = super::model::write_private_file(&config_dir().join("panel.ini"), &body).is_ok();
+    if !saved {
+        if let Some(label) = app.panel_status_label.borrow().as_ref() {
+            label.set_text("Не удалось сохранить изменения");
+        }
+        return;
+    }
+    if std::env::var_os("PLUME_RUNTIME").is_none()
+        || plume::start(c"plume-apply-theme", Some(c"--panel"))
+    {
         if let Some(label) = app.panel_status_label.borrow().as_ref() {
             label.set_text("Изменения сохранены");
         }
@@ -220,7 +228,7 @@ fn on_panel_apply(app: &SettingsApp) {
             btn.set_sensitive(false);
         }
     } else if let Some(label) = app.panel_status_label.borrow().as_ref() {
-        label.set_text("Не удалось применить изменения");
+        label.set_text("Сохранено, но не удалось обновить панель");
     }
 }
 
@@ -265,8 +273,9 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
             move |_| {
                 app.mode.replace(BUILTIN_PROFILES[idx].mode.to_owned());
                 app.accent.replace(BUILTIN_PROFILES[idx].accent.to_owned());
-                save_and_apply_theme(&app);
-                apply_wallpaper(&app, None, false);
+                if save_and_apply_theme(&app) {
+                    apply_wallpaper(&app, None, false);
+                }
             }
         ));
         flow.append(&btn);
@@ -861,7 +870,7 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             let Some(entry) = app.profile_entry.borrow().clone() else {
                 return;
             };
-            let name = entry.text().trim().to_owned();
+            let name = entry.text().replace(['\r', '\n'], " ").trim().to_owned();
             if name.is_empty() {
                 return;
             }
@@ -873,7 +882,10 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                 app.mode.borrow(),
                 app.accent.borrow()
             );
-            let _ = fs::write(fpath, body);
+            if let Err(err) = super::model::write_private_file(&fpath, &body) {
+                show_error(&app, &err.to_string());
+                return;
+            }
             entry.set_text("");
             refresh_profiles_ui(&app);
         }

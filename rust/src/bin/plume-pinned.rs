@@ -2,12 +2,13 @@
 
 use plume::{
     json::{self, Value},
-    runtime::{config_dir, ensure_dir_0700, request},
+    runtime::{config_dir, ensure_dir_0700, request, write_changed},
 };
 use std::{
     env,
     fs::{self, OpenOptions},
     io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -19,12 +20,25 @@ fn pin_file() -> PathBuf {
     config_dir().join("pinned")
 }
 
+fn valid_desktop_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.ends_with(".desktop")
+        && !id.contains(['/', '\\', '\n', '\r', '\0'])
+}
+
 fn init_pins() {
     let path = pin_file();
     if let Some(parent) = path.parent() {
         let _ = ensure_dir_0700(parent);
     }
-    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) {
+    if let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
         let _ = file.write_all(DEFAULT_PINS.as_bytes());
     }
 }
@@ -37,23 +51,21 @@ fn read_pins() -> Vec<String> {
     let mut lines = Vec::new();
     for raw in content.lines() {
         let s = raw.trim();
-        if !s.is_empty() && !lines.iter().any(|x| x == s) {
+        if valid_desktop_id(s) && !lines.iter().any(|x| x == s) {
             lines.push(s.to_owned());
         }
     }
     lines
 }
 
-fn write_pins(pins: &[String]) {
-    let path = pin_file();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+fn write_pins(pins: &[String]) -> Result<(), String> {
     let mut text = pins.join("\n");
     if !pins.is_empty() {
         text.push('\n');
     }
-    let _ = fs::write(path, text);
+    write_changed(&pin_file(), &text)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn resolve_icon_path(icon_name: &str) -> String {
@@ -136,6 +148,9 @@ fn find_icon_and_exec(desktop_id: &str) -> (String, String, String) {
         PathBuf::from("/usr/local/share/applications"),
         PathBuf::from("/usr/share/applications"),
     ];
+    if !valid_desktop_id(desktop_id) {
+        return (String::new(), String::new(), String::new());
+    }
     let fallback_name = desktop_id
         .strip_suffix(".desktop")
         .unwrap_or(desktop_id)
@@ -145,7 +160,7 @@ fn find_icon_and_exec(desktop_id: &str) -> (String, String, String) {
         .map(|d| d.join(desktop_id))
         .find(|p| p.is_file())
     else {
-        return (String::new(), desktop_id.to_owned(), fallback_name);
+        return (String::new(), String::new(), fallback_name);
     };
 
     let mut icon = String::new();
@@ -161,14 +176,14 @@ fn find_icon_and_exec(desktop_id: &str) -> (String, String, String) {
             if !in_entry {
                 continue;
             }
-            if let Some(val) = s.strip_prefix("Icon=")
-                && icon.is_empty()
-            {
-                icon = val.trim().to_owned();
-            } else if let Some(val) = s.strip_prefix("Name=")
-                && name == fallback_name
-            {
-                name = val.trim().to_owned();
+            if let Some((k, val)) = s.split_once('=') {
+                let key = k.trim();
+                let val = val.trim();
+                if key == "Icon" && icon.is_empty() {
+                    icon = val.to_owned();
+                } else if key == "Name" && name == fallback_name {
+                    name = val.to_owned();
+                }
             }
         }
     }
@@ -176,13 +191,13 @@ fn find_icon_and_exec(desktop_id: &str) -> (String, String, String) {
     (resolve_icon_path(&icon), cmd, name)
 }
 
-fn apply_to_runtime(rt: &Path) {
+fn apply_to_runtime(rt: &Path) -> bool {
     let cfg_path = rt.join("waybar/config.jsonc");
     let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return;
+        return false;
     };
     let Ok(mut data) = json::parse(&raw) else {
-        return;
+        return false;
     };
     let pins = read_pins();
     let left: Vec<Value> = data
@@ -206,6 +221,9 @@ fn apply_to_runtime(rt: &Path) {
     let mut pin_names = Vec::new();
     for (idx, did) in pins.iter().enumerate() {
         let (icon_path, cmd, name) = find_icon_and_exec(did);
+        if cmd.is_empty() {
+            continue;
+        }
         if !icon_path.is_empty() {
             let mod_name = format!("image#pin_{idx}");
             data.insert(
@@ -237,7 +255,7 @@ fn apply_to_runtime(rt: &Path) {
     let mut new_left = Vec::new();
     let mut inserted = false;
     for m in left {
-        let is_ws = m.as_str() == Some("wayfire/workspaces");
+        let is_ws = m.as_str() == Some("wayfire/workspaces") || m.as_str() == Some("custom/ws5");
         new_left.push(m);
         if is_ws && !inserted {
             new_left.extend(pin_names.iter().cloned());
@@ -248,29 +266,59 @@ fn apply_to_runtime(rt: &Path) {
         new_left.extend(pin_names);
     }
     data.insert("modules-left", Value::Array(new_left));
-    let _ = fs::write(cfg_path, format!("{}\n", data.to_pretty_string()));
+    write_changed(&cfg_path, &format!("{}\n", data.to_pretty_string())).is_ok()
 }
 
-fn toggle(desktop_id: &str) {
+fn toggle(desktop_id: &str) -> Result<(), String> {
+    if !valid_desktop_id(desktop_id) {
+        return Err("Некорректный идентификатор приложения".to_owned());
+    }
     let mut pins = read_pins();
     if let Some(pos) = pins.iter().position(|x| x == desktop_id) {
         pins.remove(pos);
     } else {
         pins.push(desktop_id.to_owned());
     }
-    write_pins(&pins);
+    write_pins(&pins)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd] if cmd == "init" => init_pins(),
-        [cmd, id, ..] if cmd == "toggle" => toggle(id),
-        [cmd, rt, ..] if cmd == "apply-runtime" => {
-            apply_to_runtime(Path::new(rt));
-            request("panel", Vec::new());
+        [cmd] if cmd == "init" => {
+            init_pins();
+            ExitCode::SUCCESS
         }
-        _ => {}
+        [cmd, id] if cmd == "toggle" => match toggle(id) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("plume-pinned: {err}");
+                ExitCode::from(1)
+            }
+        },
+        [cmd, rt] if cmd == "apply-runtime" => {
+            if apply_to_runtime(Path::new(rt)) {
+                let _ = request("panel", Vec::new());
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        _ => ExitCode::from(2),
     }
-    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_desktop_ids() {
+        assert!(valid_desktop_id("plume-files.desktop"));
+        assert!(!valid_desktop_id(""));
+        assert!(!valid_desktop_id("../evil.desktop"));
+        assert!(!valid_desktop_id("/etc/passwd.desktop"));
+        assert!(!valid_desktop_id("a\nb.desktop"));
+        assert!(!valid_desktop_id("not-desktop"));
+    }
 }

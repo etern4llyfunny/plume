@@ -92,6 +92,14 @@ pub fn transfer_file<F: FnMut(i64, i64)>(
     transfer::transfer_file(source, destination, is_move, cancel, progress)
 }
 
+pub fn sync_path(path: &std::path::Path) -> Result<(), glib::Error> {
+    transfer::sync_path(path)
+}
+
+pub fn sync_dir(path: &std::path::Path) -> Result<(), glib::Error> {
+    transfer::sync_dir(path)
+}
+
 pub fn header_bar() -> gtk::HeaderBar {
     ui::header_bar()
 }

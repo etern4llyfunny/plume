@@ -28,6 +28,7 @@ struct Dock {
     edge: Cell<Edge>,
     context: Option<gio::AppLaunchContext>,
     tracker: Tracker,
+    _app_monitor: gio::AppInfoMonitor,
     pins: RefCell<Vec<Pin>>,
     tiles: RefCell<Vec<Tile>>,
     popover: glib::WeakRef<gtk::Popover>,
@@ -59,6 +60,7 @@ impl Dock {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 4,
         );
+        let app_monitor = gio::AppInfoMonitor::get();
         let dock = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
             let owner = weak.clone();
             let tracker = Tracker::new(move || {
@@ -76,6 +78,7 @@ impl Dock {
                 css,
                 context,
                 tracker,
+                _app_monitor: app_monitor.clone(),
                 edge: Cell::new(Edge::Bottom),
                 pins: RefCell::default(),
                 tiles: RefCell::default(),
@@ -100,6 +103,29 @@ impl Dock {
                 move || dock.configure()
             ),
         );
+        app_monitor.connect_changed(glib::clone!(
+            #[weak]
+            dock,
+            move |_| dock.reload_pins()
+        ));
+        let display = WidgetExt::display(&dock.window);
+        display.monitors().connect_items_changed(glib::clone!(
+            #[weak]
+            dock,
+            move |_, _, _, _| dock.configure()
+        ));
+        dock.window.connect_realize(glib::clone!(
+            #[weak]
+            dock,
+            move |win| {
+                if let Some(surface) = win.surface() {
+                    let dock_enter = dock.clone();
+                    surface.connect_enter_monitor(move |_, _| {
+                        dock_enter.configure();
+                    });
+                }
+            }
+        ));
         dock.configure();
         dock.reload_pins();
         dock
@@ -296,7 +322,12 @@ impl Dock {
             };
             add(
                 label,
-                Box::new(move |dock| dock.tracker.minimize(id, !minimized)),
+                Box::new(move |dock| {
+                    dock.tracker.minimize(id, !minimized);
+                    if minimized {
+                        dock.tracker.activate(id);
+                    }
+                }),
             );
             add("Закрыть окно", Box::new(move |dock| dock.tracker.close(id)));
         }

@@ -238,6 +238,12 @@ impl Bluetooth {
 
         let on = flag(adapter.as_ref(), "Powered");
         let scanning = flag(adapter.as_ref(), "Discovering");
+        if (!on || !scanning)
+            && !self.busy.get()
+            && let Some(id) = self.scan_timeout.borrow_mut().take()
+        {
+            id.remove();
+        }
         self.syncing.set(true);
         self.power.set_active(on);
         self.power.set_state(on);
@@ -281,6 +287,71 @@ impl Bluetooth {
                 ));
             }
         }
+    }
+
+    fn connect_bus(self: &Rc<Self>) {
+        if self.manager.borrow().is_some() {
+            return;
+        }
+        let bt_ready = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let res = gio::DBusObjectManagerClient::new_for_bus_future(
+                gio::BusType::System,
+                gio::DBusObjectManagerClientFlags::DO_NOT_AUTO_START,
+                "org.bluez",
+                "/",
+            )
+            .await;
+            if let Ok(manager) = res {
+                let weak_prop = Rc::downgrade(&bt_ready);
+                manager.connect_local(
+                    "interface-proxy-properties-changed",
+                    false,
+                    move |values| {
+                        let Some(proxy) = values.get(2).and_then(|v| v.get::<gio::DBusProxy>().ok()) else {
+                            return None;
+                        };
+                        let iface = proxy.interface_name();
+                        if iface != DEVICE && iface != ADAPTER {
+                            return None;
+                        }
+                        let changes = values.get(3).and_then(|v| v.get::<glib::Variant>().ok());
+                        let invalid = values
+                            .get(4)
+                            .and_then(|v| v.get::<Vec<String>>().ok())
+                            .unwrap_or_default();
+                        let dict = changes.as_ref().map(|c| glib::VariantDict::new(Some(c)));
+                        for prop in ["Alias", "Icon", "Connected", "Paired", "Powered", "Discovering"] {
+                            if dict.as_ref().is_some_and(|d| d.contains(prop))
+                                || invalid.iter().any(|s| s == prop)
+                            {
+                                if let Some(bt) = weak_prop.upgrade() {
+                                    bt.queue_redraw();
+                                }
+                                return None;
+                            }
+                        }
+                        None
+                    },
+                );
+                for sig in [
+                    "object-added",
+                    "object-removed",
+                    "interface-added",
+                    "interface-removed",
+                ] {
+                    let weak_sig = Rc::downgrade(&bt_ready);
+                    manager.connect_local(sig, false, move |_| {
+                        if let Some(bt) = weak_sig.upgrade() {
+                            bt.queue_redraw();
+                        }
+                        None
+                    });
+                }
+                *bt_ready.manager.borrow_mut() = Some(manager);
+            }
+            bt_ready.render();
+        });
     }
 }
 
@@ -388,65 +459,13 @@ pub fn widget(compact: bool) -> gtk::Widget {
         glib::Propagation::Stop
     });
 
-    let bt_ready = bt.clone();
-    glib::MainContext::default().spawn_local(async move {
-        let res = gio::DBusObjectManagerClient::new_for_bus_future(
-            gio::BusType::System,
-            gio::DBusObjectManagerClientFlags::DO_NOT_AUTO_START,
-            "org.bluez",
-            "/",
-        )
-        .await;
-        if let Ok(manager) = res {
-            let weak_prop = Rc::downgrade(&bt_ready);
-            manager.connect_local(
-                "interface-proxy-properties-changed",
-                false,
-                move |values| {
-                    let Some(proxy) = values.get(2).and_then(|v| v.get::<gio::DBusProxy>().ok()) else {
-                        return None;
-                    };
-                    let iface = proxy.interface_name();
-                    if iface != DEVICE && iface != ADAPTER {
-                        return None;
-                    }
-                    let changes = values.get(3).and_then(|v| v.get::<glib::Variant>().ok());
-                    let invalid = values
-                        .get(4)
-                        .and_then(|v| v.get::<Vec<String>>().ok())
-                        .unwrap_or_default();
-                    let dict = changes.as_ref().map(|c| glib::VariantDict::new(Some(c)));
-                    for prop in ["Alias", "Icon", "Connected", "Paired", "Powered", "Discovering"] {
-                        if dict.as_ref().is_some_and(|d| d.contains(prop))
-                            || invalid.iter().any(|s| s == prop)
-                        {
-                            if let Some(bt) = weak_prop.upgrade() {
-                                bt.queue_redraw();
-                            }
-                            return None;
-                        }
-                    }
-                    None
-                },
-            );
-            for sig in [
-                "object-added",
-                "object-removed",
-                "interface-added",
-                "interface-removed",
-            ] {
-                let weak_sig = Rc::downgrade(&bt_ready);
-                manager.connect_local(sig, false, move |_| {
-                    if let Some(bt) = weak_sig.upgrade() {
-                        bt.queue_redraw();
-                    }
-                    None
-                });
-            }
-            *bt_ready.manager.borrow_mut() = Some(manager);
+    let weak_map = Rc::downgrade(&bt);
+    root.connect_map(move |_| {
+        if let Some(bt) = weak_map.upgrade() {
+            bt.connect_bus();
         }
-        bt_ready.render();
     });
+    bt.connect_bus();
 
     // SAFETY: keeps Bluetooth state alive for `root`'s lifetime.
     unsafe { root.set_data("plume-bluetooth", bt) };

@@ -1,8 +1,6 @@
 use gtk::glib;
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -344,24 +342,25 @@ pub fn load_keyfile(path: &Path, flags: glib::KeyFileFlags) -> Option<glib::KeyF
     Some(key)
 }
 
+pub fn merge_xkb_options(existing: Option<&str>, toggle: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(raw) = existing {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || TOGGLE_IDS.contains(&trimmed) {
+                continue;
+            }
+            if !parts.contains(&trimmed) {
+                parts.push(trimmed);
+            }
+        }
+    }
+    parts.insert(0, toggle);
+    parts.join(",")
+}
+
 pub fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("pref"),
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, path)
+    plume::runtime::write_changed(path, content).map(|_| ())
 }
 
 pub fn parse_panel_number(value: &str) -> f64 {
@@ -430,5 +429,9 @@ mod tests {
         assert_eq!(format_speed(1.5, true), "1.50×");
         assert_eq!(parse_panel_number("85"), 85.0);
         assert_eq!(parse_panel_number("abc"), 100.0);
+        assert_eq!(
+            merge_xkb_options(Some("compose:ralt,grp:alt_shift_toggle,caps:escape"), "grp:win_space_toggle"),
+            "grp:win_space_toggle,compose:ralt,caps:escape"
+        );
     }
 }

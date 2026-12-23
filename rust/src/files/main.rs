@@ -15,6 +15,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::{Rc, Weak},
+    time::Duration,
 };
 
 pub struct FileTab {
@@ -51,9 +52,67 @@ pub struct FileTab {
     tab_label: gtk::Label,
     pub item_positions: RefCell<HashMap<gtk::Widget, u32>>,
     pub context_popovers: RefCell<HashMap<gtk::Widget, gtk::PopoverMenu>>,
+    dir_monitor: RefCell<Option<gio::FileMonitor>>,
+    reload_timer: RefCell<Option<glib::SourceId>>,
+}
+
+impl Drop for FileTab {
+    fn drop(&mut self) {
+        self.clear_dir_watch();
+    }
 }
 
 impl FileTab {
+    fn clear_dir_watch(&self) {
+        if let Some(id) = self.reload_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(mon) = self.dir_monitor.borrow_mut().take() {
+            mon.cancel();
+        }
+    }
+
+    fn watch_directory(self: &Rc<Self>, file: &gio::File) {
+        self.clear_dir_watch();
+        // GtkDirectoryList's internal monitor stops updating after an atomic
+        // rename replaces a tracked file (observed on GTK 4.24.2 / GLib 2.90.2).
+        if file.is_native()
+            && let Ok(monitor) =
+                file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+        {
+            self.directory.set_monitored(false);
+            let weak = Rc::downgrade(self);
+            let watch_dir = file.clone();
+            monitor.connect_changed(move |_, _, _, event| {
+                if event == gio::FileMonitorEvent::ChangesDoneHint {
+                    return;
+                }
+                let Some(tab) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(id) = tab.reload_timer.borrow_mut().take() {
+                    id.remove();
+                }
+                let weak_inner = Rc::downgrade(&tab);
+                let reload_dir = watch_dir.clone();
+                let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    let Some(tab) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    tab.reload_timer.borrow_mut().take();
+                    if !tab.location.borrow().equal(&reload_dir) {
+                        return;
+                    }
+                    tab.directory.set_file(None::<&gio::File>);
+                    tab.directory.set_file(Some(&reload_dir));
+                });
+                tab.reload_timer.replace(Some(id));
+            });
+            self.dir_monitor.replace(Some(monitor));
+        } else {
+            self.directory.set_monitored(true);
+        }
+    }
     pub fn selected_files(&self) -> Vec<gio::File> {
         let selection = self.selection.selection();
         let loc = self.location.borrow();
@@ -432,14 +491,21 @@ impl FileApp {
         let files = self.sidebar_files.borrow();
         let mut child = sidebar.first_child();
         while let Some(widget) = child {
-            if widget.is::<gtk::Button>() {
+            let target = if widget.is::<gtk::Box>() {
+                widget.first_child()
+            } else {
+                Some(widget.clone())
+            };
+            if let Some(btn) = target
+                && btn.is::<gtk::Button>()
+            {
                 let active = files
-                    .get(&widget)
+                    .get(&btn)
                     .is_some_and(|file| current.as_ref().is_some_and(|cur| cur.equal(file)));
                 if active {
-                    widget.add_css_class("pf-active");
+                    btn.add_css_class("pf-active");
                 } else {
-                    widget.remove_css_class("pf-active");
+                    btn.remove_css_class("pf-active");
                 }
             }
             child = widget.next_sibling();
@@ -610,6 +676,7 @@ impl FileApp {
             tab.filter.changed(gtk::FilterChange::Different);
         }
         tab.location.replace(file.clone());
+        tab.watch_directory(file);
         tab.directory.set_file(Some(file));
         self.request_free_space(tab);
         tab.tab_label.set_text(&display_title_for_file(file));
@@ -675,9 +742,8 @@ impl FileApp {
                  standard::content-type,standard::size,standard::is-hidden,\
                  time::modified,time::modified-usec,trash::orig-path",
             ),
-            Some(file),
+            None::<&gio::File>,
         );
-        directory.set_monitored(true);
         let filter = gtk::CustomFilter::new(|_| true);
         let filtered = gtk::FilterListModel::new(Some(directory.clone()), Some(filter.clone()));
         let sorter = gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal);
@@ -761,6 +827,8 @@ impl FileApp {
             tab_label,
             item_positions: RefCell::default(),
             context_popovers: RefCell::default(),
+            dir_monitor: RefCell::default(),
+            reload_timer: RefCell::default(),
         });
 
         let tab_weak = Rc::downgrade(&tab);
@@ -950,6 +1018,8 @@ impl FileApp {
         );
         tab.directory.connect_loading_notify(on_loading.clone());
         tab.directory.connect_error_notify(on_loading);
+        tab.watch_directory(file);
+        tab.directory.set_file(Some(file));
 
         self.tabs.borrow_mut().push(tab.clone());
         self.request_free_space(&tab);
@@ -988,6 +1058,7 @@ impl FileApp {
         if let Some(pages) = self.pages.borrow().as_ref() {
             pages.remove(&tab.page);
         }
+        tab.clear_dir_watch();
         tab.item_positions.borrow_mut().clear();
         tab.context_popovers.borrow_mut().clear();
         self.tabs.borrow_mut().remove(index);
@@ -1118,13 +1189,14 @@ impl FileApp {
         }
     }
 
-    fn on_refresh(&self) {
+    fn on_refresh(self: &Rc<Self>) {
         let Some(tab) = self.active.borrow().clone() else {
             return;
         };
         let location = tab.location.borrow().clone();
         tab.directory.set_file(None::<&gio::File>);
         tab.directory.set_file(Some(&location));
+        self.request_free_space(&tab);
     }
 
     fn on_add_tab(self: &Rc<Self>) {
@@ -1306,12 +1378,104 @@ impl FileApp {
             for mount in monitor.mounts() {
                 let root = mount.root();
                 if !root.equal(&system_root) {
-                    self.add_place(
-                        &sidebar,
-                        &mount.name(),
-                        "drive-removable-media-symbolic",
-                        &root,
-                    );
+                    if mount.can_eject() || mount.can_unmount() {
+                        let row = gtk::Box::new(Orientation::Horizontal, 2);
+                        let button = gtk::Button::new();
+                        button.add_css_class("pf-place");
+                        button.set_hexpand(true);
+                        let inner = gtk::Box::new(Orientation::Horizontal, 8);
+                        inner.append(&gtk::Image::from_icon_name("drive-removable-media-symbolic"));
+                        let text = gtk::Label::new(Some(&mount.name()));
+                        text.set_xalign(0.0);
+                        text.set_ellipsize(pango::EllipsizeMode::End);
+                        inner.append(&text);
+                        button.set_child(Some(&inner));
+                        self.sidebar_files
+                            .borrow_mut()
+                            .insert(button.clone().upcast(), root.clone());
+                        let root_nav = root.clone();
+                        button.connect_clicked(glib::clone!(
+                            #[weak(rename_to = app)]
+                            self,
+                            move |_| {
+                                if app.narrow.get()
+                                    && let Some(places) = app.places.borrow().as_ref()
+                                {
+                                    places.popdown();
+                                }
+                                if let Some(active) = app.active.borrow().clone() {
+                                    app.navigate(&active, &root_nav, true);
+                                }
+                            }
+                        ));
+                        let eject = icon_button("media-eject-symbolic", "Безопасно извлечь");
+                        let mount_clone = mount.clone();
+                        let root_eject = root.clone();
+                        eject.connect_clicked(glib::clone!(
+                            #[weak(rename_to = app)]
+                            self,
+                            move |_| {
+                                if !app.running_transfers.borrow().is_empty() {
+                                    app.show_message(
+                                        "Дождись завершения копирования файлов перед извлечением устройства.",
+                                    );
+                                    return;
+                                }
+                                let parent = app.window.borrow().clone();
+                                let op = gtk::MountOperation::new(parent.as_ref());
+                                let app_weak = Rc::downgrade(&app);
+                                let root_after = root_eject.clone();
+                                let done = move |res: Result<(), glib::Error>| {
+                                    let Some(app) = app_weak.upgrade() else { return };
+                                    match res {
+                                        Ok(()) => {
+                                            let home = gio::File::for_path(glib::home_dir());
+                                            for tab in app.tabs.borrow().clone() {
+                                                let loc = tab.location.borrow().clone();
+                                                if loc.equal(&root_after) || loc.has_prefix(&root_after) {
+                                                    app.navigate(&tab, &home, true);
+                                                }
+                                            }
+                                            app.build_sidebar();
+                                            if let Some(status) = app.status.borrow().as_ref() {
+                                                status.set_text("Устройство безопасно извлечено");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if app.window.borrow().is_some() {
+                                                app.show_message(err.message());
+                                            }
+                                        }
+                                    }
+                                };
+                                if mount_clone.can_eject() {
+                                    mount_clone.eject_with_operation(
+                                        gio::MountUnmountFlags::NONE,
+                                        Some(&op),
+                                        gio::Cancellable::NONE,
+                                        done,
+                                    );
+                                } else {
+                                    mount_clone.unmount_with_operation(
+                                        gio::MountUnmountFlags::NONE,
+                                        Some(&op),
+                                        gio::Cancellable::NONE,
+                                        done,
+                                    );
+                                }
+                            }
+                        ));
+                        row.append(&button);
+                        row.append(&eject);
+                        sidebar.append(&row);
+                    } else {
+                        self.add_place(
+                            &sidebar,
+                            &mount.name(),
+                            "drive-removable-media-symbolic",
+                            &root,
+                        );
+                    }
                 }
             }
             for volume in monitor.volumes() {
@@ -1795,6 +1959,7 @@ impl FileApp {
         self.refresh_button.replace(None);
         self.active.replace(None);
         for tab in self.tabs.borrow().iter() {
+            tab.clear_dir_watch();
             tab.item_positions.borrow_mut().clear();
             tab.context_popovers.borrow_mut().clear();
         }
@@ -1816,6 +1981,35 @@ impl FileApp {
         self.register_actions();
 
         let window = plume::app_window(&self.application);
+        let allow_close = Rc::new(Cell::new(false));
+        let allow_close_cb = allow_close.clone();
+        window.connect_close_request(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |win| {
+                if allow_close_cb.get() || app.running_transfers.borrow().is_empty() {
+                    return glib::Propagation::Proceed;
+                }
+                let dialog = gtk::AlertDialog::builder()
+                    .message("Идёт копирование или перемещение файлов")
+                    .detail("Если закрыть окно сейчас, передача продолжится в фоне. Не извлекай флешку до её завершения.")
+                    .buttons(["Остаться", "Закрыть окно"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build();
+                let allow_after = allow_close_cb.clone();
+                let win_after = win.clone();
+                dialog.choose(Some(win), gio::Cancellable::NONE, move |choice| {
+                    if choice == Ok(1) {
+                        allow_after.set(true);
+                        win_after.close();
+                    }
+                });
+                glib::Propagation::Stop
+            }
+        ));
         window.connect_destroy(glib::clone!(
             #[weak(rename_to = app)]
             self,

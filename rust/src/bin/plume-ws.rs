@@ -66,12 +66,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         request("workspace", Vec::new());
     } else {
-        let cur_x = output
-            .get("workspace")
-            .and_then(|w| w.get("x"))
-            .and_then(Value::as_i64)
-            .unwrap_or(-1);
-        let cls = if cur_x == idx - 1 { "active" } else { "" };
+        let ws = output.get("workspace");
+        let cur_x = ws.and_then(|w| w.get("x")).and_then(Value::as_i64).unwrap_or(-1);
+        let cur_y = ws.and_then(|w| w.get("y")).and_then(Value::as_i64).unwrap_or(0);
+        let cls = if cur_x == idx - 1 && cur_y == 0 { "active" } else { "" };
         let payload = Value::obj(vec![
             ("text", Value::Str(idx.to_string())),
             ("class", Value::Str(cls.to_owned())),

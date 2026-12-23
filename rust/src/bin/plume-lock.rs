@@ -1,59 +1,47 @@
 //! Screen lock wrapper around `swaylock` (replaces `plume-lock`).
 
-use plume::runtime::{config_dir, root_dir};
+use plume::runtime::{config_dir, preferences, root_dir};
 use std::{
     fs::{self, File},
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
-
-fn last_value(path: &PathBuf, prefix: &str) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let mut found = None;
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            found = Some(rest.to_owned());
-        }
-    }
-    found
-}
 
 fn main() -> ExitCode {
     let root = root_dir();
     let cfg = config_dir();
-    let theme_file = cfg.join("theme.ini");
     let wall_file = cfg.join("wallpaper");
 
     let mut mode = "dark";
     let mut accent = "2f7fe6".to_owned();
     let mut font = "Adwaita Sans".to_owned();
 
-    if let Some(family) = last_value(&cfg.join("typography.ini"), "family=")
+    if let Some(family) = preferences("typography.ini").get("family")
         && !family.is_empty()
         && let Ok(fonts_list) = fs::read_to_string(root.join("config/gtk/fonts.list"))
-        && fonts_list.lines().any(|line| line == family)
+        && fonts_list.lines().any(|line| line.trim() == family.as_str())
     {
-        font = family;
+        font = family.clone();
     }
 
-    if let Some(m) = last_value(&theme_file, "mode=")
-        && m.replace(' ', "") == "light"
-    {
+    let theme = preferences("theme.ini");
+    if theme.get("mode").is_some_and(|m| m == "light") {
         mode = "light";
     }
-    if let Some(a) = last_value(&theme_file, "accent=#") {
-        let trimmed = a.replace(' ', "");
-        if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            accent = trimmed;
-        }
+    if let Some(raw) = theme.get("accent")
+        && let Some(hex) = raw.strip_prefix('#')
+        && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        accent = hex.to_owned();
     }
 
     let mut wall = fs::read_to_string(&wall_file)
         .ok()
-        .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
+        .map(|s| s.trim().to_owned())
         .unwrap_or_default();
-    if wall.is_empty() || !PathBuf::from(&wall).is_file() {
+    if wall.is_empty() || !Path::new(&wall).is_absolute() || !PathBuf::from(&wall).is_file() {
         let assets = root.join("assets");
         let chosen = if mode == "light" {
             assets.join("flight-light.png")
@@ -149,7 +137,12 @@ fn main() -> ExitCode {
         "00000000",
     ];
 
-    if !wall.is_empty() && PathBuf::from(&wall).is_file() && File::open(&wall).is_ok() {
+    if !wall.is_empty()
+        && !wall.contains(':')
+        && Path::new(&wall).is_absolute()
+        && PathBuf::from(&wall).is_file()
+        && File::open(&wall).is_ok()
+    {
         let status = Command::new("swaylock")
             .args(&base_args)
             .args(["-i", &wall, "-s", "fill"])

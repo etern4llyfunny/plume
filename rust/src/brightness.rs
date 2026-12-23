@@ -155,7 +155,7 @@ pub fn widget(compact: bool) -> gtk::Widget {
         if let Some(id) = light.pending.borrow_mut().take() {
             id.remove();
         }
-        if light.changed.get() {
+        if !light.saving.get() && light.changed.get() {
             light.apply();
         }
     });

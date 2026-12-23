@@ -534,9 +534,28 @@ pub fn page() -> gtk::Widget {
 
     let d_layout = displays.clone();
     layout.connect_clicked(move |_| {
-        if !ui::start("wdisplays", None) {
+        let Ok(proc) = gio::Subprocess::newv(
+            &[std::ffi::OsStr::new("wdisplays")],
+            gio::SubprocessFlags::NONE,
+        ) else {
             d_layout.set_status("Для расположения экранов установи wdisplays");
-        }
+            return;
+        };
+        let d_done = d_layout.clone();
+        proc.wait_async(gio::Cancellable::NONE, move |_| {
+            let nested = std::env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref());
+            if nested {
+                d_done.refresh();
+                return;
+            }
+            let d_after = d_done.clone();
+            query(&d_done.page, &["plume-displays", "save"], move |output| {
+                if output.is_some() {
+                    d_after.set_status("Расположение сохранено");
+                }
+                d_after.refresh();
+            });
+        });
     });
 
     let d_save = displays.clone();

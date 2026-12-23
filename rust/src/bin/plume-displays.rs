@@ -272,11 +272,15 @@ fn snapshot(devices: &BTreeMap<String, Value>) -> Result<Value, String> {
             .ok_or_else(|| "Нет position".to_owned())?;
         let x = pos
             .get("x")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round() as i64)
             .ok_or_else(|| "Нет position.x".to_owned())?;
         let y = pos
             .get("y")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round() as i64)
             .ok_or_else(|| "Нет position.y".to_owned())?;
         let scale = out.get("scale").cloned().unwrap_or(Value::Int(1));
         let transform = out
@@ -299,13 +303,123 @@ fn snapshot(devices: &BTreeMap<String, Value>) -> Result<Value, String> {
     Ok(Value::Object(profile))
 }
 
+fn profile_matches_by_id<'a>(
+    profiles: &'a Value,
+    devices: &BTreeMap<String, Value>,
+) -> Option<Value> {
+    let mut current_ids: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    for (name, out) in devices {
+        let make = out.get("make").and_then(Value::as_str).unwrap_or("");
+        let model = out.get("model").and_then(Value::as_str).unwrap_or("");
+        let serial = out.get("serial").and_then(Value::as_str).unwrap_or("");
+        if serial.is_empty() || (make.is_empty() && model.is_empty()) {
+            return None;
+        }
+        let key = (make.to_owned(), model.to_owned(), serial.to_owned());
+        if current_ids.insert(key, name.clone()).is_some() {
+            return None;
+        }
+    }
+    if current_ids.is_empty() {
+        return None;
+    }
+    let meta = profiles.get("_meta")?;
+    let mut matched_profile: Option<Value> = None;
+    for (fp, prof) in profiles.as_object()? {
+        if fp == "_meta" || !prof.as_object().is_some_and(|o| !o.is_empty()) {
+            continue;
+        }
+        let Some(id_map) = meta.get(fp).and_then(Value::as_object) else {
+            continue;
+        };
+        if id_map.len() != current_ids.len() {
+            continue;
+        }
+        let mut remapped = Vec::with_capacity(current_ids.len());
+        let mut ok = true;
+        for (saved_name, saved_id) in id_map {
+            let Some(arr) = saved_id.as_array().filter(|a| a.len() == 3) else {
+                ok = false;
+                break;
+            };
+            let (Some(mk), Some(md), Some(sr)) =
+                (arr[0].as_str(), arr[1].as_str(), arr[2].as_str())
+            else {
+                ok = false;
+                break;
+            };
+            let key = (mk.to_owned(), md.to_owned(), sr.to_owned());
+            let (Some(cur_name), Some(entry)) = (current_ids.get(&key), prof.get(saved_name))
+            else {
+                ok = false;
+                break;
+            };
+            remapped.push((cur_name.clone(), entry.clone()));
+        }
+        if ok && remapped.len() == current_ids.len() {
+            if matched_profile.is_some() {
+                return None;
+            }
+            matched_profile = Some(Value::Object(remapped));
+        }
+    }
+    matched_profile
+}
+
+fn identity_map(devices: &BTreeMap<String, Value>) -> Option<Value> {
+    let mut entries = Vec::with_capacity(devices.len());
+    let mut seen = HashSet::new();
+    for (name, out) in devices {
+        let make = out.get("make").and_then(Value::as_str).unwrap_or("");
+        let model = out.get("model").and_then(Value::as_str).unwrap_or("");
+        let serial = out.get("serial").and_then(Value::as_str).unwrap_or("");
+        if serial.is_empty() || (make.is_empty() && model.is_empty()) {
+            return None;
+        }
+        let key = (make.to_owned(), model.to_owned(), serial.to_owned());
+        if !seen.insert(key) {
+            return None;
+        }
+        entries.push((
+            name.clone(),
+            Value::Array(vec![
+                Value::Str(make.to_owned()),
+                Value::Str(model.to_owned()),
+                Value::Str(serial.to_owned()),
+            ]),
+        ));
+    }
+    (!entries.is_empty()).then_some(Value::Object(entries))
+}
+
+fn find_matching_profile(profiles: &Value, devices: &BTreeMap<String, Value>) -> Option<Value> {
+    let fp = fingerprint(devices);
+    if let Some(profile) = profiles
+        .get(&fp)
+        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+    {
+        return Some(profile.clone());
+    }
+    profile_matches_by_id(profiles, devices)
+}
+
 fn save(devices: &BTreeMap<String, Value>) -> Result<(), String> {
     if env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref()) {
         return Ok(());
     }
+    let fp = fingerprint(devices);
     let profile = snapshot(devices)?;
     let mut profiles = load_profiles();
-    profiles.insert(fingerprint(devices), profile);
+    profiles.insert(fp.clone(), profile);
+    if let Some(ids) = identity_map(devices) {
+        let mut meta = profiles
+            .get("_meta")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Vec::new()));
+        meta.insert(fp, ids);
+        profiles.insert("_meta".to_owned(), meta);
+    }
     write_changed(&prefs_path(), &profiles.to_pretty_string()).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -346,10 +460,16 @@ fn layout_args(profile: &Value, devices: &BTreeMap<String, Value>) -> Result<Vec
                 else {
                     return Ok(Vec::new());
                 };
-                if !available.is_empty() && !available.contains(&(w, h, mhz)) {
-                    return Ok(Vec::new());
-                }
-                Some((w, h, mhz))
+                let selected = if available.is_empty() || available.contains(&(w, h, mhz)) {
+                    Some((w, h, mhz))
+                } else {
+                    available
+                        .iter()
+                        .copied()
+                        .filter(|&(aw, ah, amhz)| aw == w && ah == h && (amhz - mhz).abs() <= 500)
+                        .min_by_key(|&(_, _, amhz)| (amhz - mhz).abs())
+                };
+                selected
             }
             Some(_) => return Ok(Vec::new()),
         };
@@ -403,26 +523,50 @@ fn randr_owned(args: &[String]) -> Result<String, String> {
     randr(&refs)
 }
 
-fn restore() -> Result<(), String> {
+fn restore_once() -> Result<bool, String> {
     if env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref()) || !prefs_path().is_file() {
-        return Ok(());
+        return Ok(true);
     }
     let devices = outputs()?;
+    if devices.is_empty() {
+        return Ok(false);
+    }
     let profiles = load_profiles();
-    let Some(profile) = profiles
-        .get(&fingerprint(&devices))
-        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
-    else {
-        return Ok(());
+    let Some(profile) = find_matching_profile(&profiles, &devices) else {
+        return Ok(false);
     };
-    let args = layout_args(profile, &devices)?;
+    let args = layout_args(&profile, &devices)?;
     if !args.is_empty() {
         let mut dry = vec!["--dryrun".to_owned()];
         dry.extend(args.iter().cloned());
         randr_owned(&dry)?;
         randr_owned(&args)?;
     }
-    Ok(())
+    Ok(true)
+}
+
+fn restore(wait: bool) -> Result<(), String> {
+    if !wait {
+        return restore_once().map(|_| ());
+    }
+    if env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref()) || !prefs_path().is_file() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let last_err = match restore_once() {
+            Ok(true) => return Ok(()),
+            Ok(false) => None,
+            Err(err) => Some(err),
+        };
+        if Instant::now() >= deadline {
+            return match last_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn rollback(before: &BTreeMap<String, Value>, name: &str) -> Result<(), String> {
@@ -579,7 +723,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.as_slice() {
         [cmd] if cmd == "list" => outputs().and_then(|d| list_outputs(&d)),
-        [cmd] if cmd == "restore" => restore(),
+        [cmd] if cmd == "restore" => restore(false),
+        [cmd, flag] if cmd == "restore" && flag == "--wait" => restore(true),
         [cmd] if cmd == "save" && env::var_os("PLUME_NESTED").as_deref() != Some("1".as_ref()) => {
             outputs().and_then(|d| save(&d))
         }
@@ -592,5 +737,92 @@ fn main() -> ExitCode {
             eprintln!("plume-displays: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dev(name: &str, make: &str, model: &str, serial: &str, x: i64, y: i64, refresh: f64) -> Value {
+        Value::obj(vec![
+            ("name", Value::Str(name.to_owned())),
+            ("make", Value::Str(make.to_owned())),
+            ("model", Value::Str(model.to_owned())),
+            ("serial", Value::Str(serial.to_owned())),
+            ("enabled", Value::Bool(true)),
+            ("scale", Value::Float(1.0)),
+            ("position", Value::obj(vec![("x", Value::Int(x)), ("y", Value::Int(y))])),
+            ("transform", Value::Str("normal".to_owned())),
+            (
+                "modes",
+                Value::Array(vec![Value::obj(vec![
+                    ("width", Value::Int(1920)),
+                    ("height", Value::Int(1080)),
+                    ("refresh", Value::Float(refresh)),
+                    ("current", Value::Bool(true)),
+                ])]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn remaps_connectors_by_unique_identity_and_tolerates_refresh_drift() {
+        let mut saved_devices = BTreeMap::new();
+        saved_devices.insert("DP-1".to_owned(), sample_dev("DP-1", "Dell", "U2419", "AAA", 0, 0, 60.0));
+        saved_devices.insert("DP-2".to_owned(), sample_dev("DP-2", "LG", "27GL", "BBB", 1920, 0, 144.0));
+        let fp = fingerprint(&saved_devices);
+        let prof = snapshot(&saved_devices).unwrap();
+        let ids = identity_map(&saved_devices).unwrap();
+        let profiles = Value::obj(vec![
+            (fp.as_str(), prof),
+            ("_meta", Value::obj(vec![(fp.as_str(), ids)])),
+        ]);
+
+        // Swap DP-1 and DP-2 and drift refresh slightly.
+        let mut rebooted = BTreeMap::new();
+        rebooted.insert("DP-2".to_owned(), sample_dev("DP-2", "Dell", "U2419", "AAA", 1920, 0, 59.95));
+        rebooted.insert("DP-1".to_owned(), sample_dev("DP-1", "LG", "27GL", "BBB", 0, 0, 143.85));
+
+        let matched = find_matching_profile(&profiles, &rebooted).expect("should match swapped connectors");
+        let args = layout_args(&matched, &rebooted).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--pos", "1920,0"]));
+        assert!(args.windows(2).any(|w| w == ["--pos", "0,0"]));
+
+        // Different serial must NOT match.
+        let mut other = BTreeMap::new();
+        other.insert("DP-2".to_owned(), sample_dev("DP-2", "Dell", "U2419", "CCC", 1920, 0, 60.0));
+        other.insert("DP-1".to_owned(), sample_dev("DP-1", "LG", "27GL", "BBB", 0, 0, 144.0));
+        assert!(find_matching_profile(&profiles, &other).is_none());
+
+        // Refresh drift of 0.1Hz matches closest mode; huge mismatch still restores position/scale.
+        let mut huge = BTreeMap::new();
+        huge.insert("DP-1".to_owned(), sample_dev("DP-1", "Dell", "U2419", "AAA", 100, 0, 120.0));
+        let prof_single = Value::obj(vec![(
+            "DP-1",
+            Value::obj(vec![
+                ("mode", Value::Array(vec![Value::Int(1920), Value::Int(1080), Value::Int(60000)])),
+                ("scale", Value::Float(1.25)),
+                ("position", Value::Array(vec![Value::Int(0), Value::Int(0)])),
+                ("transform", Value::Str("normal".to_owned())),
+            ]),
+        )]);
+        let args_huge = layout_args(&prof_single, &huge).unwrap();
+        assert!(args_huge.windows(2).any(|w| w == ["--scale", "1.25"]));
+        assert!(args_huge.windows(2).any(|w| w == ["--pos", "0,0"]));
+        assert!(!args_huge.iter().any(|a| a == "--mode"));
+    }
+
+    #[test]
+    fn snapshot_accepts_float_positions() {
+        let mut devs = BTreeMap::new();
+        let mut d = sample_dev("DP-1", "Dell", "U2419", "AAA", 0, 0, 60.0);
+        d.insert("position", Value::obj(vec![("x", Value::Float(1920.2)), ("y", Value::Float(-0.4))]));
+        devs.insert("DP-1".to_owned(), d);
+        let snap = snapshot(&devs).unwrap();
+        assert_eq!(
+            snap.get("DP-1").and_then(|o| o.get("position")).and_then(Value::as_array),
+            Some([Value::Int(1920), Value::Int(0)].as_slice())
+        );
     }
 }

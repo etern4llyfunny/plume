@@ -271,7 +271,8 @@ impl Session {
         let enabled = preferences("privacy.ini")
             .get("clipboard_history")
             .map(String::as_str)
-            != Some("false");
+            .unwrap_or("true")
+            == "true";
         for (mime, option) in [("text", "--store"), ("image/png", "--store-image")] {
             let cmd = enabled.then(|| {
                 vec![
@@ -374,7 +375,7 @@ impl Session {
                     break;
                 }
             }
-            self.once(&["plume-displays", "restore"]);
+            self.once(&["plume-displays", "restore", "--wait"]);
             self.once(&["plume-autostart"]);
             if preferences("privacy.ini")
                 .get("microphone_blocked")
@@ -631,7 +632,7 @@ fn main() -> ExitCode {
         request(action, vec![("environment", Value::Object(env_entries))])
     } else if matches!(
         action,
-        "logout" | "workspace" | "keyboard" | "idle" | "clipboard"
+        "logout" | "workspace" | "keyboard" | "idle" | "clipboard" | "color"
     ) {
         request(action, Vec::new())
     } else {
