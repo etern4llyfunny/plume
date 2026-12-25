@@ -146,18 +146,34 @@ pub fn stop_system_check(app: &SettingsApp) {
     }
 }
 
-fn build_about_box() -> gtk::Box {
+pub fn refresh_about_logo(app: &SettingsApp) {
+    let Some(img) = app.about_logo.borrow().clone() else {
+        return;
+    };
+    let mode = app.mode.borrow().clone();
+    if let Some(svg) = plume::runtime::render_logo_svg("mono", &mode)
+        && let Some(tex) = plume::svg_texture(&svg, 112)
+    {
+        img.set_paintable(Some(&tex));
+        return;
+    }
+    let logo = plume::root_dir().join("assets").join("plume-logo-clean.svg");
+    if logo.is_file() {
+        img.set_from_file(Some(&logo));
+    } else {
+        img.set_icon_name(Some("preferences-system"));
+    }
+}
+
+fn build_about_box(app: &Rc<SettingsApp>) -> gtk::Box {
     let container = gtk::Box::new(Orientation::Vertical, 16);
     let hero = gtk::Box::new(Orientation::Horizontal, 16);
     hero.add_css_class("ps-card");
 
-    let logo = plume::root_dir().join("assets").join("plume-logo-clean.svg");
-    let img = if logo.is_file() {
-        gtk::Image::from_file(&logo)
-    } else {
-        gtk::Image::from_icon_name("preferences-system")
-    };
+    let img = gtk::Image::new();
     img.set_pixel_size(56);
+    app.about_logo.replace(Some(img.clone()));
+    refresh_about_logo(app);
     hero.append(&img);
 
     let htxt = gtk::Box::new(Orientation::Vertical, 4);
@@ -399,7 +415,7 @@ fn on_system_install(app: &Rc<SettingsApp>, button: &gtk::Button) {
 pub fn build_system_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let (scroll, container) = settings_page();
     container.append(&make_section_title("О системе"));
-    container.append(&build_about_box());
+    container.append(&build_about_box(app));
 
     let updates = gtk::Box::new(Orientation::Vertical, 12);
     updates.add_css_class("ps-card");

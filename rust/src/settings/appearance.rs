@@ -10,8 +10,113 @@ use super::{
         show_error, wall_preview,
     },
 };
-use gtk::{Align, Orientation, gdk, gio, glib, pango, prelude::*};
+use gtk::{Align, Orientation, gdk, gdk_pixbuf, gio, glib, pango, prelude::*};
+use plume::runtime::{
+    PANEL_LOGO_IDS, PANEL_LOGO_LABELS, builtin_raster_logo_path, normalize_panel_logo,
+    render_logo_svg, valid_custom_logo_path,
+};
 use std::{ffi::CString, fs, path::Path, rc::Rc};
+
+fn current_panel_logo(app: &SettingsApp) -> &'static str {
+    let idx = app
+        .panel_logo
+        .borrow()
+        .as_ref()
+        .map_or(0, |d| d.selected() as usize);
+    PANEL_LOGO_IDS.get(idx).copied().unwrap_or(PANEL_LOGO_IDS[0])
+}
+
+pub fn update_logo_preview(app: &SettingsApp) {
+    let style = current_panel_logo(app);
+    if let Some(row) = app.panel_logo_custom_row.borrow().as_ref() {
+        row.set_visible(style == "custom");
+    }
+    if let Some(lbl) = app.panel_logo_file_label.borrow().as_ref() {
+        let name = app
+            .panel_logo_file
+            .borrow()
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Файл не выбран".to_owned());
+        lbl.set_text(&name);
+    }
+    let Some(preview) = app.panel_logo_preview.borrow().clone() else {
+        return;
+    };
+    if style == "custom" {
+        if let Some(path) = app.panel_logo_file.borrow().clone()
+            && let Some(tex) = plume::thumbnail_texture(&path, 48)
+        {
+            preview.set_paintable(Some(&tex));
+        } else {
+            preview.set_icon_name(Some("image-x-generic-symbolic"));
+        }
+        return;
+    }
+    if let Some(path) = builtin_raster_logo_path(style)
+        && let Some(tex) = plume::thumbnail_texture(&path.to_string_lossy(), 48)
+    {
+        preview.set_paintable(Some(&tex));
+        return;
+    }
+    let mode = app.mode.borrow().clone();
+    if let Some(svg) = render_logo_svg(style, &mode)
+        && let Some(tex) = plume::svg_texture(&svg, 48)
+    {
+        preview.set_paintable(Some(&tex));
+    }
+}
+
+fn apply_panel_logo_pref(app: &SettingsApp, logo: &str, logo_file: Option<&str>) {
+    let normalized = normalize_panel_logo(Some(logo));
+    let valid_file = valid_custom_logo_path(logo_file);
+    let effective = if normalized == "custom" && valid_file.is_none() {
+        "mono"
+    } else {
+        normalized
+    };
+    let was_dirty = app
+        .apply_panel
+        .borrow()
+        .as_ref()
+        .is_some_and(|b| b.is_sensitive());
+    let prev_status = app
+        .panel_status_label
+        .borrow()
+        .as_ref()
+        .map(|l| l.text().to_string());
+    if let Some(ref path) = valid_file {
+        app.panel_logo_file
+            .replace(Some(path.to_string_lossy().into_owned()));
+    }
+    if let Some(dropdown) = app.panel_logo.borrow().as_ref()
+        && let Some(idx) = PANEL_LOGO_IDS.iter().position(|id| *id == effective)
+    {
+        dropdown.set_selected(idx as u32);
+    }
+    update_logo_preview(app);
+    if !was_dirty {
+        if let Some(btn) = app.apply_panel.borrow().as_ref() {
+            btn.set_sensitive(false);
+        }
+        if let (Some(lbl), Some(text)) = (app.panel_status_label.borrow().as_ref(), prev_status) {
+            lbl.set_text(&text);
+        }
+    }
+    if let Ok(val) = CString::new(effective)
+        && plume::set_pref(c"panel.ini", c"logo", &val).is_err()
+    {
+        show_error(app, "Не удалось обновить логотип панели");
+        return;
+    }
+    if let Some(path) = valid_file
+        && let Ok(val) = CString::new(path.to_string_lossy().as_ref())
+        && plume::set_pref(c"panel.ini", c"logo_file", &val).is_err()
+    {
+        show_error(app, "Не удалось сохранить файл логотипа панели");
+    }
+}
 
 pub fn apply_window_css(app: &SettingsApp) {
     let light = app.mode.borrow().as_str() == "light";
@@ -53,6 +158,8 @@ pub fn apply_window_css(app: &SettingsApp) {
             custom_swatch.remove_css_class("ps-swatch-active");
         }
     }
+    update_logo_preview(app);
+    super::system::refresh_about_logo(app);
 }
 
 fn save_and_apply_theme(app: &SettingsApp) -> bool {
@@ -149,6 +256,20 @@ fn on_panel_apply(app: &SettingsApp) {
         .as_ref()
         .map_or(0, |d| d.selected() as usize);
     let pos = POSITIONS.get(selected).copied().unwrap_or("top");
+    let logo_idx = app
+        .panel_logo
+        .borrow()
+        .as_ref()
+        .map_or(0, |d| d.selected() as usize);
+    let logo = PANEL_LOGO_IDS.get(logo_idx).copied().unwrap_or(PANEL_LOGO_IDS[0]);
+    let custom_logo = app.panel_logo_file.borrow().clone();
+    let valid_custom_logo = valid_custom_logo_path(custom_logo.as_deref());
+    if logo == "custom" && valid_custom_logo.is_none() {
+        if let Some(label) = app.panel_status_label.borrow().as_ref() {
+            label.set_text("Выбери изображение (SVG, PNG, JPG или WebP) для логотипа");
+        }
+        return;
+    }
     let scale = app
         .panel_scale
         .borrow()
@@ -195,12 +316,15 @@ fn on_panel_apply(app: &SettingsApp) {
         .as_ref()
         .is_some_and(gtk::Switch::is_active);
     let mut body = format!(
-        "position={pos}\nscale={scale}\nopacity={opacity}\ndock_opacity={dock_opacity}\n\
+        "position={pos}\nlogo={logo}\nscale={scale}\nopacity={opacity}\ndock_opacity={dock_opacity}\n\
          show_memory={}\nlauncher_scale={launcher_scale}\nlauncher_opacity={launcher_opacity}\n\
          popup_mode={}\npopup_scale={popup_scale}\npopup_opacity={popup_opacity}\n",
         if memory { "true" } else { "false" },
         if individual_mode { "individual" } else { "global" }
     );
+    if let Some(path) = valid_custom_logo {
+        body.push_str(&format!("logo_file={}\n", path.to_string_lossy()));
+    }
     let scales = app.popup_scales.borrow();
     let opacities = app.popup_opacities.borrow();
     for (i, id) in POPUP_IDS.iter().enumerate() {
@@ -271,10 +395,25 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
             #[weak]
             app,
             move |_| {
-                app.mode.replace(BUILTIN_PROFILES[idx].mode.to_owned());
-                app.accent.replace(BUILTIN_PROFILES[idx].accent.to_owned());
+                let profile = &BUILTIN_PROFILES[idx];
+                app.mode.replace(profile.mode.to_owned());
+                app.accent.replace(profile.accent.to_owned());
+                if let Some(logo) = profile.logo {
+                    apply_panel_logo_pref(&app, logo, None);
+                } else if current_panel_logo(&app) == "ouvert" {
+                    apply_panel_logo_pref(&app, "mono", None);
+                }
                 if save_and_apply_theme(&app) {
-                    apply_wallpaper(&app, None, false);
+                    if let Some(wall_file) = profile.wallpaper {
+                        let path = plume::root_dir().join("assets").join(wall_file);
+                        if path.is_file() {
+                            apply_wallpaper(&app, Some(&path.to_string_lossy()), true);
+                        } else {
+                            apply_wallpaper(&app, None, false);
+                        }
+                    } else {
+                        apply_wallpaper(&app, None, false);
+                    }
                 }
             }
         ));
@@ -313,6 +452,9 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                 }
                 if let Some(accent) = data.accent {
                     app.accent.replace(accent);
+                }
+                if let Some(logo) = data.logo {
+                    apply_panel_logo_pref(&app, &logo, data.logo_file.as_deref());
                 }
                 if !save_and_apply_theme(&app) {
                     return;
@@ -678,6 +820,91 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         move |_| on_panel_modified(&app)
     ));
     setting_row(&panel, "Положение панели", &panel_position);
+    let panel_logo_preview = gtk::Image::new();
+    panel_logo_preview.set_pixel_size(24);
+    let panel_logo = gtk::DropDown::from_strings(PANEL_LOGO_LABELS);
+    let saved_logo = plume::pref(c"panel.ini", c"logo", c"mono");
+    let logo_idx = PANEL_LOGO_IDS
+        .iter()
+        .position(|id| *id == saved_logo)
+        .unwrap_or(0);
+    panel_logo.set_selected(logo_idx as u32);
+    panel_logo.connect_selected_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            update_logo_preview(&app);
+            on_panel_modified(&app);
+        }
+    ));
+    let logo_row = gtk::Box::new(Orientation::Horizontal, 10);
+    logo_row.set_valign(Align::Center);
+    logo_row.append(&panel_logo_preview);
+    logo_row.append(&panel_logo);
+    setting_row(&panel, "Логотип панели", &logo_row);
+
+    let saved_logo_file = plume::pref(c"panel.ini", c"logo_file", c"");
+    if let Some(valid) = valid_custom_logo_path(Some(&saved_logo_file)) {
+        app.panel_logo_file
+            .replace(Some(valid.to_string_lossy().into_owned()));
+    }
+    let logo_file_label = plume::label("Файл не выбран", "ps-muted");
+    logo_file_label.set_ellipsize(pango::EllipsizeMode::Middle);
+    logo_file_label.set_max_width_chars(22);
+    let logo_choose = gtk::Button::with_label("Из файла…");
+    logo_choose.add_css_class("ps-btn");
+    logo_choose.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            let dlg = gtk::FileDialog::builder()
+                .title("Выбор логотипа панели")
+                .build();
+            let flt = gtk::FileFilter::new();
+            flt.set_name(Some("Изображения (SVG, PNG, JPG, WebP)"));
+            flt.add_mime_type("image/svg+xml");
+            flt.add_mime_type("image/png");
+            flt.add_mime_type("image/jpeg");
+            flt.add_mime_type("image/webp");
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&flt);
+            dlg.set_filters(Some(&filters));
+            let win = app.window.borrow().clone();
+            dlg.open(
+                win.as_ref(),
+                gio::Cancellable::NONE,
+                glib::clone!(
+                    #[weak]
+                    app,
+                    move |res| {
+                        if let Ok(file) = res
+                            && let Some(path) = file.path()
+                        {
+                            let path_str = path.to_string_lossy().into_owned();
+                            if valid_custom_logo_path(Some(&path_str)).is_some()
+                                && gdk_pixbuf::Pixbuf::file_info(&path).is_some()
+                            {
+                                app.panel_logo_file.replace(Some(path_str));
+                                update_logo_preview(&app);
+                                on_panel_modified(&app);
+                            } else {
+                                show_error(
+                                    &app,
+                                    "Не удалось прочитать изображение для логотипа (поддерживаются SVG, PNG, JPG, WebP до 16 МиБ)",
+                                );
+                            }
+                        }
+                    }
+                ),
+            );
+        }
+    ));
+    let logo_custom_controls = gtk::Box::new(Orientation::Horizontal, 8);
+    logo_custom_controls.set_valign(Align::Center);
+    logo_custom_controls.append(&logo_file_label);
+    logo_custom_controls.append(&logo_choose);
+    let panel_logo_custom_row = setting_row(&panel, "Файл логотипа", &logo_custom_controls);
+
     let panel_memory = gtk::Switch::new();
     let memory = plume::pref(c"panel.ini", c"show_memory", c"true");
     panel_memory.set_active(memory != "false");
@@ -832,6 +1059,11 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     container.append(&panel);
 
     app.panel_position.replace(Some(panel_position));
+    app.panel_logo.replace(Some(panel_logo));
+    app.panel_logo_preview.replace(Some(panel_logo_preview));
+    app.panel_logo_file_label.replace(Some(logo_file_label));
+    app.panel_logo_custom_row.replace(Some(panel_logo_custom_row));
+    update_logo_preview(app);
     app.panel_memory.replace(Some(panel_memory));
     app.panel_scale.replace(Some(panel_scale));
     app.panel_opacity.replace(Some(panel_opacity));
@@ -877,11 +1109,17 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             let stamp = glib::real_time();
             let fpath = themes_dir().join(format!("theme-{stamp}.ini"));
             let wall = app.cur_wall.borrow().clone().unwrap_or_default();
-            let body = format!(
-                "name={name}\nmode={}\naccent={}\nwallpaper={wall}\n",
+            let logo = current_panel_logo(&app);
+            let mut body = format!(
+                "name={name}\nmode={}\naccent={}\nwallpaper={wall}\nlogo={logo}\n",
                 app.mode.borrow(),
                 app.accent.borrow()
             );
+            if logo == "custom"
+                && let Some(path) = valid_custom_logo_path(app.panel_logo_file.borrow().as_deref())
+            {
+                body.push_str(&format!("logo_file={}\n", path.to_string_lossy()));
+            }
             if let Err(err) = super::model::write_private_file(&fpath, &body) {
                 show_error(&app, &err.to_string());
                 return;

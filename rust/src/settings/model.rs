@@ -56,13 +56,46 @@ pub struct BuiltinProfile {
     pub name: &'static str,
     pub mode: &'static str,
     pub accent: &'static str,
+    pub wallpaper: Option<&'static str>,
+    pub logo: Option<&'static str>,
 }
 
 pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
-    BuiltinProfile { name: "Plume Graphite", mode: "dark", accent: "#2f7fe6" },
-    BuiltinProfile { name: "Plume Light", mode: "light", accent: "#2f7fe6" },
-    BuiltinProfile { name: "Midnight", mode: "dark", accent: "#5a8dee" },
-    BuiltinProfile { name: "Emerald", mode: "dark", accent: "#22b573" },
+    BuiltinProfile {
+        name: "Plume Graphite",
+        mode: "dark",
+        accent: "#2f7fe6",
+        wallpaper: None,
+        logo: None,
+    },
+    BuiltinProfile {
+        name: "Plume Light",
+        mode: "light",
+        accent: "#2f7fe6",
+        wallpaper: None,
+        logo: None,
+    },
+    BuiltinProfile {
+        name: "Midnight",
+        mode: "dark",
+        accent: "#5a8dee",
+        wallpaper: None,
+        logo: None,
+    },
+    BuiltinProfile {
+        name: "Emerald",
+        mode: "dark",
+        accent: "#22b573",
+        wallpaper: None,
+        logo: None,
+    },
+    BuiltinProfile {
+        name: "Ouvert Linux",
+        mode: "dark",
+        accent: "#2e9ff0",
+        wallpaper: Some("ouvert.png"),
+        logo: Some("ouvert"),
+    },
 ];
 
 pub struct DefaultAppGroup {
@@ -103,6 +136,7 @@ pub const WALLPAPER_FILES: &[&str] = &[
     "flight-emerald.png",
     "wallpaper.png",
     "wallpaper-light.png",
+    "ouvert.png",
 ];
 
 pub const WALLPAPER_TITLES: &[&str] = &[
@@ -111,6 +145,7 @@ pub const WALLPAPER_TITLES: &[&str] = &[
     "Перо · изумруд",
     "Классика · ночь",
     "Классика · день",
+    "Ouvert Linux",
 ];
 
 pub const POWER_PROFILES: &[&str] = &["power-saver", "balanced", "performance"];
@@ -162,6 +197,8 @@ pub struct ProfileData {
     pub mode: Option<String>,
     pub accent: Option<String>,
     pub wallpaper: Option<String>,
+    pub logo: Option<String>,
+    pub logo_file: Option<String>,
 }
 
 pub fn parse_profile_ini(content: &str) -> ProfileData {
@@ -181,6 +218,14 @@ pub fn parse_profile_ini(content: &str) -> ProfileData {
             }
         } else if let Some(v) = line.strip_prefix("wallpaper=") {
             out.wallpaper = Some(v.to_owned());
+        } else if let Some(v) = line.strip_prefix("logo=") {
+            if !v.is_empty() {
+                out.logo = Some(v.to_owned());
+            }
+        } else if let Some(v) = line.strip_prefix("logo_file=") {
+            if !v.is_empty() {
+                out.logo_file = Some(v.to_owned());
+            }
         }
     }
     out
@@ -401,12 +446,14 @@ mod tests {
     #[test]
     fn profile_parser_validates_mode_and_hex_color() {
         let data = parse_profile_ini(
-            "name=Custom\nmode=light\naccent=#12abEF\nwallpaper=/tmp/wall.png\n",
+            "name=Custom\nmode=light\naccent=#12abEF\nwallpaper=/tmp/wall.png\nlogo=ouvert\nlogo_file=/tmp/logo.png\n",
         );
         assert_eq!(data.name.as_deref(), Some("Custom"));
         assert_eq!(data.mode.as_deref(), Some("light"));
         assert_eq!(data.accent.as_deref(), Some("#12abEF"));
         assert_eq!(data.wallpaper.as_deref(), Some("/tmp/wall.png"));
+        assert_eq!(data.logo.as_deref(), Some("ouvert"));
+        assert_eq!(data.logo_file.as_deref(), Some("/tmp/logo.png"));
 
         let bad = parse_profile_ini("mode=neon\naccent=#12345z\n");
         assert_eq!(bad.mode, None);

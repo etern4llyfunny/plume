@@ -315,6 +315,14 @@ pub fn thumbnail_texture(path: &str, size: i32) -> Option<gdk::Texture> {
     Some(texture_from_pixbuf(&oriented))
 }
 
+pub fn svg_texture(svg: &str, size: i32) -> Option<gdk::Texture> {
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(svg.as_bytes()));
+    let pixbuf =
+        gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, size, size, true, gio::Cancellable::NONE)
+            .ok()?;
+    Some(texture_from_pixbuf(&pixbuf))
+}
+
 struct DecodedImage {
     width: i32,
     height: i32,

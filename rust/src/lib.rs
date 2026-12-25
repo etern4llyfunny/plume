@@ -327,6 +327,10 @@ pub fn thumbnail_texture(path: &str, size: i32) -> Option<gdk::Texture> {
     ui::thumbnail_texture(path, size)
 }
 
+pub fn svg_texture(svg: &str, size: i32) -> Option<gdk::Texture> {
+    ui::svg_texture(svg, size)
+}
+
 pub fn load_texture_async<F>(path: &str, callback: F)
 where
     F: FnOnce(Result<gdk::Texture, glib::Error>) + 'static,

@@ -2,7 +2,11 @@
 
 use plume::{
     json::{self, Value},
-    runtime::{call, configure_wayfire, preferences, request, root_dir, write_changed},
+    runtime::{
+        builtin_raster_logo_path, call, configure_wayfire, normalize_panel_logo, preferences,
+        render_logo_svg, request, root_dir, safe_logo_extension, valid_custom_logo_path,
+        write_bytes_changed, write_changed,
+    },
 };
 use rustix::fs::{FlockOperation, flock};
 use std::{
@@ -49,6 +53,8 @@ struct PanelCfg {
     scale: i64,
     show_memory: bool,
     opacity: i64,
+    logo: String,
+    logo_file: Option<PathBuf>,
     compact: bool,
 }
 
@@ -72,6 +78,8 @@ fn load_panel() -> PanelCfg {
         scale: percent("scale", 75, 150),
         show_memory: panel.get("show_memory").map(String::as_str) != Some("false"),
         opacity: percent("opacity", 20, 100),
+        logo: normalize_panel_logo(panel.get("logo").map(String::as_str)).to_owned(),
+        logo_file: valid_custom_logo_path(panel.get("logo_file").map(String::as_str)),
         compact: false,
     }
 }
@@ -322,7 +330,7 @@ fn system_time_locale() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn write_waybar_config(rt: &Path, panel: &PanelCfg) -> bool {
+fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
     let path = rt.join("waybar/config.jsonc");
     let Ok(previous_raw) = fs::read_to_string(&path) else {
         return false;
@@ -333,10 +341,7 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg) -> bool {
     let previous_normalized = config.to_pretty_string();
 
     if let Some(img) = config.get_mut("image#plume") {
-        img.insert(
-            "path",
-            Value::Str(rt.join("waybar/plume-logo.svg").to_string_lossy().into_owned()),
-        );
+        img.insert("path", Value::Str(logo_path.to_string_lossy().into_owned()));
     }
     config.insert("position", Value::Str(panel.position.clone()));
 
@@ -694,43 +699,33 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
     write_changed(&dir.join("config"), &out).unwrap_or(false)
 }
 
-fn replace_svg_hex_colors(svg: &str, replacement: &str) -> String {
-    let bytes = svg.as_bytes();
-    let mut out = String::with_capacity(svg.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let mut end = i + 1;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            let hex_len = end - (i + 1);
-            let boundary = end == bytes.len()
-                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-            if (hex_len == 6 || hex_len == 3) && boundary {
-                out.push_str(replacement);
-                i = end;
-                continue;
-            }
-        }
-        let ch = svg[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn write_logo(rt: &Path, mode: &str) -> bool {
-    let src = root_dir().join("assets/plume-logo-clean.svg");
-    let Ok(mut svg) = fs::read_to_string(&src) else {
-        return false;
-    };
-    if mode == "light" {
-        svg = replace_svg_hex_colors(&svg, "#1c212b");
-    }
+fn write_logo(rt: &Path, mode: &str, panel: &PanelCfg) -> (PathBuf, bool) {
     let dir = rt.join("waybar");
     let _ = fs::create_dir_all(&dir);
-    write_changed(&dir.join("plume-logo.svg"), &svg).unwrap_or(false)
+    let direct_src = if panel.logo == "custom" {
+        panel.logo_file.clone()
+    } else {
+        builtin_raster_logo_path(&panel.logo)
+    };
+    if let Some(src) = direct_src.as_deref()
+        && let Some(ext) = safe_logo_extension(src)
+        && let Ok(bytes) = fs::read(src)
+    {
+        let target = dir.join(format!("plume-logo.{ext}"));
+        let changed = write_bytes_changed(&target, &bytes).unwrap_or(false);
+        return (target, changed);
+    }
+    let fallback_style = if matches!(panel.logo.as_str(), "custom" | "ouvert") {
+        "mono"
+    } else {
+        panel.logo.as_str()
+    };
+    let target = dir.join("plume-logo.svg");
+    let Some(svg) = render_logo_svg(fallback_style, mode) else {
+        return (target, false);
+    };
+    let changed = write_changed(&target, &svg).unwrap_or(false);
+    (target, changed)
 }
 
 fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: bool) {
@@ -740,9 +735,9 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
     let pixels: i64 = p["pixels"].parse().unwrap_or(14);
     panel.compact = compact_panel(&panel, pixels);
 
-    let logo_changed = write_logo(rt, &mode);
+    let (logo_path, logo_changed) = write_logo(rt, &mode, &panel);
     let css_changed = write_waybar_css(rt, &p, &panel);
-    let config_changed = write_waybar_config(rt, &panel);
+    let config_changed = write_waybar_config(rt, &panel, &logo_path);
     if !no_reload && (config_changed || css_changed || logo_changed) {
         request(if config_changed { "panel" } else { "theme" }, Vec::new());
     }

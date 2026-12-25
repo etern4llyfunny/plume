@@ -57,6 +57,191 @@ pub fn runtime_dir() -> Result<PathBuf, String> {
     }
 }
 
+pub const PANEL_LOGO_IDS: &[&str] = &[
+    "mono",
+    "graphite-emerald",
+    "classic-blue",
+    "classic-graphite",
+    "legacy",
+    "ouvert",
+    "custom",
+];
+
+pub const PANEL_LOGO_LABELS: &[&str] = &[
+    "Монохром",
+    "Graphite + Emerald",
+    "Классика · синяя",
+    "Классика · графит",
+    "Классическое перо",
+    "Ouvert Linux",
+    "Своё изображение",
+];
+
+const MAX_CUSTOM_LOGO_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn normalize_panel_logo(raw: Option<&str>) -> &'static str {
+    let Some(val) = raw else {
+        return PANEL_LOGO_IDS[0];
+    };
+    PANEL_LOGO_IDS
+        .iter()
+        .copied()
+        .find(|id| *id == val)
+        .unwrap_or(PANEL_LOGO_IDS[0])
+}
+
+pub fn safe_logo_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "svg" => Some("svg"),
+        "png" => Some("png"),
+        "jpg" => Some("jpg"),
+        "jpeg" => Some("jpeg"),
+        "webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+pub fn valid_custom_logo_path(raw: Option<&str>) -> Option<PathBuf> {
+    let text = raw?.trim();
+    if text.is_empty() || text.contains('\n') || text.contains('\r') {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    if !path.is_absolute() || safe_logo_extension(&path).is_none() {
+        return None;
+    }
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CUSTOM_LOGO_BYTES {
+        return None;
+    }
+    Some(path)
+}
+
+pub fn write_bytes_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
+    if let Ok(existing) = fs::read(path)
+        && existing == content
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
+pub fn replace_svg_hex_colors(svg: &str, replacement: &str) -> String {
+    let bytes = svg.as_bytes();
+    let mut out = String::with_capacity(svg.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let hex_len = end - (i + 1);
+            let boundary = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if (hex_len == 6 || hex_len == 3) && boundary {
+                out.push_str(replacement);
+                i = end;
+                continue;
+            }
+        }
+        let ch = svg[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn set_svg_element_fill(svg: &str, id: &str, color: &str) -> String {
+    let needle = format!("id=\"{id}\"");
+    let Some(id_pos) = svg.find(&needle) else {
+        return svg.to_owned();
+    };
+    let Some(tag_start) = svg[..id_pos].rfind('<') else {
+        return svg.to_owned();
+    };
+    let Some(rel_end) = svg[id_pos..].find('>') else {
+        return svg.to_owned();
+    };
+    let tag_end = id_pos + rel_end;
+    let tag = &svg[tag_start..tag_end];
+    let Some(fill_rel) = tag.find("fill=\"") else {
+        return svg.to_owned();
+    };
+    let val_start = tag_start + fill_rel + 6;
+    let Some(val_rel_end) = svg[val_start..tag_end].find('"') else {
+        return svg.to_owned();
+    };
+    let val_end = val_start + val_rel_end;
+    let mut out = String::with_capacity(svg.len() + color.len());
+    out.push_str(&svg[..val_start]);
+    out.push_str(color);
+    out.push_str(&svg[val_end..]);
+    out
+}
+
+pub fn render_logo_svg_from(root: &Path, style: &str, mode: &str) -> Option<String> {
+    let style = normalize_panel_logo(Some(style));
+    let assets = root.join("assets");
+    if style == "legacy" {
+        let legacy = assets.join("plume-logo-legacy.svg");
+        let path = if legacy.is_file() {
+            legacy
+        } else {
+            assets.join("plume-logo-clean.svg")
+        };
+        let mut svg = fs::read_to_string(path).ok()?;
+        if mode == "light" {
+            svg = replace_svg_hex_colors(&svg, "#1c212b");
+        }
+        return Some(svg);
+    }
+    let svg = fs::read_to_string(assets.join("plume-logo-clean.svg")).ok()?;
+    let rendered = match style {
+        "graphite-emerald" => {
+            let s = set_svg_element_fill(&svg, "stem", "#2f7fe6");
+            set_svg_element_fill(&s, "bowl", "#22b573")
+        }
+        "classic-blue" => {
+            let s = set_svg_element_fill(&svg, "stem", "#496b9e");
+            set_svg_element_fill(&s, "bowl", "#a1b9dc")
+        }
+        "classic-graphite" => {
+            let s = set_svg_element_fill(&svg, "stem", "#536075");
+            set_svg_element_fill(&s, "bowl", "#b4bfcf")
+        }
+        _ => {
+            let color = if mode == "light" { "#1c212b" } else { "#f1f2f4" };
+            replace_svg_hex_colors(&svg, color)
+        }
+    };
+    Some(rendered)
+}
+
+pub fn builtin_raster_logo_path_from(root: &Path, style: &str) -> Option<PathBuf> {
+    let file = match style {
+        "ouvert" => "ouvert-logo.png",
+        _ => return None,
+    };
+    let path = root.join("assets").join(file);
+    path.is_file().then_some(path)
+}
+
+pub fn builtin_raster_logo_path(style: &str) -> Option<PathBuf> {
+    builtin_raster_logo_path_from(&root_dir(), style)
+}
+
+pub fn render_logo_svg(style: &str, mode: &str) -> Option<String> {
+    render_logo_svg_from(&root_dir(), style, mode)
+}
+
 pub fn ensure_dir_0700(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
@@ -789,5 +974,63 @@ mod tests {
         doc.remove_sections_with_prefix("output:");
         assert!(doc.has_section("core"));
         assert!(!doc.has_section("output:OLD"));
+    }
+
+    #[test]
+    fn render_logo_variants_for_dark_and_light_modes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert_eq!(normalize_panel_logo(None), "mono");
+        assert_eq!(normalize_panel_logo(Some("unknown")), "mono");
+        assert_eq!(normalize_panel_logo(Some("graphite-emerald")), "graphite-emerald");
+
+        let mono_dark = render_logo_svg_from(root, "mono", "dark").unwrap();
+        assert!(mono_dark.contains("fill=\"#f1f2f4\""));
+        assert!(!mono_dark.contains("#8f9fb5"));
+
+        let mono_light = render_logo_svg_from(root, "mono", "light").unwrap();
+        assert!(mono_light.contains("fill=\"#1c212b\""));
+        assert!(!mono_light.contains("#f1f2f4"));
+
+        for mode in ["dark", "light"] {
+            let ge = render_logo_svg_from(root, "graphite-emerald", mode).unwrap();
+            assert!(ge.contains("id=\"stem\" fill=\"#2f7fe6\""));
+            assert!(ge.contains("id=\"bowl\" fill=\"#22b573\""));
+
+            let cb = render_logo_svg_from(root, "classic-blue", mode).unwrap();
+            assert!(cb.contains("id=\"stem\" fill=\"#496b9e\""));
+            assert!(cb.contains("id=\"bowl\" fill=\"#a1b9dc\""));
+
+            let cg = render_logo_svg_from(root, "classic-graphite", mode).unwrap();
+            assert!(cg.contains("id=\"stem\" fill=\"#536075\""));
+            assert!(cg.contains("id=\"bowl\" fill=\"#b4bfcf\""));
+        }
+
+        let legacy_dark = render_logo_svg_from(root, "legacy", "dark").unwrap();
+        assert!(legacy_dark.contains("linearGradient"));
+        assert!(legacy_dark.contains("#c6cdd8"));
+
+        let legacy_light = render_logo_svg_from(root, "legacy", "light").unwrap();
+        assert!(legacy_light.contains("linearGradient"));
+        assert!(legacy_light.contains("#1c212b"));
+        assert!(!legacy_light.contains("#c6cdd8"));
+
+        assert_eq!(normalize_panel_logo(Some("ouvert")), "ouvert");
+        assert_eq!(
+            builtin_raster_logo_path_from(root, "ouvert"),
+            Some(root.join("assets/ouvert-logo.png"))
+        );
+        assert!(builtin_raster_logo_path_from(root, "mono").is_none());
+
+        assert_eq!(normalize_panel_logo(Some("custom")), "custom");
+        assert!(valid_custom_logo_path(None).is_none());
+        assert!(valid_custom_logo_path(Some("relative.png")).is_none());
+        assert!(valid_custom_logo_path(Some("/tmp/nonexistent-plume-logo.png")).is_none());
+        let svg_asset = root.join("assets/plume-logo-clean.svg");
+        assert_eq!(
+            valid_custom_logo_path(Some(&svg_asset.to_string_lossy())),
+            Some(svg_asset)
+        );
+        let non_image = root.join("AGENTS.md");
+        assert!(valid_custom_logo_path(Some(&non_image.to_string_lossy())).is_none());
     }
 }
