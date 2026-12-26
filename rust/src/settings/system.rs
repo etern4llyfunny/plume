@@ -354,7 +354,7 @@ fn on_system_install(app: &Rc<SettingsApp>, button: &gtk::Button) {
         std::ffi::OsStr::new("sh"),
         std::ffi::OsStr::new("-c"),
         std::ffi::OsStr::new(
-            "sudo pacman -Syu; result=$?; printf '\\nКод завершения: %s\\nНажми Enter, чтобы закрыть окно.\\n' \"$result\"; read -r answer; exit \"$result\"",
+            "sudo pacman -Syu; result=$?; printf '\\nКод завершения: %s\\nНажмите Enter, чтобы закрыть окно.\\n' \"$result\"; read -r answer; exit \"$result\"",
         ),
     ]) {
         Ok(proc) => proc,

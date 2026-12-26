@@ -396,7 +396,7 @@ impl Network {
         }
         let aps = unsafe { ptr_array_objs(nm_device_wifi_get_access_points(adapter.ptr())) };
         if !aps.iter().any(|item| item == ap) {
-            self.set_message(Some("Сеть больше не видна. Обнови список."));
+            self.set_message(Some("Сеть больше не видна. Обновите список."));
             return;
         }
         let path = unsafe { nm_object_get_path(ap.ptr()) };
