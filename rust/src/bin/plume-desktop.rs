@@ -2384,7 +2384,7 @@ impl Desktop {
             move |_| {
                 let name = input.text().trim().to_owned();
                 if !valid_entry_name(&name) {
-                    error_label.set_text("Укажи допустимое имя без символа «/».");
+                    error_label.set_text("Укажите допустимое имя без символа «/».");
                     error_label.set_visible(true);
                     return;
                 }
@@ -2720,7 +2720,7 @@ impl Desktop {
                 let raw = entry.text();
                 let name = raw.trim();
                 if !valid_entry_name(name) {
-                    error_label.set_text("Укажи допустимое имя без символа «/».");
+                    error_label.set_text("Укажите допустимое имя без символа «/».");
                     error_label.set_visible(true);
                     return;
                 }

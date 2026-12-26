@@ -214,7 +214,7 @@ pub fn create(
     if info.is_none() {
         return Err(glib::Error::new(
             gio::IOErrorEnum::InvalidArgument,
-            "Проверь команду и путь к приложению.",
+            "Проверьте команду и путь к приложению.",
         ));
     }
     let body = key.to_data();

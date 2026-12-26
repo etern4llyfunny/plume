@@ -425,7 +425,7 @@ impl Network {
         let privacy = unsafe { nm_access_point_get_flags(ap.ptr()) } & NM_802_11_AP_FLAGS_PRIVACY != 0;
         if !personal && !owe && (flags != 0 || privacy) {
             self.set_message(Some(
-                "Для этой сети нужен профиль. Настрой его в редакторе подключений.",
+                "Для этой сети нужен профиль. Настройте его в редакторе подключений.",
             ));
             return;
         }
@@ -505,7 +505,7 @@ impl Network {
         let psk_ok = CString::new(password.as_str())
             .is_ok_and(|c| unsafe { nm_utils_wpa_psk_valid(c.as_ptr()) != 0 });
         if password.is_empty() || (!is_sae && !psk_ok) {
-            self.set_message(Some("Проверь длину пароля Wi-Fi."));
+            self.set_message(Some("Проверьте длину пароля Wi-Fi."));
             pw_entry.grab_focus();
             return;
         }

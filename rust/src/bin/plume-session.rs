@@ -170,7 +170,7 @@ fn main() -> ExitCode {
     ] {
         if !is_executable(&self_dir.join(app)) {
             eprintln!(
-                "plume: не найден {}/{app}. Проверь установку или выполни make на хосте.",
+                "plume: не найден {}/{app}. Проверьте установку или выполните make на хосте.",
                 self_dir.display()
             );
             return ExitCode::from(1);

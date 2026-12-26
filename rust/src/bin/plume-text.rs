@@ -178,7 +178,7 @@ impl TextApp {
         let Some(raw_path) = file.path() else {
             self.show_error(
                 "Не удалось открыть документ",
-                "Выбери файл на подключённом диске.",
+                "Выберите файл на подключённом диске.",
             );
             return;
         };
@@ -216,7 +216,7 @@ impl TextApp {
         if info.file_type() != gio::FileType::Regular {
             self.show_error(
                 "Не удалось открыть документ",
-                "Выбери обычный текстовый файл.",
+                "Выберите обычный текстовый файл.",
             );
             return;
         }
@@ -258,7 +258,7 @@ impl TextApp {
         let Some(path) = file.path() else {
             self.show_error(
                 "Не удалось сохранить документ",
-                "Выбери папку на подключённом диске.",
+                "Выберите папку на подключённом диске.",
             );
             return false;
         };
@@ -286,7 +286,7 @@ impl TextApp {
                 if error.matches(gio::IOErrorEnum::WrongEtag) {
                     self.show_error(
                         "Файл изменился на диске",
-                        "Сохрани свою версию под другим именем с помощью Ctrl+Shift+S.",
+                        "Сохраните свою версию под другим именем с помощью Ctrl+Shift+S.",
                     );
                 } else {
                     self.show_error("Не удалось сохранить документ", error.message());

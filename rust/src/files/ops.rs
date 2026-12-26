@@ -807,7 +807,7 @@ pub fn ask_name(app: &Rc<FileApp>, kind: JobKind) {
     let (files, initial) = if kind == JobKind::Rename {
         let selected = active.selected_files();
         if selected.len() != 1 {
-            app.show_message("Для переименования выбери один файл.");
+            app.show_message("Для переименования выберите один файл.");
             return;
         }
         let init = selected[0]
@@ -874,7 +874,7 @@ pub fn ask_name(app: &Rc<FileApp>, kind: JobKind) {
             let Some(app) = app_weak.upgrade() else { return };
             let name = entry.text().to_string();
             if !valid_entry_name(&name) {
-                app.show_message("Укажи допустимое имя без символа «/».");
+                app.show_message("Укажите допустимое имя без символа «/».");
                 return;
             }
             start_job(&app, kind, files.clone(), Some(directory.clone()), Some(name));
@@ -1066,7 +1066,7 @@ pub fn show_open_with(app: &Rc<FileApp>) {
     };
     let files = active.selected_files();
     if files.len() != 1 {
-        app.show_message("Выбери один файл для открытия.");
+        app.show_message("Выберите один файл для открытия.");
         return;
     }
     let file = files[0].clone();

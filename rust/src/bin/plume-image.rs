@@ -432,7 +432,7 @@ fn ensure_window(gtk_app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<ImageAp
     choose.set_halign(Align::Center);
     choose.add_css_class("pt-primary");
     empty.append(&illustration);
-    empty.append(&plume::label("Перетащи изображение в окно", "plume-heading"));
+    empty.append(&plume::label("Перетащите изображение в окно", "plume-heading"));
     empty.append(&choose);
     overlay.add_overlay(&empty);
 

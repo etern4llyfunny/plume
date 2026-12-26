@@ -506,7 +506,7 @@ pub fn refresh_printers(app: &Rc<SettingsApp>) {
                 lbl.set_text("Служба печати CUPS выключена");
             }
             list.append(&plume::label(
-                "Включи службу печати, чтобы добавлять и использовать принтеры.",
+                "Включите службу печати, чтобы добавлять и использовать принтеры.",
                 "ps-muted",
             ));
             return;
@@ -590,7 +590,7 @@ fn open_add_printer_dialog(app: &Rc<SettingsApp>) {
                 return;
             }
             if !valid_printer_uri(&puri) {
-                error.set_text("Укажи корректный адрес вида ipp://... или ipps://...");
+                error.set_text("Укажите корректный адрес вида ipp://... или ipps://...");
                 error.set_visible(true);
                 return;
             }
@@ -621,7 +621,7 @@ fn open_add_printer_dialog(app: &Rc<SettingsApp>) {
                 if !ok
                     && let Some(lbl) = app.printers_status_label.borrow().as_ref()
                 {
-                    lbl.set_text("Не удалось добавить принтер: проверь название и адрес");
+                    lbl.set_text("Не удалось добавить принтер: проверьте название и адрес");
                 }
             });
         }

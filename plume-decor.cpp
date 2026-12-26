@@ -8,6 +8,8 @@
 #include <wayfire/scene-input.hpp>
 #include <wayfire/scene-render.hpp>
 #include <wayfire/scene-operations.hpp>
+#include <wayfire/view-transform.hpp>
+#include <wayfire/opengl.hpp>
 #include <wayfire/signal-definitions.hpp>
 #include <wayfire/option-wrapper.hpp>
 #include <wayfire/matcher.hpp>
@@ -17,6 +19,8 @@
 #include <wayfire/plugins/ipc/ipc-method-repository.hpp>
 #include <wayfire/seat.hpp>
 #include <wayfire/util.hpp>
+#include <wayfire/output-layout.hpp>
+#include <wayfire/render-manager.hpp>
 extern "C" {
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -28,9 +32,11 @@ extern "C" {
 #include <cairo.h>
 #include <pango/pangocairo.h>
 
+#include <sys/stat.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -63,6 +69,254 @@ struct DecorOptions {
     wf::option_wrapper_t<wf::color_t> active_color{"plumedecor/active_color"};
     wf::option_wrapper_t<wf::color_t> inactive_color{"plumedecor/inactive_color"};
     wf::option_wrapper_t<wf::color_t> border_color{"plumedecor/border_color"};
+    wf::option_wrapper_t<int> active_opacity{"plumedecor/active_opacity"};
+    wf::option_wrapper_t<int> inactive_opacity{"plumedecor/inactive_opacity"};
+    wf::option_wrapper_t<std::string> window_shape{"plumedecor/window_shape"};
+    wf::option_wrapper_t<int> corner_radius{"plumedecor/corner_radius"};
+    wf::option_wrapper_t<std::string> shape_mask{"plumedecor/shape_mask"};
+    wf::option_wrapper_t<int> shape_mask_rev{"plumedecor/shape_mask_rev"};
+};
+
+enum WindowShapeKind {
+    SHAPE_SHARP = 0,
+    SHAPE_ROUNDED = 1,
+    SHAPE_CUSTOM = 2,
+};
+
+static WindowShapeKind parse_window_shape(const std::string& raw) {
+    if (raw == "sharp") return SHAPE_SHARP;
+    if (raw == "custom") return SHAPE_CUSTOM;
+    return SHAPE_ROUNDED;
+}
+
+static bool is_settings_or_dialog(wayfire_toplevel_view view) {
+    if (!view) return false;
+    if (view->parent != nullptr) return true;
+    std::string app_id = view->get_app_id();
+    return app_id == "org.ouvert.plume.settings" || app_id == "plume-settings";
+}
+
+static bool point_in_rounded_rect(wf::pointf_t pt, wf::geometry_t box, double radius) {
+    double hw = box.width * 0.5;
+    double hh = box.height * 0.5;
+    double rr = std::clamp(radius, 0.0, std::min(hw, hh));
+    double cx = box.x + hw;
+    double cy = box.y + hh;
+    double qx = std::fabs(pt.x - cx) - (hw - rr);
+    double qy = std::fabs(pt.y - cy) - (hh - rr);
+    double ox = std::max(qx, 0.0);
+    double oy = std::max(qy, 0.0);
+    double dist = std::hypot(ox, oy) + std::min(std::max(qx, qy), 0.0) - rr;
+    return dist <= 0.5;
+}
+
+static const char *EFFECT_VERT_SHADER = R"(
+#version 100
+attribute highp vec2 position;
+attribute highp vec2 uvPosition;
+varying highp vec2 v_uv;
+varying highp vec2 v_local;
+uniform highp mat4 u_mvp;
+void main() {
+    gl_Position = u_mvp * vec4(position, 0.0, 1.0);
+    v_local = position;
+    v_uv = uvPosition;
+}
+)";
+
+static const char *EFFECT_FRAG_SHADER = R"(
+#version 100
+@builtin_ext@
+@builtin@
+precision highp float;
+varying highp vec2 v_uv;
+varying highp vec2 v_local;
+uniform highp vec4 u_box;
+uniform highp float u_alpha;
+uniform int u_mode;
+uniform highp float u_radius;
+uniform sampler2D u_mask;
+
+float rounded_mask(vec2 p, vec4 b, float r) {
+    vec2 half_size = b.zw * 0.5;
+    float rr = clamp(r, 0.0, min(half_size.x, half_size.y));
+    vec2 q = abs(p - (b.xy + half_size)) - (half_size - vec2(rr));
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - rr;
+    return clamp(0.5 - dist, 0.0, 1.0);
+}
+
+void main() {
+    vec4 col = get_pixel(v_uv);
+    vec2 rel = (v_local - u_box.xy) / max(u_box.zw, vec2(1.0));
+    float m = 1.0;
+    if (u_mode == 0) {
+        m = step(0.0, rel.x) * step(rel.x, 1.0) * step(0.0, rel.y) * step(rel.y, 1.0);
+    } else if (u_mode == 1) {
+        m = rounded_mask(v_local, u_box, u_radius);
+    } else {
+        if (rel.x < 0.0 || rel.x > 1.0 || rel.y < 0.0 || rel.y > 1.0) {
+            m = 0.0;
+        } else {
+            m = texture2D(u_mask, rel).a;
+        }
+    }
+    gl_FragColor = col * (m * u_alpha);
+}
+)";
+
+struct WindowEffectState {
+    OpenGL::program_t program;
+    bool program_ready = false;
+    bool program_failed = false;
+
+    GLuint mask_tex = 0;
+    bool mask_dirty = true;
+    std::string loaded_path;
+    int loaded_rev = -1;
+    time_t loaded_mtime_sec = 0;
+    long loaded_mtime_nsec = 0;
+
+    int mask_w = 0;
+    int mask_h = 0;
+    std::vector<uint8_t> mask_cpu;
+
+    bool has_valid_mask() const {
+        return mask_w > 0 && mask_h > 0 &&
+            mask_cpu.size() == static_cast<size_t>(mask_w) * static_cast<size_t>(mask_h);
+    }
+
+    void clear_mask() {
+        mask_w = 0;
+        mask_h = 0;
+        mask_cpu.clear();
+        mask_dirty = true;
+    }
+
+    void reload_mask_if_needed(const std::string& path, int rev, bool force = false) {
+        if (path.empty() || path[0] != '/') {
+            if (!loaded_path.empty() || has_valid_mask() || loaded_rev != rev) {
+                loaded_path.clear();
+                loaded_rev = rev;
+                loaded_mtime_sec = 0;
+                loaded_mtime_nsec = 0;
+                clear_mask();
+            }
+            return;
+        }
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size <= 0 || st.st_size > 16L * 1024L * 1024L) {
+            loaded_path = path;
+            loaded_rev = rev;
+            loaded_mtime_sec = 0;
+            loaded_mtime_nsec = 0;
+            clear_mask();
+            return;
+        }
+        if (!force && path == loaded_path && rev == loaded_rev &&
+            st.st_mtim.tv_sec == loaded_mtime_sec &&
+            st.st_mtim.tv_nsec == loaded_mtime_nsec) {
+            return;
+        }
+        loaded_path = path;
+        loaded_rev = rev;
+        loaded_mtime_sec = st.st_mtim.tv_sec;
+        loaded_mtime_nsec = st.st_mtim.tv_nsec;
+
+        cairo_surface_t *surf = cairo_image_surface_create_from_png(path.c_str());
+        if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+            if (surf) cairo_surface_destroy(surf);
+            clear_mask();
+            return;
+        }
+        cairo_surface_flush(surf);
+        int w = cairo_image_surface_get_width(surf);
+        int h = cairo_image_surface_get_height(surf);
+        cairo_format_t fmt = cairo_image_surface_get_format(surf);
+        if (w < 16 || h < 16 || w > 2048 || h > 2048 ||
+            (fmt != CAIRO_FORMAT_ARGB32 && fmt != CAIRO_FORMAT_A8)) {
+            cairo_surface_destroy(surf);
+            clear_mask();
+            return;
+        }
+
+        const unsigned char *data = cairo_image_surface_get_data(surf);
+        int stride = cairo_image_surface_get_stride(surf);
+        std::vector<uint8_t> alpha(static_cast<size_t>(w) * static_cast<size_t>(h));
+        size_t filled = 0;
+        for (int y = 0; y < h; ++y) {
+            const unsigned char *row = data + static_cast<size_t>(y) * static_cast<size_t>(stride);
+            for (int x = 0; x < w; ++x) {
+                uint8_t a = (fmt == CAIRO_FORMAT_A8) ? row[x] : row[x * 4 + 3];
+                alpha[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = a;
+                if (a >= 128) ++filled;
+            }
+        }
+        cairo_surface_destroy(surf);
+
+        /* Safety net: reject blank/nearly empty masks so windows cannot vanish. */
+        if (filled * 20 < alpha.size()) {
+            clear_mask();
+            return;
+        }
+        mask_w = w;
+        mask_h = h;
+        mask_cpu = std::move(alpha);
+        mask_dirty = true;
+    }
+
+    bool ensure_gl_resources() {
+        if (program_failed) return false;
+        if (!program_ready) {
+            program.compile(EFFECT_VERT_SHADER, EFFECT_FRAG_SHADER);
+            if (program.get_program_id(wf::TEXTURE_TYPE_RGBA) == 0) {
+                program_failed = true;
+                return false;
+            }
+            program_ready = true;
+        }
+        if (mask_dirty || mask_tex == 0) {
+            if (mask_tex == 0) {
+                GL_CALL(glGenTextures(1, &mask_tex));
+            }
+            GL_CALL(glBindTexture(GL_TEXTURE_2D, mask_tex));
+            GL_CALL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+            GL_CALL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+            GL_CALL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+            GL_CALL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+            GL_CALL(glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
+            if (has_valid_mask()) {
+                std::vector<uint8_t> rgba(mask_cpu.size() * 4, 255);
+                for (size_t i = 0; i < mask_cpu.size(); ++i) {
+                    rgba[i * 4 + 3] = mask_cpu[i];
+                }
+                GL_CALL(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, mask_w, mask_h, 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, rgba.data()));
+            } else {
+                const uint8_t white[4] = {255, 255, 255, 255};
+                GL_CALL(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0,
+                    GL_RGBA, GL_UNSIGNED_BYTE, white));
+            }
+            GL_CALL(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
+            GL_CALL(glBindTexture(GL_TEXTURE_2D, 0));
+            mask_dirty = false;
+        }
+        return true;
+    }
+
+    void free_gl_resources() {
+        wf::gles::run_in_context_if_gles([this] () {
+            if (mask_tex != 0) {
+                GL_CALL(glDeleteTextures(1, &mask_tex));
+                mask_tex = 0;
+            }
+            if (program_ready) {
+                program.free_resources();
+                program_ready = false;
+            }
+        });
+        mask_dirty = true;
+    }
 };
 
 static void rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
@@ -702,6 +956,227 @@ struct ViewDecoratorData : public wf::custom_data_t {
 };
 
 static const std::string DATA_KEY = "plume-flat-decorator";
+static const std::string EFFECT_DATA_KEY = "plume-window-effect";
+
+class PlumeWindowEffectNode : public wf::scene::transformer_base_node_t {
+  public:
+    std::weak_ptr<wf::toplevel_view_interface_t> weak_view;
+    DecorOptions *opts;
+    WindowEffectState *fx;
+
+    PlumeWindowEffectNode(wayfire_toplevel_view view, DecorOptions *options,
+        WindowEffectState *state)
+        : transformer_base_node_t(false), weak_view(view->weak_from_this()),
+          opts(options), fx(state) {}
+
+    std::string stringify() const override {
+        return "plume-window-effect";
+    }
+
+    float effective_opacity(wayfire_toplevel_view view) const {
+        if (view->pending_fullscreen()) return 1.0f;
+        int pct = view->activated ? (int)opts->active_opacity : (int)opts->inactive_opacity;
+        return std::clamp(pct, 20, 100) / 100.0f;
+    }
+
+    WindowShapeKind effective_shape(wayfire_toplevel_view view) const {
+        if (view->pending_fullscreen()) return SHAPE_SHARP;
+        WindowShapeKind mode = parse_window_shape(opts->window_shape);
+        if (mode == SHAPE_CUSTOM) {
+            if (!is_settings_or_dialog(view) && fx->has_valid_mask()) {
+                return SHAPE_CUSTOM;
+            }
+            mode = SHAPE_ROUNDED;
+        }
+        if (mode == SHAPE_ROUNDED &&
+            (view->pending_tiled_edges() == wf::TILED_EDGES_ALL || (int)opts->corner_radius <= 0)) {
+            return SHAPE_SHARP;
+        }
+        return mode;
+    }
+
+    wf::geometry_t shape_box(wayfire_toplevel_view view) {
+        wf::geometry_t geom = view->get_geometry();
+        if (geom.width > 0 && geom.height > 0) {
+            return geom;
+        }
+        return get_children_bounding_box();
+    }
+
+    bool point_in_mask(wayfire_toplevel_view view, const wf::pointf_t& pt) {
+        WindowShapeKind mode = effective_shape(view);
+        if (mode == SHAPE_SHARP) return true;
+        wf::geometry_t box = shape_box(view);
+        if (box.width <= 0 || box.height <= 0) return true;
+
+        if (mode == SHAPE_ROUNDED) {
+            return point_in_rounded_rect(pt, box, (double)(int)opts->corner_radius);
+        }
+
+        double u = (pt.x - box.x) / box.width;
+        double v = (pt.y - box.y) / box.height;
+        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return false;
+        int ix = std::clamp((int)(u * fx->mask_w), 0, fx->mask_w - 1);
+        int iy = std::clamp((int)(v * fx->mask_h), 0, fx->mask_h - 1);
+        return fx->mask_cpu[static_cast<size_t>(iy) * static_cast<size_t>(fx->mask_w) +
+            static_cast<size_t>(ix)] >= 128;
+    }
+
+    std::optional<wf::scene::input_node_t> find_node_at(const wf::pointf_t& at) override {
+        auto hit = wf::scene::floating_inner_node_t::find_node_at(at);
+        if (!hit) return {};
+        if (auto view = weak_view.lock()) {
+            if (!point_in_mask(view, at)) {
+                return {};
+            }
+        }
+        return hit;
+    }
+
+    class RenderInstance : public wf::scene::transformer_render_instance_t<PlumeWindowEffectNode> {
+      public:
+        using transformer_render_instance_t<PlumeWindowEffectNode>::transformer_render_instance_t;
+
+        void schedule_instructions(
+            std::vector<wf::scene::render_instruction_t>& instructions,
+            const wf::render_target_t& target, wf::regionf_t& damage) override {
+            wf::geometry_t bbox = self->get_bounding_box();
+            wf::regionf_t our_damage = damage & bbox;
+            if (!our_damage.empty()) {
+                instructions.push_back(wf::scene::render_instruction_t{
+                    .instance = this,
+                    .target = target,
+                    .damage = std::move(our_damage),
+                });
+            }
+        }
+
+        void render(const wf::scene::render_instruction_t& data) override {
+            auto view = self->weak_view.lock();
+            if (!view) return;
+            auto tex = get_texture(data.target.scale);
+            if (!tex) return;
+            wf::geometry_t bbox = self->get_children_bounding_box();
+            if (bbox.width <= 0 || bbox.height <= 0) return;
+
+            float alpha = self->effective_opacity(view);
+            WindowShapeKind mode = self->effective_shape(view);
+            if (!wf::get_core().is_gles2() || (mode == SHAPE_SHARP && alpha >= 0.999f)) {
+                data.pass->add_texture(tex, data.target, bbox, data.damage, alpha);
+                return;
+            }
+
+            wf::geometry_t box = self->shape_box(view);
+            bool rendered = false;
+            data.pass->custom_gles_subpass(data.target, [&] () {
+                if (!self->fx->ensure_gl_resources()) {
+                    return;
+                }
+                wf::gles_texture_t gles_tex{tex};
+                auto& prog = self->fx->program;
+                prog.use(gles_tex.type);
+                prog.set_active_texture(gles_tex);
+
+                GL_CALL(glActiveTexture(GL_TEXTURE1));
+                GL_CALL(glBindTexture(GL_TEXTURE_2D, self->fx->mask_tex));
+                prog.uniform1i("u_mask", 1);
+
+                glm::mat4 mvp = wf::gles::render_target_orthographic_projection(data.target);
+                prog.uniformMatrix4f("u_mvp", mvp);
+                prog.uniform4f("u_box", glm::vec4(
+                    (float)box.x, (float)box.y, (float)box.width, (float)box.height));
+                prog.uniform1f("u_alpha", alpha);
+                prog.uniform1i("u_mode", (int)mode);
+                prog.uniform1f("u_radius", (float)std::max(0, (int)self->opts->corner_radius));
+
+                const float x1 = (float)bbox.x;
+                const float y1 = (float)bbox.y;
+                const float x2 = (float)(bbox.x + bbox.width);
+                const float y2 = (float)(bbox.y + bbox.height);
+                const float verts[8] = {
+                    x1, y1,
+                    x2, y1,
+                    x2, y2,
+                    x1, y2,
+                };
+                const float uvs[8] = {
+                    0.0f, 1.0f,
+                    1.0f, 1.0f,
+                    1.0f, 0.0f,
+                    0.0f, 0.0f,
+                };
+
+                GL_CALL(glBindBuffer(GL_ARRAY_BUFFER, 0));
+                prog.attrib_pointer("position", 2, 0, verts);
+                prog.attrib_pointer("uvPosition", 2, 0, uvs);
+
+                wf::gles::for_each_scissor_rect(data.target, data.damage, [&] () {
+                    GL_CALL(glDrawArrays(GL_TRIANGLE_FAN, 0, 4));
+                });
+
+                GL_CALL(glActiveTexture(GL_TEXTURE1));
+                GL_CALL(glBindTexture(GL_TEXTURE_2D, 0));
+                GL_CALL(glActiveTexture(GL_TEXTURE0));
+                GL_CALL(glBindTexture(gles_tex.target, 0));
+                prog.deactivate();
+                rendered = true;
+            });
+
+            if (!rendered) {
+                data.pass->add_texture(tex, data.target, bbox, data.damage, alpha);
+            }
+        }
+    };
+
+    void gen_render_instances(std::vector<wf::scene::render_instance_uptr>& instances,
+        wf::scene::damage_callback push_damage, wf::output_t *shown_on) override {
+        instances.push_back(std::make_unique<RenderInstance>(this, std::move(push_damage), shown_on));
+    }
+};
+
+struct ViewEffectData : public wf::custom_data_t {
+    std::weak_ptr<wf::toplevel_view_interface_t> weak_view;
+    std::shared_ptr<PlumeWindowEffectNode> node;
+
+    wf::signal::connection_t<wf::view_activated_state_signal> on_activated;
+    wf::signal::connection_t<wf::view_geometry_changed_signal> on_geometry;
+    wf::signal::connection_t<wf::view_fullscreen_signal> on_fullscreen;
+    wf::signal::connection_t<wf::view_tiled_signal> on_tiled;
+
+    ViewEffectData(wayfire_toplevel_view view, DecorOptions *opts, WindowEffectState *fx)
+        : weak_view(view->weak_from_this()) {
+        node = std::make_shared<PlumeWindowEffectNode>(view, opts, fx);
+        auto tr = view->get_transformed_node();
+        tr->begin_transform_update();
+        tr->add_transformer(node, wf::TRANSFORMER_2D - 10, EFFECT_DATA_KEY);
+        tr->end_transform_update();
+
+        auto damage_self = [this] () {
+            if (auto v = weak_view.lock()) {
+                v->damage();
+            }
+        };
+        on_activated = [damage_self] (wf::view_activated_state_signal *) { damage_self(); };
+        on_geometry = [damage_self] (wf::view_geometry_changed_signal *) { damage_self(); };
+        on_fullscreen = [damage_self] (wf::view_fullscreen_signal *) { damage_self(); };
+        on_tiled = [damage_self] (wf::view_tiled_signal *) { damage_self(); };
+
+        view->connect(&on_activated);
+        view->connect(&on_geometry);
+        view->connect(&on_fullscreen);
+        view->connect(&on_tiled);
+    }
+
+    ~ViewEffectData() override {
+        if (auto view = weak_view.lock()) {
+            auto tr = view->get_transformed_node();
+            tr->begin_transform_update();
+            tr->rem_transformer(node);
+            tr->end_transform_update();
+        }
+        node.reset();
+    }
+};
 
 static std::string short_layout_code(const std::string& name) {
     std::string lower = name;
@@ -728,6 +1203,7 @@ static std::string short_layout_code(const std::string& name) {
 
 class PlumeDecorPlugin : public wf::plugin_interface_t {
     DecorOptions opts;
+    WindowEffectState fx;
     wf::view_matcher_t ignore_views{"plumedecor/ignore_views"};
     wf::view_matcher_t forced_views{"plumedecor/forced_views"};
 
@@ -739,6 +1215,8 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
     wf::signal::connection_t<wf::txn::new_transaction_signal> on_new_tx;
     wf::signal::connection_t<wf::view_decoration_state_updated_signal> on_deco_state;
     wf::signal::connection_t<wf::view_tiled_signal> on_view_tiled;
+    wf::signal::connection_t<wf::view_mapped_signal> on_view_mapped;
+    wf::signal::connection_t<wf::view_unmapped_signal> on_view_unmapped;
 
     struct KbdInfo {
         uint32_t group = 0;
@@ -873,6 +1351,52 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         }
     }
 
+    bool view_needs_effect(wayfire_toplevel_view view) const {
+        if (!view || view->role != wf::VIEW_ROLE_TOPLEVEL || !view->toplevel()) return false;
+        if (view->pending_fullscreen()) return false;
+        if (std::clamp((int)opts.active_opacity, 20, 100) < 100) return true;
+        if (std::clamp((int)opts.inactive_opacity, 20, 100) < 100) return true;
+        WindowShapeKind mode = parse_window_shape(opts.window_shape);
+        if (mode == SHAPE_CUSTOM && fx.has_valid_mask()) return true;
+        if (mode == SHAPE_ROUNDED && (int)opts.corner_radius > 0 &&
+            view->pending_tiled_edges() != wf::TILED_EDGES_ALL) {
+            return true;
+        }
+        return false;
+    }
+
+    void update_view_effect(wayfire_toplevel_view view) {
+        if (!view || !view->toplevel()) return;
+        auto toplevel = view->toplevel();
+        if (view_needs_effect(view)) {
+            if (!toplevel->has_data(EFFECT_DATA_KEY)) {
+                toplevel->store_data(
+                    std::make_unique<ViewEffectData>(view, &opts, &fx), EFFECT_DATA_KEY);
+            } else {
+                view->damage();
+            }
+        } else if (toplevel->has_data(EFFECT_DATA_KEY)) {
+            toplevel->erase_data(EFFECT_DATA_KEY);
+            view->damage();
+        }
+    }
+
+    void refresh_all_effects(bool reload_mask) {
+        if (reload_mask) {
+            fx.reload_mask_if_needed((std::string)opts.shape_mask, (int)opts.shape_mask_rev, true);
+        }
+        for (auto& v : wf::get_core().get_all_views()) {
+            if (auto tv = wf::toplevel_cast(v)) {
+                update_view_effect(tv);
+            }
+        }
+        for (auto *output : wf::get_core().output_layout->get_outputs()) {
+            if (output && output->render) {
+                output->render->damage_whole();
+            }
+        }
+    }
+
     void refresh_all_views(bool geometry_changed) {
         for (auto& v : wf::get_core().get_all_views()) {
             auto tv = wf::toplevel_cast(v);
@@ -911,6 +1435,7 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
                     }
                     toplevel->pending().margins = {0, 0, 0, 0};
                 }
+                update_view_effect(view);
             }
         };
 
@@ -927,14 +1452,33 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
                     data->node->invalidate_titlebar();
                 }
             }
+            update_view_effect(ev->view);
+        };
+
+        on_view_mapped = [this] (wf::view_mapped_signal *ev) {
+            if (auto tv = wf::toplevel_cast(ev->view)) {
+                update_view_effect(tv);
+            }
+        };
+
+        on_view_unmapped = [this] (wf::view_unmapped_signal *ev) {
+            if (auto tv = wf::toplevel_cast(ev->view)) {
+                if (tv->toplevel() && tv->toplevel()->has_data(EFFECT_DATA_KEY)) {
+                    tv->toplevel()->erase_data(EFFECT_DATA_KEY);
+                }
+            }
         };
 
         wf::get_core().tx_manager->connect(&on_new_tx);
         wf::get_core().connect(&on_deco_state);
         wf::get_core().connect(&on_view_tiled);
+        wf::get_core().connect(&on_view_mapped);
+        wf::get_core().connect(&on_view_unmapped);
 
         auto repaint_cb = [this] () { refresh_all_views(false); };
         auto relayout_cb = [this] () { refresh_all_views(true); };
+        auto effect_cb = [this] () { refresh_all_effects(false); };
+        auto mask_cb = [this] () { refresh_all_effects(true); };
 
         opts.font.set_callback(repaint_cb);
         opts.font_size.set_callback(repaint_cb);
@@ -945,10 +1489,18 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         opts.button_order.set_callback(repaint_cb);
         opts.title_height.set_callback(relayout_cb);
         opts.border_size.set_callback(relayout_cb);
+        opts.active_opacity.set_callback(effect_cb);
+        opts.inactive_opacity.set_callback(effect_cb);
+        opts.window_shape.set_callback(mask_cb);
+        opts.corner_radius.set_callback(effect_cb);
+        opts.shape_mask.set_callback(mask_cb);
+        opts.shape_mask_rev.set_callback(mask_cb);
 
+        fx.reload_mask_if_needed((std::string)opts.shape_mask, (int)opts.shape_mask_rev, true);
         for (auto& v : wf::get_core().get_all_views()) {
             if (auto tv = wf::toplevel_cast(v)) {
                 update_view_decoration(tv);
+                update_view_effect(tv);
             }
         }
 
@@ -1003,7 +1555,11 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
                 tv->toplevel()->pending().margins = {0, 0, 0, 0};
                 wf::get_core().tx_manager->schedule_object(tv->toplevel());
             }
+            if (tv->toplevel()->has_data(EFFECT_DATA_KEY)) {
+                tv->toplevel()->erase_data(EFFECT_DATA_KEY);
+            }
         }
+        fx.free_gl_resources();
     }
 };
 

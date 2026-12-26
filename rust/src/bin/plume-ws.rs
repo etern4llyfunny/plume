@@ -20,6 +20,23 @@ fn focused_output() -> Result<Value, String> {
     Ok(Value::Object(Vec::new()))
 }
 
+fn ws_label(idx: i64, active: bool, style: &str) -> String {
+    match style {
+        "dots" => if active { "●" } else { "○" }.to_owned(),
+        "bars" => if active { "▬" } else { "─" }.to_owned(),
+        "diamonds" => if active { "◆" } else { "◇" }.to_owned(),
+        "roman" => match idx {
+            1 => "I",
+            2 => "II",
+            3 => "III",
+            4 => "IV",
+            _ => "V",
+        }
+        .to_owned(),
+        _ => idx.to_string(),
+    }
+}
+
 fn run(args: &[String]) -> Result<ExitCode, String> {
     if args.len() == 1 && args[0] == "current" {
         let output = focused_output()?;
@@ -35,12 +52,16 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("{}", x + 1);
         return Ok(ExitCode::SUCCESS);
     }
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         return Ok(ExitCode::from(1));
     }
     let cmd = args[0].as_str();
     let idx_str = args[1].as_str();
+    let style = args.get(2).map(String::as_str).unwrap_or("numbers");
     if !matches!(cmd, "set" | "get") || !matches!(idx_str, "1" | "2" | "3" | "4" | "5") {
+        return Ok(ExitCode::from(2));
+    }
+    if args.len() == 3 && cmd != "get" {
         return Ok(ExitCode::from(2));
     }
     let idx: i64 = idx_str.parse().unwrap();
@@ -69,9 +90,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         let ws = output.get("workspace");
         let cur_x = ws.and_then(|w| w.get("x")).and_then(Value::as_i64).unwrap_or(-1);
         let cur_y = ws.and_then(|w| w.get("y")).and_then(Value::as_i64).unwrap_or(0);
-        let cls = if cur_x == idx - 1 && cur_y == 0 { "active" } else { "" };
+        let active = cur_x == idx - 1 && cur_y == 0;
+        let cls = if active { "active" } else { "" };
         let payload = Value::obj(vec![
-            ("text", Value::Str(idx.to_string())),
+            ("text", Value::Str(ws_label(idx, active, style))),
             ("class", Value::Str(cls.to_owned())),
         ]);
         println!("{}", payload.to_compact_string());
@@ -84,9 +106,11 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(code) => code,
         Err(_) => {
-            if args.len() == 2 && args[0] == "get" {
+            if matches!(args.len(), 2 | 3) && args[0] == "get" {
+                let idx = args[1].parse::<i64>().unwrap_or(1);
+                let style = args.get(2).map(String::as_str).unwrap_or("numbers");
                 let payload = Value::obj(vec![
-                    ("text", Value::Str(args[1].clone())),
+                    ("text", Value::Str(ws_label(idx, false, style))),
                     ("class", Value::Str("unavailable".to_owned())),
                 ]);
                 println!("{}", payload.to_compact_string());

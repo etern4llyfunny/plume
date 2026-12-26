@@ -2,10 +2,10 @@
 
 use plume::{
     json::{self, Value},
+    panel::{PanelConfig, load_custom_css, separator_glyph},
     runtime::{
-        builtin_raster_logo_path, call, configure_wayfire, normalize_panel_logo, preferences,
-        render_logo_svg, request, root_dir, safe_logo_extension, valid_custom_logo_path,
-        write_bytes_changed, write_changed,
+        builtin_raster_logo_path, call, configure_wayfire, preferences, render_logo_svg, request,
+        root_dir, safe_logo_extension, write_bytes_changed, write_changed,
     },
 };
 use rustix::fs::{FlockOperation, flock};
@@ -49,37 +49,13 @@ fn load_theme() -> (String, String) {
 }
 
 struct PanelCfg {
-    position: String,
-    scale: i64,
-    show_memory: bool,
-    opacity: i64,
-    logo: String,
-    logo_file: Option<PathBuf>,
+    cfg: PanelConfig,
     compact: bool,
 }
 
 fn load_panel() -> PanelCfg {
-    let panel = preferences("panel.ini");
-    let position = match panel.get("position").map(String::as_str) {
-        Some(p @ ("top" | "bottom" | "left" | "right")) => p.to_owned(),
-        _ => "top".to_owned(),
-    };
-    let percent = |key: &str, low: i64, high: i64| -> i64 {
-        let Some(val) = panel.get(key) else {
-            return 100;
-        };
-        if val.is_empty() || val.len() > 9 || !val.bytes().all(|b| b.is_ascii_digit()) {
-            return 100;
-        }
-        val.parse::<i64>().unwrap_or(100).clamp(low, high)
-    };
     PanelCfg {
-        position,
-        scale: percent("scale", 75, 150),
-        show_memory: panel.get("show_memory").map(String::as_str) != Some("false"),
-        opacity: percent("opacity", 20, 100),
-        logo: normalize_panel_logo(panel.get("logo").map(String::as_str)).to_owned(),
-        logo_file: valid_custom_logo_path(panel.get("logo_file").map(String::as_str)),
+        cfg: PanelConfig::load(),
         compact: false,
     }
 }
@@ -148,7 +124,7 @@ fn compact_panel(panel: &PanelCfg, pixels: i64) -> bool {
     let Some(list) = outputs.as_array() else {
         return false;
     };
-    let vertical = matches!(panel.position.as_str(), "left" | "right");
+    let vertical = matches!(panel.cfg.position.as_str(), "left" | "right");
     let axis = if vertical { "height" } else { "width" };
     let min_len = list
         .iter()
@@ -163,10 +139,10 @@ fn compact_panel(panel: &PanelCfg, pixels: i64) -> bool {
     } else {
         270 + 37 * pixels
     };
-    if panel.show_memory {
+    if panel.cfg.contains_module("memory") {
         normal += if vertical { 5 } else { 12 } * pixels;
     }
-    length < (normal as f64) * (panel.scale as f64) / 100.0
+    length < (normal as f64) * (panel.cfg.scale as f64) / 100.0
 }
 
 fn selection_text(accent: &str) -> &'static str {
@@ -275,21 +251,32 @@ fn scale_px_values(css: &str, scale: f64) -> String {
     out
 }
 
+fn hex_with_alpha(hex: &str, opacity_pct: i64) -> String {
+    let alpha_byte = ((255.0 * (opacity_pct as f64) / 100.0).round() as i64).clamp(0, 255);
+    if alpha_byte >= 255 {
+        return hex.to_owned();
+    }
+    let br = u8::from_str_radix(&hex[1..3], 16).unwrap_or(22);
+    let bg = u8::from_str_radix(&hex[3..5], 16).unwrap_or(24);
+    let bb = u8::from_str_radix(&hex[5..7], 16).unwrap_or(28);
+    format!("rgba({br}, {bg}, {bb}, {:.3})", (alpha_byte as f64) / 255.0)
+}
+
 fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) -> bool {
     let dir = rt.join("waybar");
     let _ = fs::create_dir_all(&dir);
+    let cfg = &panel.cfg;
     let mut css = fs::read_to_string(root_dir().join("config/waybar/style.css")).unwrap_or_default();
-    let alpha_byte = ((255.0 * (panel.opacity as f64) / 100.0).round() as i64).clamp(0, 255);
-    let base_hex = &p["base"];
-    let br = u8::from_str_radix(&base_hex[1..3], 16).unwrap_or(22);
-    let bg = u8::from_str_radix(&base_hex[3..5], 16).unwrap_or(24);
-    let bb = u8::from_str_radix(&base_hex[5..7], 16).unwrap_or(28);
-    let alpha_css = format!("{:.3}", (alpha_byte as f64) / 255.0);
-    let base_color = if alpha_byte >= 255 {
-        base_hex.clone()
-    } else {
-        format!("rgba({br}, {bg}, {bb}, {alpha_css})")
-    };
+
+    let base_hex = if cfg.bg_color.is_empty() { p["base"].as_str() } else { cfg.bg_color.as_str() };
+    let border_hex = if cfg.border_color.is_empty() { p["border"].as_str() } else { cfg.border_color.as_str() };
+    let hover_hex = if cfg.hover_color.is_empty() { p["hover"].as_str() } else { cfg.hover_color.as_str() };
+    let fg_hex = if cfg.fg_color.is_empty() { p["fg"].as_str() } else { cfg.fg_color.as_str() };
+    let accent_hex = if cfg.accent_color.is_empty() { p["accent"].as_str() } else { cfg.accent_color.as_str() };
+    let module_bg_hex = if cfg.module_bg.is_empty() { base_hex } else { cfg.module_bg.as_str() };
+
+    let base_color = hex_with_alpha(base_hex, cfg.opacity);
+    let module_bg_color = hex_with_alpha(module_bg_hex, cfg.opacity);
     let warning = if p["mode"] == "light" {
         "#925400"
     } else {
@@ -297,17 +284,17 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
     };
     for (name, color) in [
         ("base", base_color.as_str()),
-        ("border", p["border"].as_str()),
-        ("hover", p["hover"].as_str()),
-        ("text", p["fg"].as_str()),
+        ("border", border_hex),
+        ("hover", hover_hex),
+        ("text", fg_hex),
         ("muted", p["muted"].as_str()),
-        ("accent", p["accent"].as_str()),
+        ("accent", accent_hex),
         ("danger", p["danger"].as_str()),
         ("warning", warning),
     ] {
         css = replace_define_color(&css, name, color);
     }
-    let vertical = matches!(panel.position.as_str(), "left" | "right");
+    let vertical = matches!(cfg.position.as_str(), "left" | "right");
     if vertical {
         css = css.replace("window#waybar.vertical", "window#waybar");
     }
@@ -315,9 +302,142 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
         let orient = if vertical { "vertical" } else { "horizontal" };
         css = css.replace(&format!("window#waybar.compact.{orient}"), "window#waybar");
     }
-    css = css.replace("\"Adwaita Sans\"", &format!("\"{}\"", p["family"]));
-    css = css.replace("font-size: 14px;", &format!("font-size: {}px;", p["pixels"]));
-    css = scale_px_values(&css, (panel.scale as f64) / 100.0);
+    let font_fam = if cfg.font_family.is_empty() { p["family"].as_str() } else { cfg.font_family.as_str() };
+    let font_px = if cfg.font_size > 0 { cfg.font_size.to_string() } else { p["pixels"].clone() };
+    css = css.replace("\"Adwaita Sans\"", &format!("\"{font_fam}\""));
+    css = css.replace("font-size: 14px;", &format!("font-size: {font_px}px;"));
+    css = scale_px_values(&css, (cfg.scale as f64) / 100.0);
+
+    // Extra Plume panel customization rules (styles, islands, radii, module padding, typography, new modules).
+    let scale_f = cfg.scale as f64 / 100.0;
+    let sc = |v: i64| -> i64 { ((v as f64) * scale_f).round().max(0.0) as i64 };
+    let mod_pad = sc(cfg.module_padding).max(1);
+    let mod_rad = sc(cfg.module_radius);
+    let bar_rad = sc(cfg.radius);
+    let bw = cfg.border_width.clamp(0, 4);
+
+    let mut extra = String::from("\n/* --- Plume panel customization --- */\n");
+    if cfg.font_weight > 0 {
+        extra.push_str(&format!("* {{ font-weight: {}; }}\n", cfg.font_weight));
+    }
+    extra.push_str(
+        "#custom-launcher-text, #cpu, #temperature, #disk, #backlight, #privacy {\n\
+         color: @text;\n\
+         margin: 4px 0;\n\
+         font-feature-settings: \"tnum\";\n\
+         }\n\
+         #custom-launcher-text:hover, #cpu:hover, #temperature:hover, #disk:hover, #backlight:hover, #taskbar button:hover {\n\
+         color: @text;\n\
+         background-color: @hover;\n\
+         }\n\
+         #taskbar button { padding: 0 6px; margin: 4px 1px; color: @muted; }\n\
+         #taskbar button.active { color: @text; background-color: alpha(@accent, 0.22); }\n\
+         #cpu.warning, #temperature.critical { color: @warning; }\n\
+         #cpu.critical { background: alpha(@danger, 0.14); color: @danger; }\n\
+         #custom-sep1, #custom-sep2 { color: alpha(@muted, 0.55); padding: 0 2px; margin: 0; }\n",
+    );
+    extra.push_str(&format!(
+        "#image.plume, #custom-launcher-text, #custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4, #custom-ws5, \
+         #taskbar button, #pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power, #custom-kbd, \
+         #memory, #cpu, #temperature, #disk, #backlight, #privacy {{ border-radius: {mod_rad}px; }}\n"
+    ));
+    if !vertical {
+        extra.push_str(&format!(
+            "#custom-launcher-text, #pulseaudio, #network, #battery, #custom-settings, #custom-power, \
+             #custom-kbd, #memory, #cpu, #temperature, #disk, #backlight, #privacy {{ padding: 0 {mod_pad}px; }}\n\
+             #clock {{ padding: 0 {}px; }}\n",
+            mod_pad + 2
+        ));
+    }
+
+    match cfg.style.as_str() {
+        "islands" => {
+            extra.push_str(
+                "window#waybar, window#waybar.top, window#waybar.bottom, window#waybar.left, window#waybar.right { background: transparent; border: none; }\n",
+            );
+            let island_border = if bw > 0 {
+                format!("{bw}px solid {border_hex}")
+            } else {
+                "none".to_owned()
+            };
+            extra.push_str(&format!(
+                "#image.plume, #custom-launcher-text, #custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4, #custom-ws5, \
+                 #taskbar button, #tray, #pulseaudio, #clock, #network, #battery, #custom-settings, #custom-power, \
+                 #custom-kbd, #memory, #cpu, #temperature, #disk, #backlight, #privacy {{ \
+                 background: {module_bg_color}; border: {island_border}; border-radius: {mod_rad}px; margin: 2px 0; }}\n\
+                 #taskbar {{ background: transparent; border: none; margin: 0; }}\n\
+                 #image.plume:hover, #custom-launcher-text:hover, #custom-ws1:hover, #custom-ws2:hover, #custom-ws3:hover, #custom-ws4:hover, #custom-ws5:hover, \
+                 #pulseaudio:hover, #clock:hover, #network:hover, #battery:hover, #custom-settings:hover, \
+                 #custom-kbd:hover, #memory:hover, #cpu:hover, #temperature:hover, #disk:hover, #backlight:hover, #taskbar button:hover {{ \
+                 background: {hover_hex}; }}\n\
+                 #custom-power:hover {{ background: alpha(@danger, 0.22); color: @danger; }}\n"
+            ));
+        }
+        "floating" | "capsule" => {
+            let eff_rad = if cfg.style == "capsule" && bar_rad == 0 {
+                sc(20)
+            } else {
+                bar_rad
+            };
+            let bdr = if bw > 0 {
+                format!("{bw}px solid {border_hex}")
+            } else {
+                "none".to_owned()
+            };
+            extra.push_str(&format!(
+                "window#waybar, window#waybar.top, window#waybar.bottom, window#waybar.left, window#waybar.right {{ \
+                 background: {base_color}; border: {bdr}; border-radius: {eff_rad}px; }}\n"
+            ));
+        }
+        _ => {
+            if bar_rad > 0 {
+                extra.push_str(&format!("window#waybar {{ border-radius: {bar_rad}px; }}\n"));
+            }
+            let edge = match cfg.position.as_str() {
+                "bottom" => "border-top",
+                "left" => "border-right",
+                "right" => "border-left",
+                _ => "border-bottom",
+            };
+            if bw == 0 {
+                extra.push_str("window#waybar.top, window#waybar.bottom, window#waybar.left, window#waybar.right { border: none; }\n");
+            } else if bw != 1 {
+                extra.push_str(&format!("window#waybar.{} {{ {edge}: {bw}px solid {border_hex}; }}\n", cfg.position));
+            }
+        }
+    }
+
+    match cfg.ws_active.as_str() {
+        "pill" => {
+            extra.push_str(
+                "#custom-ws1.active, #custom-ws2.active, #custom-ws3.active, #custom-ws4.active, #custom-ws5.active { \
+                 background-image: none; background-color: @accent; color: #ffffff; }\n",
+            );
+        }
+        "outline" => {
+            extra.push_str(
+                "#custom-ws1.active, #custom-ws2.active, #custom-ws3.active, #custom-ws4.active, #custom-ws5.active { \
+                 background-image: none; background-color: alpha(@accent, 0.16); border: 1px solid @accent; color: @text; }\n",
+            );
+        }
+        _ => {}
+    }
+
+    if !cfg.memory_color.is_empty() {
+        extra.push_str(&format!(
+            "#memory:not(.warning):not(.critical) {{ color: {}; }}\n",
+            cfg.memory_color
+        ));
+    }
+
+    let custom_css = load_custom_css();
+    if !custom_css.trim().is_empty() {
+        extra.push_str("\n/* --- panel-custom.css --- */\n");
+        extra.push_str(&custom_css);
+        extra.push('\n');
+    }
+
+    css.push_str(&extra);
     write_changed(&dir.join("style.css"), &css).unwrap_or(false)
 }
 
@@ -330,6 +450,47 @@ fn system_time_locale() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn expand_module(id: &str, cfg: &PanelConfig) -> Vec<Value> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<Value>, s: &str| out.push(Value::Str(s.to_owned()));
+    match id {
+        "launcher" => {
+            if cfg.launcher_only_text && !cfg.launcher_text.is_empty() {
+                push(&mut out, "custom/launcher-text");
+            } else {
+                push(&mut out, "image#plume");
+                if !cfg.launcher_text.is_empty() {
+                    push(&mut out, "custom/launcher-text");
+                }
+            }
+        }
+        "workspaces" => {
+            for i in 1..=5 {
+                push(&mut out, &format!("custom/ws{i}"));
+            }
+        }
+        "taskbar" => push(&mut out, "wlr/taskbar"),
+        "clock" => push(&mut out, "clock"),
+        "memory" => push(&mut out, "memory"),
+        "cpu" => push(&mut out, "cpu"),
+        "temperature" => push(&mut out, "temperature"),
+        "disk" => push(&mut out, "disk"),
+        "network" => push(&mut out, "network"),
+        "audio" => push(&mut out, "pulseaudio"),
+        "backlight" => push(&mut out, "backlight"),
+        "battery" => push(&mut out, "battery"),
+        "kbd" => push(&mut out, "custom/kbd"),
+        "tray" => push(&mut out, "tray"),
+        "settings" => push(&mut out, "custom/settings"),
+        "power" => push(&mut out, "custom/power"),
+        "privacy" => push(&mut out, "privacy"),
+        "sep1" => push(&mut out, "custom/sep1"),
+        "sep2" => push(&mut out, "custom/sep2"),
+        _ => {}
+    }
+    out
+}
+
 fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
     let path = rt.join("waybar/config.jsonc");
     let Ok(previous_raw) = fs::read_to_string(&path) else {
@@ -339,77 +500,178 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
         return false;
     };
     let previous_normalized = config.to_pretty_string();
+    let cfg = &panel.cfg;
 
     if let Some(img) = config.get_mut("image#plume") {
         img.insert("path", Value::Str(logo_path.to_string_lossy().into_owned()));
     }
-    config.insert("position", Value::Str(panel.position.clone()));
+    config.insert("position", Value::Str(cfg.position.clone()));
+    config.insert("spacing", Value::Int(cfg.spacing.clamp(0, 24)));
 
-    let vertical = matches!(panel.position.as_str(), "left" | "right");
-    let mut left_modules: Vec<Value> = config
-        .get("modules-left")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter(|v| v.as_str() != Some("tray"))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut right_modules: Vec<Value> = config
-        .get("modules-right")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter(|v| !matches!(v.as_str(), Some("tray" | "memory")))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if panel.show_memory {
-        right_modules.insert(0, Value::Str("memory".to_owned()));
+    let vertical = matches!(cfg.position.as_str(), "left" | "right");
+    for key in ["margin-top", "margin-bottom", "margin-left", "margin-right"] {
+        config.remove(key);
     }
-    if vertical {
-        left_modules.push(Value::Str("tray".to_owned()));
+    let mx = cfg.margin_x.clamp(0, 64);
+    let my = cfg.margin_y.clamp(0, 32);
+    if mx > 0 || my > 0 {
+        match cfg.position.as_str() {
+            "bottom" => {
+                if my > 0 { config.insert("margin-bottom", Value::Int(my)); }
+                if mx > 0 {
+                    config.insert("margin-left", Value::Int(mx));
+                    config.insert("margin-right", Value::Int(mx));
+                }
+            }
+            "left" => {
+                if mx > 0 { config.insert("margin-left", Value::Int(mx)); }
+                if my > 0 {
+                    config.insert("margin-top", Value::Int(my));
+                    config.insert("margin-bottom", Value::Int(my));
+                }
+            }
+            "right" => {
+                if mx > 0 { config.insert("margin-right", Value::Int(mx)); }
+                if my > 0 {
+                    config.insert("margin-top", Value::Int(my));
+                    config.insert("margin-bottom", Value::Int(my));
+                }
+            }
+            _ => {
+                if my > 0 { config.insert("margin-top", Value::Int(my)); }
+                if mx > 0 {
+                    config.insert("margin-left", Value::Int(mx));
+                    config.insert("margin-right", Value::Int(mx));
+                }
+            }
+        }
+    }
+
+    let (left_ids, center_ids, right_ids) = if cfg.custom_layout {
+        (
+            cfg.modules_left.clone(),
+            cfg.modules_center.clone(),
+            cfg.modules_right.clone(),
+        )
     } else {
-        right_modules.insert(0, Value::Str("tray".to_owned()));
-    }
-    config.insert("modules-left", Value::Array(left_modules));
-    config.insert("modules-right", Value::Array(right_modules));
+        let mut left = cfg.modules_left.clone();
+        let center = cfg.modules_center.clone();
+        let mut right: Vec<String> = cfg
+            .modules_right
+            .iter()
+            .filter(|m| m.as_str() != "tray")
+            .cloned()
+            .collect();
+        if vertical {
+            left.push("tray".to_owned());
+        } else {
+            right.insert(0, "tray".to_owned());
+        }
+        (left, center, right)
+    };
 
-    let scale_f = panel.scale as f64 / 100.0;
+    let expand_all = |ids: &[String]| -> Vec<Value> {
+        let mut res = Vec::new();
+        for id in ids {
+            res.extend(expand_module(id, cfg));
+        }
+        res
+    };
+    config.insert("modules-left", Value::Array(expand_all(&left_ids)));
+    config.insert("modules-center", Value::Array(expand_all(&center_ids)));
+    config.insert("modules-right", Value::Array(expand_all(&right_ids)));
+
+    let scale_f = cfg.scale as f64 / 100.0;
     if !vertical {
         config.remove("width");
-        config.insert("height", Value::Int((40.0 * scale_f).round() as i64));
+        config.insert(
+            "height",
+            Value::Int(((40 + cfg.height_extra) as f64 * scale_f).round().max(24.0) as i64),
+        );
     } else {
         config.remove("height");
-        config.insert("width", Value::Int((48.0 * scale_f).round() as i64));
+        config.insert(
+            "width",
+            Value::Int(((48 + cfg.height_extra) as f64 * scale_f).round().max(32.0) as i64),
+        );
+    }
+
+    if !cfg.launcher_text.is_empty() {
+        config.insert(
+            "custom/launcher-text",
+            Value::obj(vec![
+                ("format", Value::Str(cfg.launcher_text.clone())),
+                ("on-click", Value::Str("plume-launcher".to_owned())),
+                ("tooltip", Value::Bool(false)),
+            ]),
+        );
+    } else {
+        config.remove("custom/launcher-text");
+    }
+
+    for i in 1..=5 {
+        let key = format!("custom/ws{i}");
+        if let Some(ws) = config.get_mut(&key) {
+            let exec = if cfg.ws_style == "numbers" {
+                format!("plume-ws get {i}")
+            } else {
+                format!("plume-ws get {i} {}", cfg.ws_style)
+            };
+            ws.insert("exec", Value::Str(exec));
+        }
     }
 
     let short = vertical || panel.compact;
     if let Some(mem) = config.get_mut("memory") {
+        mem.insert("interval", Value::Int(cfg.memory_interval.clamp(1, 30)));
         mem.insert(
+            "states",
+            Value::obj(vec![
+                ("warning", Value::Int(cfg.memory_warn.clamp(30, 95))),
+                ("critical", Value::Int(cfg.memory_crit.clamp(50, 100))),
+            ]),
+        );
+        let fmt = if vertical {
+            "ОЗУ\n{percentage}%".to_owned()
+        } else if cfg.memory_style == "custom" && !cfg.memory_format.is_empty() {
+            cfg.memory_format.clone()
+        } else if short && cfg.memory_style == "label" {
+            "󰍛 {percentage}%".to_owned()
+        } else {
+            match cfg.memory_style.as_str() {
+                "icon" => "󰍛 {percentage}%",
+                "percent" => "{percentage}%",
+                "gib" => "{used:.1f}/{total:.1f} ГиБ",
+                _ => "ОЗУ  {percentage}%",
+            }
+            .to_owned()
+        };
+        mem.insert("format", Value::Str(fmt));
+    }
+
+    if let Some(pa) = config.get_mut("pulseaudio") {
+        pa.insert(
             "format",
             Value::Str(
-                if vertical {
-                    "ОЗУ\n{percentage}%"
-                } else if short {
-                    "󰍛 {percentage}%"
+                if short || cfg.audio_style == "icon" {
+                    "{icon}"
                 } else {
-                    "ОЗУ  {percentage}%"
+                    "{icon}  {volume}%"
                 }
                 .to_owned(),
             ),
         );
     }
-    if let Some(pa) = config.get_mut("pulseaudio") {
-        pa.insert(
-            "format",
-            Value::Str(
-                if short { "{icon}" } else { "{icon}  {volume}%" }.to_owned(),
-            ),
-        );
+    if let Some(net) = config.get_mut("network") {
+        if !short && cfg.network_style == "full" {
+            net.insert("format-wifi", Value::Str("󰤨  {essid}".to_owned()));
+            net.insert("format-ethernet", Value::Str("󰈀  LAN".to_owned()));
+            net.insert("format-disconnected", Value::Str("󰤭  Нет".to_owned()));
+        } else {
+            net.insert("format-wifi", Value::Str("󰤨".to_owned()));
+            net.insert("format-ethernet", Value::Str("󰈀".to_owned()));
+            net.insert("format-disconnected", Value::Str("󰤭".to_owned()));
+        }
     }
     if let Some(clock) = config.get_mut("clock") {
         if let Some(loc) = system_time_locale() {
@@ -417,30 +679,142 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
         } else {
             clock.remove("locale");
         }
-        clock.insert(
-            "format",
-            Value::Str(
-                if vertical {
-                    "{:%H\n%M}"
-                } else if short {
-                    "{:%H:%M}"
-                } else {
-                    "{:L%a, %e %b  %H:%M}"
-                }
-                .to_owned(),
-            ),
-        );
+        let fmt = if vertical {
+            "{:%H\n%M}".to_owned()
+        } else if short && cfg.clock_style == "default" {
+            "{:%H:%M}".to_owned()
+        } else {
+            match cfg.clock_style.as_str() {
+                "time" => "{:%H:%M}".to_owned(),
+                "seconds" => "{:%H:%M:%S}".to_owned(),
+                "date_time" => "{:L%d.%m  %H:%M}".to_owned(),
+                "full" => "{:L%A, %e %B  %H:%M:%S}".to_owned(),
+                "custom" if !cfg.clock_format.is_empty() => cfg.clock_format.clone(),
+                _ => "{:L%a, %e %b  %H:%M}".to_owned(),
+            }
+        };
+        clock.insert("format", Value::Str(fmt));
+        if cfg.clock_style == "seconds" || cfg.clock_style == "full" {
+            clock.insert("interval", Value::Int(1));
+        } else {
+            clock.insert("interval", Value::Int(60));
+        }
     }
     if let Some(bat) = config.get_mut("battery") {
+        let icon_only = short || cfg.battery_style == "icon";
         bat.insert(
             "format",
-            Value::Str(if short { "{icon}" } else { "{icon}  {capacity}%" }.to_owned()),
+            Value::Str(if icon_only { "{icon}" } else { "{icon}  {capacity}%" }.to_owned()),
         );
         bat.insert(
             "format-charging",
-            Value::Str(if short { "󰂄" } else { "󰂄  {capacity}%" }.to_owned()),
+            Value::Str(if icon_only { "󰂄" } else { "󰂄  {capacity}%" }.to_owned()),
         );
     }
+
+    let cpu_fmt = if vertical {
+        "ЦП\n{usage}%".to_owned()
+    } else {
+        match cfg.cpu_style.as_str() {
+            "icon" => "󰻠 {usage}%",
+            "percent" => "{usage}%",
+            _ => "ЦП  {usage}%",
+        }
+        .to_owned()
+    };
+    config.insert(
+        "cpu",
+        Value::obj(vec![
+            ("interval", Value::Int(cfg.cpu_interval.clamp(1, 30))),
+            ("format", Value::Str(cpu_fmt)),
+            ("states", Value::obj(vec![("warning", Value::Int(75)), ("critical", Value::Int(92))])),
+            ("on-click", Value::Str("plume-monitor".to_owned())),
+        ]),
+    );
+    config.insert(
+        "temperature",
+        Value::obj(vec![
+            ("interval", Value::Int(3)),
+            ("critical-threshold", Value::Int(82)),
+            ("format", Value::Str("󰔏 {temperatureC}°".to_owned())),
+            ("format-critical", Value::Str("󰸁 {temperatureC}°".to_owned())),
+            ("on-click", Value::Str("plume-monitor".to_owned())),
+        ]),
+    );
+    config.insert(
+        "disk",
+        Value::obj(vec![
+            ("interval", Value::Int(30)),
+            ("path", Value::Str(cfg.disk_path.clone())),
+            ("format", Value::Str("󰋊 {percentage_used}%".to_owned())),
+            (
+                "tooltip-format",
+                Value::Str("{path}\nЗанято {used} из {total}\nСвободно {free}".to_owned()),
+            ),
+            ("on-click", Value::Str("plume-files".to_owned())),
+        ]),
+    );
+    config.insert(
+        "backlight",
+        Value::obj(vec![
+            ("format", Value::Str("{icon} {percent}%".to_owned())),
+            (
+                "format-icons",
+                Value::Array(vec![
+                    Value::Str("󰃞".to_owned()),
+                    Value::Str("󰃟".to_owned()),
+                    Value::Str("󰃠".to_owned()),
+                ]),
+            ),
+            ("on-scroll-up", Value::Str("plume-osd brightness up".to_owned())),
+            ("on-scroll-down", Value::Str("plume-osd brightness down".to_owned())),
+            ("tooltip-format", Value::Str("Яркость: {percent}%".to_owned())),
+        ]),
+    );
+    config.insert(
+        "privacy",
+        Value::obj(vec![
+            ("icon-spacing", Value::Int(4)),
+            ("icon-size", Value::Int((16.0 * scale_f).round().max(12.0) as i64)),
+            ("transition-duration", Value::Int(200)),
+            (
+                "modules",
+                Value::Array(vec![
+                    Value::obj(vec![("type", Value::Str("screenshare".to_owned())), ("tooltip", Value::Bool(true))]),
+                    Value::obj(vec![("type", Value::Str("audio-in".to_owned())), ("tooltip", Value::Bool(true))]),
+                ]),
+            ),
+        ]),
+    );
+    let tb_fmt = if cfg.taskbar_icons_only {
+        "{icon}".to_owned()
+    } else {
+        format!("{{title:.{}}}", cfg.taskbar_max_len.clamp(8, 40))
+    };
+    config.insert(
+        "wlr/taskbar",
+        Value::obj(vec![
+            ("format", Value::Str(tb_fmt)),
+            ("icon-size", Value::Int((18.0 * scale_f).round().max(12.0) as i64)),
+            ("on-click", Value::Str("activate".to_owned())),
+            ("on-click-middle", Value::Str("close".to_owned())),
+            ("tooltip-format", Value::Str("{title}".to_owned())),
+        ]),
+    );
+    let sep = {
+        let g = separator_glyph(&cfg.separator_style);
+        if g.is_empty() { "|" } else { g }
+    };
+    for s in ["custom/sep1", "custom/sep2"] {
+        config.insert(
+            s,
+            Value::obj(vec![
+                ("format", Value::Str(sep.to_owned())),
+                ("tooltip", Value::Bool(false)),
+            ]),
+        );
+    }
+
     if let Some(img) = config.get_mut("image#plume") {
         let base = if vertical { 22.0 } else { 24.0 };
         img.insert("size", Value::Int((base * scale_f).round() as i64));
@@ -702,10 +1076,10 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
 fn write_logo(rt: &Path, mode: &str, panel: &PanelCfg) -> (PathBuf, bool) {
     let dir = rt.join("waybar");
     let _ = fs::create_dir_all(&dir);
-    let direct_src = if panel.logo == "custom" {
-        panel.logo_file.clone()
+    let direct_src = if panel.cfg.logo == "custom" {
+        panel.cfg.logo_file.clone()
     } else {
-        builtin_raster_logo_path(&panel.logo)
+        builtin_raster_logo_path(&panel.cfg.logo)
     };
     if let Some(src) = direct_src.as_deref()
         && let Some(ext) = safe_logo_extension(src)
@@ -715,10 +1089,10 @@ fn write_logo(rt: &Path, mode: &str, panel: &PanelCfg) -> (PathBuf, bool) {
         let changed = write_bytes_changed(&target, &bytes).unwrap_or(false);
         return (target, changed);
     }
-    let fallback_style = if matches!(panel.logo.as_str(), "custom" | "ouvert") {
+    let fallback_style = if matches!(panel.cfg.logo.as_str(), "custom" | "ouvert") {
         "mono"
     } else {
-        panel.logo.as_str()
+        panel.cfg.logo.as_str()
     };
     let target = dir.join("plume-logo.svg");
     let Some(svg) = render_logo_svg(fallback_style, mode) else {
@@ -760,7 +1134,7 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
 
     write_gtk_themes(rt, &p);
     let mako_changed = write_mako(rt, &p);
-    let _ = configure_wayfire(rt, Some(&p), update_typography);
+    let _ = configure_wayfire(rt, Some(&p), update_typography, true);
 
     if no_reload {
         return;
@@ -779,6 +1153,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let no_reload = args.iter().any(|a| a == "--no-reload");
     let input_only = args.iter().any(|a| a == "--input");
+    let windows_only = args.iter().any(|a| a == "--windows");
     let panel_only = args.iter().any(|a| a == "--panel");
     let typography = args.iter().any(|a| a == "--typography");
 
@@ -795,7 +1170,9 @@ fn main() -> ExitCode {
         let _ = flock(f, FlockOperation::LockExclusive);
     }
     if input_only {
-        let _ = configure_wayfire(&rt, None, true);
+        let _ = configure_wayfire(&rt, None, true, false);
+    } else if windows_only {
+        let _ = configure_wayfire(&rt, None, false, true);
     } else {
         apply_theme(&rt, no_reload, panel_only, typography);
     }

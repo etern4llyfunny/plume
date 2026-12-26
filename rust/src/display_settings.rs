@@ -159,7 +159,7 @@ impl Displays {
                     this_wait.set_status(if ok {
                         ""
                     } else {
-                        "Не удалось изменить режим дисплея. Проверь подключение."
+                        "Не удалось изменить режим дисплея. Проверьте подключение."
                     });
                     this_wait.refresh();
                 });
@@ -223,7 +223,7 @@ impl Displays {
                     }
                 }
             }
-            self.set_status("Не удалось получить режимы экрана. Проверь установку wlr-randr.");
+            self.set_status("Не удалось получить режимы экрана. Проверьте установку wlr-randr.");
         }
         let nested = std::env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref());
         self.save.set_visible(count > 1 && !nested);
@@ -538,7 +538,7 @@ pub fn page() -> gtk::Widget {
             &[std::ffi::OsStr::new("wdisplays")],
             gio::SubprocessFlags::NONE,
         ) else {
-            d_layout.set_status("Для расположения экранов установи wdisplays");
+            d_layout.set_status("Для расположения экранов установите wdisplays");
             return;
         };
         let d_done = d_layout.clone();

@@ -159,13 +159,13 @@ impl FileTab {
             (
                 "system-search-symbolic",
                 "Ничего не найдено",
-                "Измени запрос или очисти поле поиска".to_owned(),
+                "Измените запрос или очистите поле поиска".to_owned(),
             )
         } else if !self.show_hidden.get() && self.directory.n_items() > 0 {
             (
                 "folder-symbolic",
                 "Здесь только скрытые файлы",
-                "Нажми Ctrl+H, чтобы их показать".to_owned(),
+                "Нажмите Ctrl+H, чтобы их показать".to_owned(),
             )
         } else if location.has_uri_scheme("trash") {
             (
@@ -177,7 +177,7 @@ impl FileTab {
             (
                 "network-workgroup-symbolic",
                 "Нет доступных устройств",
-                "Проверь подключение к сети и нажми F5".to_owned(),
+                "Проверьте подключение к сети и нажмите F5".to_owned(),
             )
         } else {
             (
@@ -423,7 +423,7 @@ impl FileApp {
             return;
         };
         if error.is_some() {
-            status.set_text("Нажми F5, чтобы повторить попытку");
+            status.set_text("Нажмите F5, чтобы повторить попытку");
             return;
         }
         let selected = tab.selection.selection().size();
@@ -1417,7 +1417,7 @@ impl FileApp {
                             move |_| {
                                 if !app.running_transfers.borrow().is_empty() {
                                     app.show_message(
-                                        "Дождись завершения копирования файлов перед извлечением устройства.",
+                                        "Дождитесь завершения копирования файлов перед извлечением устройства.",
                                     );
                                     return;
                                 }
@@ -1570,7 +1570,7 @@ impl FileApp {
         };
         let files = active.selected_files();
         if files.is_empty() {
-            self.show_message("Сначала выбери файлы.");
+            self.show_message("Сначала выберите файлы.");
             return;
         }
         let destination = active.location.borrow().clone();

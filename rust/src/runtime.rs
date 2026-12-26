@@ -78,6 +78,77 @@ pub const PANEL_LOGO_LABELS: &[&str] = &[
 ];
 
 const MAX_CUSTOM_LOGO_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SHAPE_MASK_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn normalize_window_shape(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("sharp") => "sharp",
+        Some("custom") => "custom",
+        _ => "rounded",
+    }
+}
+
+pub fn valid_shape_mask_path(raw: Option<&str>) -> Option<PathBuf> {
+    let text = raw?.trim();
+    if text.is_empty() || text.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    if !path.is_absolute() {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SHAPE_MASK_BYTES {
+        return None;
+    }
+    Some(path)
+}
+
+fn clamp_int_str(raw: Option<&str>, fallback: i64, low: i64, high: i64) -> i64 {
+    raw.map(str::trim)
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.clamp(low, high))
+        .unwrap_or(fallback)
+}
+
+pub fn window_options_from(values: &HashMap<String, String>) -> Vec<(String, String)> {
+    let active_opacity = clamp_int_str(values.get("active_opacity").map(String::as_str), 100, 20, 100);
+    let inactive_opacity =
+        clamp_int_str(values.get("inactive_opacity").map(String::as_str), 100, 20, 100);
+    let mut shape = normalize_window_shape(values.get("shape").map(String::as_str));
+    let corner_radius = clamp_int_str(values.get("corner_radius").map(String::as_str), 12, 0, 48);
+    let mask_path = valid_shape_mask_path(values.get("shape_mask").map(String::as_str));
+    if shape == "custom" && mask_path.is_none() {
+        shape = "rounded";
+    }
+    let mask_rev = clamp_int_str(
+        values.get("shape_mask_rev").map(String::as_str),
+        0,
+        0,
+        2_000_000_000,
+    );
+    vec![
+        ("active_opacity".to_owned(), active_opacity.to_string()),
+        ("inactive_opacity".to_owned(), inactive_opacity.to_string()),
+        ("window_shape".to_owned(), shape.to_owned()),
+        ("corner_radius".to_owned(), corner_radius.to_string()),
+        (
+            "shape_mask".to_owned(),
+            mask_path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+        ("shape_mask_rev".to_owned(), mask_rev.to_string()),
+    ]
+}
+
+pub fn window_options() -> Vec<(String, String)> {
+    window_options_from(&preferences("windows.ini"))
+}
 
 pub fn normalize_panel_logo(raw: Option<&str>) -> &'static str {
     let Some(val) = raw else {
@@ -855,6 +926,7 @@ pub fn configure_wayfire(
     rt: &Path,
     appearance: Option<&HashMap<String, String>>,
     update_input: bool,
+    update_windows: bool,
 ) -> io::Result<()> {
     let path = rt.join("wayfire/wayfire.ini");
     let template_raw = fs::read_to_string(root_dir().join("config/wayfire/wayfire.ini"))?;
@@ -895,6 +967,12 @@ pub fn configure_wayfire(
 
     if let Some(palette) = appearance {
         set_appearance(&mut config, palette);
+    }
+
+    if (initial || update_windows) && config.has_section("plumedecor") {
+        for (k, v) in window_options() {
+            config.set("plumedecor", &k, v);
+        }
     }
 
     if !initial {
@@ -1032,5 +1110,37 @@ mod tests {
         );
         let non_image = root.join("AGENTS.md");
         assert!(valid_custom_logo_path(Some(&non_image.to_string_lossy())).is_none());
+    }
+
+    #[test]
+    fn window_options_validates_and_clamps() {
+        let mut map = HashMap::new();
+        map.insert("active_opacity".into(), "5".into());
+        map.insert("inactive_opacity".into(), "150".into());
+        map.insert("shape".into(), "custom".into());
+        map.insert("corner_radius".into(), "99".into());
+        map.insert("shape_mask".into(), "relative.png".into());
+        map.insert("shape_mask_rev".into(), "-3".into());
+        let opts: HashMap<String, String> = window_options_from(&map).into_iter().collect();
+        assert_eq!(opts["active_opacity"], "20");
+        assert_eq!(opts["inactive_opacity"], "100");
+        assert_eq!(opts["window_shape"], "rounded");
+        assert_eq!(opts["corner_radius"], "48");
+        assert_eq!(opts["shape_mask"], "");
+        assert_eq!(opts["shape_mask_rev"], "0");
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let png = root.join("assets/ouvert-logo.png");
+        map.insert("shape".into(), "custom".into());
+        map.insert("shape_mask".into(), png.to_string_lossy().into_owned());
+        map.insert("shape_mask_rev".into(), "7".into());
+        let opts2: HashMap<String, String> = window_options_from(&map).into_iter().collect();
+        assert_eq!(opts2["window_shape"], "custom");
+        assert_eq!(opts2["shape_mask"], png.to_string_lossy().as_ref());
+        assert_eq!(opts2["shape_mask_rev"], "7");
+
+        map.insert("shape".into(), "sharp".into());
+        let opts3: HashMap<String, String> = window_options_from(&map).into_iter().collect();
+        assert_eq!(opts3["window_shape"], "sharp");
     }
 }

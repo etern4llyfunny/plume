@@ -1,6 +1,6 @@
 PREFIX ?= /usr
 CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -DWLR_USE_UNSTABLE -fPIC
-WF_DECOR = $(shell pkg-config --cflags --libs wayfire pangocairo cairo pixman-1 libdrm)
+WF_DECOR = $(shell pkg-config --cflags --libs wayfire pangocairo cairo pixman-1 libdrm glesv2)
 
 BINS = target/release/plume-screenshot-ui target/release/plume-monitor \
        target/release/plume-calendar target/release/plume-power \

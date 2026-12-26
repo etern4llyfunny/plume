@@ -5,6 +5,8 @@ mod desktop;
 mod devices;
 mod input;
 mod model;
+mod panel_editor;
+mod shape_editor;
 mod system;
 mod widgets;
 
@@ -32,7 +34,7 @@ const PAGES: &[PageDef] = &[
         id: "appearance",
         title: "Внешний вид",
         icon: "preferences-desktop-appearance-symbolic",
-        keywords: "тема темная тёмная светлая акцент цвет шрифт гарнитура текст панель док обои фон значки прозрачность waybar озу память ram логотип logo ouvert",
+        keywords: "тема темная тёмная светлая акцент цвет шрифт гарнитура текст панель док конструктор модули цп часы обои фон значки прозрачность waybar озу память ram логотип logo ouvert окна окно форма скругление углы маска рисовать css",
         new_group: false,
         build: |app| appearance::build_appearance_page(app).upcast(),
         refresh: None,
@@ -246,6 +248,21 @@ pub struct SettingsApp {
     pub popup_opacities: RefCell<[Option<gtk::Scale>; 4]>,
     pub panel_status_label: RefCell<Option<gtk::Label>>,
 
+    // Окна
+    pub win_active_opacity: RefCell<Option<gtk::Scale>>,
+    pub win_inactive_opacity: RefCell<Option<gtk::Scale>>,
+    pub win_shape_sharp: RefCell<Option<gtk::ToggleButton>>,
+    pub win_shape_rounded: RefCell<Option<gtk::ToggleButton>>,
+    pub win_shape_custom: RefCell<Option<gtk::ToggleButton>>,
+    pub win_radius_row: RefCell<Option<gtk::Box>>,
+    pub win_radius_scale: RefCell<Option<gtk::Scale>>,
+    pub win_custom_row: RefCell<Option<gtk::Box>>,
+    pub win_mask_preview: RefCell<Option<gtk::Picture>>,
+    pub win_mask_rev: Cell<i64>,
+    pub win_status_label: RefCell<Option<gtk::Label>>,
+    pub win_loading: Cell<bool>,
+    pub win_timeout: Cell<Option<glib::SourceId>>,
+
     // Клавиатура
     pub layouts: RefCell<Vec<String>>,
     pub addable_codes: RefCell<Vec<String>>,
@@ -391,6 +408,19 @@ impl SettingsApp {
             popup_scales: RefCell::new([const { None }; 4]),
             popup_opacities: RefCell::new([const { None }; 4]),
             panel_status_label: RefCell::new(None),
+            win_active_opacity: RefCell::new(None),
+            win_inactive_opacity: RefCell::new(None),
+            win_shape_sharp: RefCell::new(None),
+            win_shape_rounded: RefCell::new(None),
+            win_shape_custom: RefCell::new(None),
+            win_radius_row: RefCell::new(None),
+            win_radius_scale: RefCell::new(None),
+            win_custom_row: RefCell::new(None),
+            win_mask_preview: RefCell::new(None),
+            win_mask_rev: Cell::new(0),
+            win_status_label: RefCell::new(None),
+            win_loading: Cell::new(false),
+            win_timeout: Cell::new(None),
             layouts: RefCell::new(Vec::new()),
             addable_codes: RefCell::new(Vec::new()),
             kbd_list: RefCell::new(None),
@@ -835,6 +865,10 @@ impl SettingsApp {
                 if let Some(id) = state.color_timeout.take() {
                     id.remove();
                     devices::save_and_apply_color(&state);
+                }
+                if let Some(id) = state.win_timeout.take() {
+                    id.remove();
+                    appearance::flush_windows_settings(&state);
                 }
                 if let Some(id) = state.system_check_timeout.take() {
                     id.remove();

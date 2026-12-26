@@ -71,7 +71,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, String> {
         if bytes == b"-e" || bytes == b"--execute" || bytes == b"--" {
             let rest = &args[index + 1..];
             if rest.is_empty() || rest[0].is_empty() {
-                return Err(format!("Укажи команду после {}.", arg.to_string_lossy()));
+                return Err(format!("Укажите команду после {}.", arg.to_string_lossy()));
             }
             command = Some(rest.to_vec());
             break;
@@ -111,7 +111,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, String> {
             return Err(format!("Неизвестный параметр {}.", arg.to_string_lossy()));
         } else {
             return Err(
-                "Проверь параметры запуска. Справка доступна по команде plume-terminal --help."
+                "Проверьте параметры запуска. Справка доступна по команде plume-terminal --help."
                     .to_owned(),
             );
         }
@@ -122,7 +122,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, String> {
         || (hold && command.is_none())
     {
         return Err(
-            "Проверь параметры запуска. Справка доступна по команде plume-terminal --help."
+            "Проверьте параметры запуска. Справка доступна по команде plume-terminal --help."
                 .to_owned(),
         );
     }
@@ -524,7 +524,7 @@ impl TermState {
                     } else {
                         let message = format!(
                             "Не удалось запустить процесс.\r\n{error}\r\n\
-                             Проверь настройки и открой новую вкладку (Ctrl+Shift+T).\r\n"
+                             Проверьте настройки и откройте новую вкладку (Ctrl+Shift+T).\r\n"
                         );
                         terminal::feed(&tab.terminal, &message);
                         terminal::set_input_enabled(&tab.terminal, false);

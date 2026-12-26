@@ -102,7 +102,7 @@ impl Bluetooth {
         self.list.set_sensitive(false);
         self.power.set_sensitive(false);
         self.scan.set_sensitive(false);
-        self.status.set_text("Подожди…");
+        self.status.set_text("Подождите…");
 
         let timeout = if method == "Pair" { 60000 } else { 15000 };
         let bt = self.clone();

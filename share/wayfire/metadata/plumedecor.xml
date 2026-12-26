@@ -65,5 +65,43 @@
       <_long>Force server decorations for matching views.</_long>
       <default>none</default>
     </option>
+    <option name="active_opacity" type="int">
+      <_short>Active window opacity</_short>
+      <_long>Opacity percentage for the focused window.</_long>
+      <default>100</default>
+      <min>20</min>
+      <max>100</max>
+    </option>
+    <option name="inactive_opacity" type="int">
+      <_short>Inactive window opacity</_short>
+      <_long>Opacity percentage for unfocused windows.</_long>
+      <default>100</default>
+      <min>20</min>
+      <max>100</max>
+    </option>
+    <option name="window_shape" type="string">
+      <_short>Window shape</_short>
+      <_long>Window mask mode: rounded, sharp, or custom.</_long>
+      <default>rounded</default>
+    </option>
+    <option name="corner_radius" type="int">
+      <_short>Corner radius</_short>
+      <_long>Corner radius in pixels when window_shape is rounded.</_long>
+      <default>12</default>
+      <min>0</min>
+      <max>48</max>
+    </option>
+    <option name="shape_mask" type="string">
+      <_short>Custom shape mask</_short>
+      <_long>Absolute path to a PNG alpha mask used when window_shape is custom.</_long>
+      <default></default>
+    </option>
+    <option name="shape_mask_rev" type="int">
+      <_short>Custom shape mask revision</_short>
+      <_long>Counter incremented whenever the custom shape mask file changes.</_long>
+      <default>0</default>
+      <min>0</min>
+      <max>2000000000</max>
+    </option>
   </plugin>
 </wayfire>

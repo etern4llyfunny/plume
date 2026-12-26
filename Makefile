@@ -4,7 +4,7 @@ CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -DWLR_USE_UNSTABLE -fPIC
 LIBS     = $(shell pkg-config --cflags --libs gtk4 gtk4-layer-shell-0 wayland-client gio-unix-2.0)
 GTK4     = $(shell pkg-config --cflags --libs gtk4 gio-unix-2.0)
 VTE      = $(shell pkg-config --cflags --libs 'vte-2.91-gtk4 >= 0.78')
-WF_DECOR = $(shell pkg-config --cflags --libs wayfire pangocairo cairo pixman-1 libdrm)
+WF_DECOR = $(shell pkg-config --cflags --libs wayfire pangocairo cairo pixman-1 libdrm glesv2)
 
 BINS    = plume-launcher plume-power plume-settings plume-dock plume-audio plume-files \
           plume-net plume-calendar plume-osd plume-desktop plume-image plume-text \

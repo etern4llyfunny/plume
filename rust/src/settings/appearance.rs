@@ -5,6 +5,7 @@ use super::{
         clamp_byte, config_dir, load_theme_state, parse_panel_number, parse_profile_ini,
         themes_dir,
     },
+    shape_editor,
     widgets::{
         format_units_scale, make_field_header, make_section_title, setting_row, settings_page,
         show_error, wall_preview,
@@ -13,9 +14,9 @@ use super::{
 use gtk::{Align, Orientation, gdk, gdk_pixbuf, gio, glib, pango, prelude::*};
 use plume::runtime::{
     PANEL_LOGO_IDS, PANEL_LOGO_LABELS, builtin_raster_logo_path, normalize_panel_logo,
-    render_logo_svg, valid_custom_logo_path,
+    normalize_window_shape, render_logo_svg, valid_custom_logo_path, valid_shape_mask_path,
 };
-use std::{ffi::CString, fs, path::Path, rc::Rc};
+use std::{ffi::CString, fs, path::Path, rc::Rc, time::Duration};
 
 fn current_panel_logo(app: &SettingsApp) -> &'static str {
     let idx = app
@@ -159,7 +160,173 @@ pub fn apply_window_css(app: &SettingsApp) {
         }
     }
     update_logo_preview(app);
+    refresh_window_mask_preview(app, None);
     super::system::refresh_about_logo(app);
+}
+
+fn current_window_shape(app: &SettingsApp) -> &'static str {
+    if app
+        .win_shape_sharp
+        .borrow()
+        .as_ref()
+        .is_some_and(gtk::ToggleButton::is_active)
+    {
+        "sharp"
+    } else if app
+        .win_shape_custom
+        .borrow()
+        .as_ref()
+        .is_some_and(gtk::ToggleButton::is_active)
+    {
+        "custom"
+    } else {
+        "rounded"
+    }
+}
+
+fn update_window_shape_rows(app: &SettingsApp) {
+    let shape = current_window_shape(app);
+    if let Some(row) = app.win_radius_row.borrow().as_ref() {
+        row.set_visible(shape == "rounded");
+    }
+    if let Some(row) = app.win_custom_row.borrow().as_ref() {
+        row.set_visible(shape == "custom");
+    }
+}
+
+fn refresh_window_mask_preview(app: &SettingsApp, override_mask: Option<&shape_editor::ShapeMask>) {
+    let Some(pic) = app.win_mask_preview.borrow().clone() else {
+        return;
+    };
+    let light = app.mode.borrow().as_str() == "light";
+    let accent = app.accent.borrow().clone();
+    let tex = match override_mask {
+        Some(mask) => shape_editor::render_mask_preview(mask, 72, &accent, light),
+        None => {
+            let mask = shape_editor::load_or_default_mask();
+            shape_editor::render_mask_preview(&mask, 72, &accent, light)
+        }
+    };
+    pic.set_paintable(Some(&tex));
+}
+
+fn save_windows_ini(app: &SettingsApp) -> bool {
+    let active_opacity = app
+        .win_active_opacity
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| (s.value().round() as i64).clamp(20, 100));
+    let inactive_opacity = app
+        .win_inactive_opacity
+        .borrow()
+        .as_ref()
+        .map_or(100, |s| (s.value().round() as i64).clamp(20, 100));
+    let shape = current_window_shape(app);
+    let corner_radius = app
+        .win_radius_scale
+        .borrow()
+        .as_ref()
+        .map_or(12, |s| (s.value().round() as i64).clamp(0, 48));
+    let mask_path = shape_editor::default_mask_path();
+    let valid_mask = valid_shape_mask_path(Some(mask_path.to_string_lossy().as_ref()));
+    let mask_line = valid_mask
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let rev = app.win_mask_rev.get().clamp(0, 2_000_000_000);
+    let body = format!(
+        "active_opacity={active_opacity}\ninactive_opacity={inactive_opacity}\n\
+         shape={shape}\ncorner_radius={corner_radius}\n\
+         shape_mask={mask_line}\nshape_mask_rev={rev}\n"
+    );
+    super::model::write_private_file(&config_dir().join("windows.ini"), &body).is_ok()
+}
+
+pub fn flush_windows_settings(app: &SettingsApp) {
+    if save_windows_ini(app) && std::env::var_os("PLUME_RUNTIME").is_some() {
+        plume::start(c"plume-apply-theme", Some(c"--windows"));
+    }
+}
+
+fn schedule_windows_apply(app: &Rc<SettingsApp>, immediate: bool) {
+    if app.win_loading.get() {
+        return;
+    }
+    let label = app.win_status_label.borrow().clone();
+    if !save_windows_ini(app) {
+        if let Some(lbl) = label.as_ref() {
+            lbl.set_text("Не удалось сохранить настройки окон");
+        }
+        return;
+    }
+    if std::env::var_os("PLUME_RUNTIME").is_none() {
+        if let Some(lbl) = label.as_ref() {
+            lbl.set_text("Изменения вступят в силу при входе в Plume");
+        }
+        return;
+    }
+    if let Some(id) = app.win_timeout.take() {
+        id.remove();
+    }
+    if immediate {
+        if let Some(lbl) = label.as_ref() {
+            let cb_lbl = lbl.downgrade();
+            plume::query(lbl, &["plume-apply-theme", "--windows"], move |out| {
+                if let Some(l) = cb_lbl.upgrade() {
+                    l.set_text(if out.is_some() {
+                        "Изменения применены"
+                    } else {
+                        "Сохранено, но не удалось обновить окна"
+                    });
+                }
+            });
+        } else {
+            plume::start(c"plume-apply-theme", Some(c"--windows"));
+        }
+        return;
+    }
+    let app_weak = Rc::downgrade(app);
+    let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        app.win_timeout.set(None);
+        if let Some(lbl) = app.win_status_label.borrow().as_ref() {
+            let cb_lbl = lbl.downgrade();
+            plume::query(lbl, &["plume-apply-theme", "--windows"], move |out| {
+                if let Some(l) = cb_lbl.upgrade() {
+                    l.set_text(if out.is_some() {
+                        "Изменения применены"
+                    } else {
+                        "Сохранено, но не удалось обновить окна"
+                    });
+                }
+            });
+        }
+    });
+    app.win_timeout.set(Some(id));
+}
+
+fn open_custom_shape_dialog(app: &Rc<SettingsApp>) {
+    let Some(win) = app.window.borrow().clone() else {
+        return;
+    };
+    let light = app.mode.borrow().as_str() == "light";
+    let accent = app.accent.borrow().clone();
+    let app_weak = Rc::downgrade(app);
+    shape_editor::open_shape_editor(win.upcast_ref::<gtk::Window>(), &accent, light, move |_, mask| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let next_rev = app.win_mask_rev.get().saturating_add(1).min(2_000_000_000);
+        app.win_mask_rev.set(next_rev);
+        if let Some(custom) = app.win_shape_custom.borrow().as_ref() {
+            custom.set_active(true);
+        }
+        update_window_shape_rows(&app);
+        refresh_window_mask_preview(&app, Some(&mask));
+        schedule_windows_apply(&app, true);
+    });
 }
 
 fn save_and_apply_theme(app: &SettingsApp) -> bool {
@@ -266,7 +433,7 @@ fn on_panel_apply(app: &SettingsApp) {
     let valid_custom_logo = valid_custom_logo_path(custom_logo.as_deref());
     if logo == "custom" && valid_custom_logo.is_none() {
         if let Some(label) = app.panel_status_label.borrow().as_ref() {
-            label.set_text("Выбери изображение (SVG, PNG, JPG или WebP) для логотипа");
+            label.set_text("Выберите изображение (SVG, PNG, JPG или WebP) для логотипа");
         }
         return;
     }
@@ -315,27 +482,30 @@ fn on_panel_apply(app: &SettingsApp) {
         .borrow()
         .as_ref()
         .is_some_and(gtk::Switch::is_active);
-    let mut body = format!(
-        "position={pos}\nlogo={logo}\nscale={scale}\nopacity={opacity}\ndock_opacity={dock_opacity}\n\
-         show_memory={}\nlauncher_scale={launcher_scale}\nlauncher_opacity={launcher_opacity}\n\
-         popup_mode={}\npopup_scale={popup_scale}\npopup_opacity={popup_opacity}\n",
-        if memory { "true" } else { "false" },
-        if individual_mode { "individual" } else { "global" }
-    );
-    if let Some(path) = valid_custom_logo {
-        body.push_str(&format!("logo_file={}\n", path.to_string_lossy()));
-    }
+    let mut cfg = plume::panel::PanelConfig::load();
+    cfg.position = pos.to_owned();
+    cfg.logo = logo.to_owned();
+    cfg.logo_file = valid_custom_logo;
+    cfg.scale = scale as i64;
+    cfg.opacity = opacity as i64;
+    cfg.dock_opacity = dock_opacity as i64;
+    cfg.set_module_present("memory", memory);
+    cfg.launcher_scale = launcher_scale as i64;
+    cfg.launcher_opacity = launcher_opacity as i64;
+    cfg.popup_mode = if individual_mode { "individual" } else { "global" }.to_owned();
+    cfg.popup_scale = popup_scale as i64;
+    cfg.popup_opacity = popup_opacity as i64;
     let scales = app.popup_scales.borrow();
     let opacities = app.popup_opacities.borrow();
-    for (i, id) in POPUP_IDS.iter().enumerate() {
+    for i in 0..POPUP_IDS.len() {
         if let Some(s) = scales[i].as_ref() {
-            body.push_str(&format!("{id}_scale={}\n", s.value().round() as i32));
+            cfg.popup_scales[i] = s.value().round() as i64;
         }
         if let Some(s) = opacities[i].as_ref() {
-            body.push_str(&format!("{id}_opacity={}\n", s.value().round() as i32));
+            cfg.popup_opacities[i] = s.value().round() as i64;
         }
     }
-    let saved = super::model::write_private_file(&config_dir().join("panel.ini"), &body).is_ok();
+    let saved = cfg.save().is_ok();
     if !saved {
         if let Some(label) = app.panel_status_label.borrow().as_ref() {
             label.set_text("Не удалось сохранить изменения");
@@ -807,11 +977,230 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     icon_sig.replace(Some(id));
     setting_row(&style, "Значки на рабочем столе", &icons);
     container.append(&style);
+
+    let win_card = gtk::Box::new(Orientation::Vertical, 10);
+    win_card.add_css_class("ps-card");
+    win_card.append(&make_field_header(
+        "Окна",
+        Some("Прозрачность активного и фоновых окон, а также форма их границ"),
+    ));
+    let win_ini = fs::read_to_string(config_dir().join("windows.ini")).unwrap_or_default();
+    let win_get = |key: &str| -> Option<String> {
+        win_ini
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let win_num = |key: &str, fallback: f64, low: f64, high: f64| -> f64 {
+        win_get(key)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(fallback)
+            .clamp(low, high)
+    };
+    let initial_shape = normalize_window_shape(win_get("shape").as_deref());
+    let initial_rev = win_num("shape_mask_rev", 0.0, 0.0, 2_000_000_000.0).round() as i64;
+    app.win_mask_rev.set(initial_rev);
+
+    let win_active_opacity = gtk::Scale::with_range(Orientation::Horizontal, 20.0, 100.0, 1.0);
+    win_active_opacity.set_size_request(208, -1);
+    win_active_opacity.set_value(win_num("active_opacity", 100.0, 20.0, 100.0));
+    format_units_scale(&win_active_opacity, "%");
+    setting_row(&win_card, "Активное окно", &win_active_opacity);
+
+    let win_inactive_opacity = gtk::Scale::with_range(Orientation::Horizontal, 20.0, 100.0, 1.0);
+    win_inactive_opacity.set_size_request(208, -1);
+    win_inactive_opacity.set_value(win_num("inactive_opacity", 100.0, 20.0, 100.0));
+    format_units_scale(&win_inactive_opacity, "%");
+    setting_row(&win_card, "Неактивные окна", &win_inactive_opacity);
+
+    win_card.append(&gtk::Separator::new(Orientation::Horizontal));
+
+    let shape_modes = gtk::Box::new(Orientation::Horizontal, 2);
+    shape_modes.add_css_class("ps-modes");
+    let win_shape_sharp = gtk::ToggleButton::with_label("Острые");
+    let win_shape_rounded = gtk::ToggleButton::with_label("Скруглённые");
+    let win_shape_custom = gtk::ToggleButton::with_label("Своя форма");
+    win_shape_rounded.set_group(Some(&win_shape_sharp));
+    win_shape_custom.set_group(Some(&win_shape_sharp));
+    match initial_shape {
+        "sharp" => win_shape_sharp.set_active(true),
+        "custom" => win_shape_custom.set_active(true),
+        _ => win_shape_rounded.set_active(true),
+    }
+    shape_modes.append(&win_shape_sharp);
+    shape_modes.append(&win_shape_rounded);
+    shape_modes.append(&win_shape_custom);
+    setting_row(&win_card, "Форма окон", &shape_modes);
+
+    let win_radius_scale = gtk::Scale::with_range(Orientation::Horizontal, 2.0, 48.0, 1.0);
+    win_radius_scale.set_size_request(208, -1);
+    win_radius_scale.set_value(win_num("corner_radius", 12.0, 2.0, 48.0));
+    format_units_scale(&win_radius_scale, " px");
+    let win_radius_row = setting_row(&win_card, "Радиус скругления", &win_radius_scale);
+
+    let win_mask_preview = gtk::Picture::new();
+    win_mask_preview.set_size_request(56, 56);
+    win_mask_preview.set_content_fit(gtk::ContentFit::Contain);
+    let edit_shape_btn = gtk::Button::with_label("Редактировать форму…");
+    edit_shape_btn.add_css_class("ps-btn");
+    let custom_controls = gtk::Box::new(Orientation::Horizontal, 10);
+    custom_controls.set_valign(Align::Center);
+    custom_controls.append(&win_mask_preview);
+    custom_controls.append(&edit_shape_btn);
+    let win_custom_row = setting_row(&win_card, "Нарисованная маска", &custom_controls);
+
+    let win_footer = gtk::Box::new(Orientation::Horizontal, 8);
+    let win_status_label = plume::label("Изменения применяются сразу", "ps-muted");
+    win_status_label.set_xalign(0.0);
+    win_status_label.set_wrap(true);
+    win_status_label.set_hexpand(true);
+    let win_reset_btn = gtk::Button::with_label("Сбросить окна");
+    win_reset_btn.add_css_class("ps-btn");
+    win_reset_btn.set_valign(Align::Center);
+    win_footer.append(&win_status_label);
+    win_footer.append(&win_reset_btn);
+    win_card.append(&win_footer);
+    container.append(&win_card);
+
+    app.win_active_opacity.replace(Some(win_active_opacity.clone()));
+    app.win_inactive_opacity.replace(Some(win_inactive_opacity.clone()));
+    app.win_shape_sharp.replace(Some(win_shape_sharp.clone()));
+    app.win_shape_rounded.replace(Some(win_shape_rounded.clone()));
+    app.win_shape_custom.replace(Some(win_shape_custom.clone()));
+    app.win_radius_row.replace(Some(win_radius_row));
+    app.win_radius_scale.replace(Some(win_radius_scale.clone()));
+    app.win_custom_row.replace(Some(win_custom_row));
+    app.win_mask_preview.replace(Some(win_mask_preview));
+    app.win_status_label.replace(Some(win_status_label));
+    update_window_shape_rows(app);
+    refresh_window_mask_preview(app, None);
+
+    win_active_opacity.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| schedule_windows_apply(&app, false)
+    ));
+    win_inactive_opacity.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| schedule_windows_apply(&app, false)
+    ));
+    win_radius_scale.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| schedule_windows_apply(&app, false)
+    ));
+    for btn in [&win_shape_sharp, &win_shape_rounded] {
+        btn.connect_toggled(glib::clone!(
+            #[weak]
+            app,
+            move |b| {
+                if b.is_active() {
+                    update_window_shape_rows(&app);
+                    schedule_windows_apply(&app, true);
+                }
+            }
+        ));
+    }
+    win_shape_custom.connect_toggled(glib::clone!(
+        #[weak]
+        app,
+        move |b| {
+            if !b.is_active() || app.win_loading.get() {
+                return;
+            }
+            update_window_shape_rows(&app);
+            let has_mask = valid_shape_mask_path(Some(
+                shape_editor::default_mask_path().to_string_lossy().as_ref(),
+            ))
+            .is_some();
+            if has_mask {
+                schedule_windows_apply(&app, true);
+            } else {
+                if let Some(lbl) = app.win_status_label.borrow().as_ref() {
+                    lbl.set_text("Нарисуйте и сохраните форму окна");
+                }
+                open_custom_shape_dialog(&app);
+            }
+        }
+    ));
+    edit_shape_btn.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| open_custom_shape_dialog(&app)
+    ));
+    win_reset_btn.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            app.win_loading.set(true);
+            if let Some(s) = app.win_active_opacity.borrow().as_ref() {
+                s.set_value(100.0);
+            }
+            if let Some(s) = app.win_inactive_opacity.borrow().as_ref() {
+                s.set_value(100.0);
+            }
+            if let Some(s) = app.win_radius_scale.borrow().as_ref() {
+                s.set_value(12.0);
+            }
+            if let Some(b) = app.win_shape_rounded.borrow().as_ref() {
+                b.set_active(true);
+            }
+            app.win_loading.set(false);
+            update_window_shape_rows(&app);
+            schedule_windows_apply(&app, true);
+        }
+    ));
+
     apply_window_css(app);
 
     let panel = gtk::Box::new(Orientation::Vertical, 8);
     panel.add_css_class("ps-card");
-    panel.append(&plume::label("Панель и док", "ps-card-title"));
+    let panel_head = gtk::Box::new(Orientation::Horizontal, 8);
+    let panel_head_text = make_field_header(
+        "Панель и док",
+        Some("Пресеты, модули, шрифты, цвета, форма и свой CSS"),
+    );
+    panel_head_text.set_hexpand(true);
+    panel_head.append(&panel_head_text);
+    let open_customizer = gtk::Button::with_label("Конструктор панели…");
+    open_customizer.add_css_class("ps-btn-primary");
+    open_customizer.set_valign(Align::Center);
+    open_customizer.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            let app_cb = app.clone();
+            super::panel_editor::open_panel_editor(&app, move |saved| {
+                const POS: &[&str] = &["top", "bottom", "left", "right"];
+                if let (Some(dd), Some(idx)) = (
+                    app_cb.panel_position.borrow().as_ref(),
+                    POS.iter().position(|p| *p == saved.position),
+                ) {
+                    dd.set_selected(idx as u32);
+                }
+                if let Some(sc) = app_cb.panel_scale.borrow().as_ref() {
+                    sc.set_value(saved.scale as f64);
+                }
+                if let Some(sc) = app_cb.panel_opacity.borrow().as_ref() {
+                    sc.set_value(saved.opacity as f64);
+                }
+                if let Some(sw) = app_cb.panel_memory.borrow().as_ref() {
+                    sw.set_active(saved.contains_module("memory"));
+                }
+                if let Some(lbl) = app_cb.panel_status_label.borrow().as_ref() {
+                    lbl.set_text("Настройки конструктора панели применены");
+                }
+                if let Some(btn) = app_cb.apply_panel.borrow().as_ref() {
+                    btn.set_sensitive(false);
+                }
+            });
+        }
+    ));
+    panel_head.append(&open_customizer);
+    panel.append(&panel_head);
     let panel_position = gtk::DropDown::from_strings(&["Сверху", "Снизу", "Слева", "Справа"]);
     panel_position.set_selected(plume::panel_edge() as u32);
     panel_position.connect_selected_notify(glib::clone!(

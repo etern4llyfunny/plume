@@ -218,7 +218,7 @@ fn on_system_check_updates(app: &Rc<SettingsApp>, button: &gtk::Button) {
         Ok(proc) => proc,
         Err(_) => {
             if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
-                lbl.set_text("Установи пакет pacman-contrib для проверки обновлений");
+                lbl.set_text("Установите пакет pacman-contrib для проверки обновлений");
             }
             return;
         }
@@ -298,7 +298,7 @@ fn on_system_check_updates(app: &Rc<SettingsApp>, button: &gtk::Button) {
             lbl.set_text("Проверка отменена");
         } else if app.system_updates_timed_out.get() {
             lbl.set_text(
-                "Проверка заняла больше 30 секунд. Проверь подключение к сети и зеркала pacman.",
+                "Проверка заняла больше 30 секунд. Проверьте подключение к сети и зеркала pacman.",
             );
         } else if exit_status == 2 {
             lbl.set_text("Обновлений нет");
@@ -377,7 +377,7 @@ fn on_system_install(app: &Rc<SettingsApp>, button: &gtk::Button) {
     }
     if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
         lbl.set_text(
-            "Подтверди обновление в терминале. Отмена проверки доступна до начала установки.",
+            "Подтвердите обновление в терминале. Отмена проверки доступна до начала установки.",
         );
     }
     let app_weak = Rc::downgrade(app);
@@ -407,7 +407,7 @@ fn on_system_install(app: &Rc<SettingsApp>, button: &gtk::Button) {
             r.set_reveal_child(false);
         }
         if let Some(lbl) = app.system_updates_label.borrow().as_ref() {
-            lbl.set_text("Окно обновления закрыто. Проверь обновления ещё раз.");
+            lbl.set_text("Окно обновления закрыто. Проверьте обновления ещё раз.");
         }
     });
 }

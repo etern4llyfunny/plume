@@ -446,7 +446,7 @@ fn open_add_installed_app_dialog(app: &Rc<SettingsApp>) {
     outer.set_margin_bottom(20);
     outer.set_margin_start(20);
     outer.set_margin_end(20);
-    let hint = plume::label("Выбери приложение для запуска при входе в Plume", "ps-muted");
+    let hint = plume::label("Выберите приложение для запуска при входе в Plume", "ps-muted");
     hint.set_wrap(true);
     let dropdown = gtk::DropDown::new(Some(names), None::<gtk::Expression>);
     dropdown.set_enable_search(true);
@@ -703,7 +703,7 @@ pub fn build_search_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let (scroll, container) = settings_page();
     container.append(&make_page_header(
         "Поиск приложений",
-        "Нажми Super + D и введи название приложения",
+        "Нажмите Super + D и введите название приложения",
     ));
     let sources = gtk::Box::new(Orientation::Vertical, 16);
     sources.add_css_class("ps-card");

@@ -10,6 +10,7 @@ pub mod layer_shell;
 mod mixer;
 mod network;
 mod notifications;
+pub mod panel;
 mod popup;
 pub mod runtime;
 pub mod sound;

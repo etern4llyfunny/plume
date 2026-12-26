@@ -901,17 +901,17 @@ impl Form {
         } {
             self.pages.set_visible_child_name("startup");
             self.shell.grab_focus();
-            Some("Укажи полный путь к исполняемому файлу оболочки.".to_owned())
+            Some("Укажите полный путь к исполняемому файлу оболочки.".to_owned())
         } else if !prefs.directory.is_empty() && {
             let p = Path::new(&prefs.directory);
             !p.is_absolute() || !p.is_dir()
         } {
             self.pages.set_visible_child_name("startup");
             self.directory.grab_focus();
-            Some("Укажи полный путь к существующей папке.".to_owned())
+            Some("Укажите полный путь к существующей папке.".to_owned())
         } else if prefs.background == prefs.foreground {
             self.pages.set_visible_child_name("appearance");
-            Some("Выбери разные цвета для текста и фона.".to_owned())
+            Some("Выберите разные цвета для текста и фона.".to_owned())
         } else if let Err(err) = save_prefs(&prefs) {
             Some(err.message().to_owned())
         } else {
@@ -1082,7 +1082,7 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
         gtk::Switch::new(),
     );
     let hint = label(
-        "Укажи полный путь, например /bin/bash. Оставь поля пустыми, \
+        "Укажите полный путь, например /bin/bash. Оставьте поля пустыми, \
          чтобы использовать системную оболочку и домашнюю папку. Изменения действуют для новых сеансов.",
         "plume-muted",
     );

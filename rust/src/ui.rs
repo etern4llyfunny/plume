@@ -492,6 +492,24 @@ fn refresh_accessibility(provider: &gtk::CssProvider) {
     }
 }
 
+fn refresh_window_shape(provider: &gtk::CssProvider) {
+    let shape = pref_str("windows.ini", "shape", "rounded");
+    let radius = pref_str("windows.ini", "corner_radius", "12")
+        .parse::<i32>()
+        .ok()
+        .filter(|&v| (0..=48).contains(&v))
+        .unwrap_or(12);
+    let css = if shape == "rounded" && radius > 0 {
+        format!(
+            "window.plume-app, window.pf-dialog, window.dialog {{ border-radius: {radius}px; }}\n\
+             window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen {{ border-radius: 0; }}"
+        )
+    } else {
+        "window.plume-app, window.pf-dialog, window.dialog { border-radius: 0; }".to_owned()
+    };
+    provider.load_from_string(&css);
+}
+
 pub fn install_style(app: &gtk::Application) {
     assert!(gtk::is_initialized_main_thread());
     // SAFETY: private key only set by this function with a bool marker.
@@ -528,7 +546,18 @@ pub fn install_style(app: &gtk::Application) {
     desktop::watch(app, "typography.ini", move || {
         refresh_accessibility(&type_b);
     });
-    unsafe { app.set_data("plume-providers", (colors, type_css)) };
+    let shape_css = gtk::CssProvider::new();
+    refresh_window_shape(&shape_css);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &shape_css,
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 4,
+    );
+    let shape_watch = shape_css.clone();
+    desktop::watch(app, "windows.ini", move || {
+        refresh_window_shape(&shape_watch);
+    });
+    unsafe { app.set_data("plume-providers", (colors, type_css, shape_css)) };
     stylesheet_str("shell.css");
 }
 
