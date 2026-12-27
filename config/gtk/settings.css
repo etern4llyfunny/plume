@@ -70,6 +70,7 @@ headerbar menubutton > button:hover { background: @plume_hover; }
 .ps-page button.ps-default-app:hover { background: @plume_control; }
 .ps-page button.ps-default-app:active { background: @plume_selection; }
 .ps-default-app image { color: @plume_muted; }
+.ps-version { font-feature-settings: "tnum"; }
 .ps-shortcut { min-height: 32px; }
 .ps-keycap {
   min-height: 22px;

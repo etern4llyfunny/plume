@@ -10,12 +10,18 @@ use std::{
 };
 
 fn single_line_preview(text: &str) -> String {
-    text.chars()
+    // The original data remains intact for search and copying.
+    let mut chars = text.chars();
+    let mut preview: String = chars.by_ref().take(256)
         .map(|ch| match ch {
             '\n' | '\r' | '\t' => ' ',
             other => other,
         })
-        .collect()
+        .collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
 }
 
 fn matches_query(item: &ClipItem, folded_query: Option<&str>) -> bool {
@@ -99,7 +105,7 @@ impl ClipState {
         self.clear.set_label("Очистить");
         self.clear.remove_css_class("destructive");
         let items = self.items.borrow();
-        self.clear.set_sensitive(!items.is_empty());
+        self.clear.set_visible(!items.is_empty());
         let enabled = history::enabled();
         self.set_status(if enabled {
             ""
@@ -117,25 +123,33 @@ impl ClipState {
             let button = gtk::Button::new();
             button.add_css_class("clip-item");
             button.set_hexpand(true);
+            let row = gtk::Box::new(Orientation::Horizontal, 12);
             if item.is_image {
-                let row = gtk::Box::new(Orientation::Horizontal, 8);
-                let image = match plume::thumbnail_texture(&item.data, 84) {
+                let image = match plume::thumbnail_texture(&item.data, 64) {
                     Some(texture) => gtk::Image::from_paintable(Some(&texture)),
                     None => gtk::Image::from_icon_name("image-x-generic-symbolic"),
                 };
-                image.set_pixel_size(40);
+                image.set_pixel_size(32);
                 let label = gtk::Label::new(Some("Изображение PNG"));
                 label.set_xalign(0.0);
                 row.append(&image);
                 row.append(&label);
-                button.set_child(Some(&row));
             } else {
+                let icon = gtk::Image::from_icon_name("text-x-generic-symbolic");
+                icon.set_pixel_size(16);
+                icon.set_size_request(32, -1);
+                icon.add_css_class("clip-text-icon");
+                row.append(&icon);
                 let label = gtk::Label::new(Some(&single_line_preview(&item.data)));
                 label.set_xalign(0.0);
                 label.set_ellipsize(pango::EllipsizeMode::End);
-                label.set_max_width_chars(35);
-                button.set_child(Some(&label));
+                label.set_wrap(true);
+                label.set_wrap_mode(pango::WrapMode::WordChar);
+                label.set_lines(2);
+                label.set_max_width_chars(32);
+                row.append(&label);
             }
+            button.set_child(Some(&row));
 
             let state = Rc::downgrade(self);
             let item_for_copy = item.clone();
@@ -155,6 +169,7 @@ impl ClipState {
                     state.remove_items(Some(&item_for_remove));
                 }
             });
+            forget.set_valign(gtk::Align::Center);
             line.append(&forget);
             self.list.append(&line);
             if shown == 0 {
@@ -166,14 +181,15 @@ impl ClipState {
             let empty = gtk::Label::new(Some(if folded.is_some() {
                 "Ничего не найдено"
             } else if enabled {
-                "Скопированный текст и изображения появятся здесь"
+                "Здесь появятся скопированные тексты и изображения"
             } else {
                 "История пуста"
             }));
             empty.set_wrap(true);
             empty.set_justify(gtk::Justification::Center);
             empty.set_max_width_chars(34);
-            empty.set_margin_top(44);
+            empty.set_vexpand(true);
+            empty.set_valign(gtk::Align::Center);
             empty.add_css_class("clip-muted");
             self.list.append(&empty);
         }
@@ -312,6 +328,15 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_limits_long_text_without_breaking_utf8_or_search() {
+        let data = "я".repeat(256);
+        assert_eq!(single_line_preview(&data), data);
+        let item = ClipItem { is_image: false, data: format!("{data} Конец") };
+        assert_eq!(single_line_preview(&item.data), format!("{data}…"));
+        assert!(matches_query(&item, Some("конец")));
+    }
 
     #[test]
     fn preview_flattens_whitespace_controls() {

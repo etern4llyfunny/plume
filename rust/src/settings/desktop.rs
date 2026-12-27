@@ -5,7 +5,7 @@ use super::{
         parse_workspace_index, safe_desktop_filename, write_private_file,
     },
     widgets::{
-        clear_box, launch_tool, make_field_header, make_page_header, make_section_title,
+        clear_box, launch_tool, make_field_header, make_section_title,
         run_command_background, run_command_capture, run_command_success, set_choice, setting_row,
         setting_with_hint, settings_page, shortcut_label, show_error,
     },
@@ -153,11 +153,24 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     scroll
 }
 
+fn shortcut_header(title: &str, hint: &str, keys: &str) -> gtk::Box {
+    let header = gtk::Box::new(Orientation::Vertical, 4);
+    header.append(&make_section_title(title));
+    let row = gtk::Box::new(Orientation::Horizontal, 8);
+    let label = plume::label(hint, "ps-muted");
+    label.set_wrap(true);
+    row.append(&label);
+    row.append(&shortcut_label(keys));
+    header.append(&row);
+    header
+}
+
 pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let (scroll, container) = settings_page();
-    container.append(&make_page_header(
+    container.append(&shortcut_header(
         "Уведомления",
-        "Календарь и история уведомлений — Super + N",
+        "Календарь и история уведомлений",
+        "Super + N",
     ));
 
     let dnd_card = gtk::Box::new(Orientation::Horizontal, 12);
@@ -181,7 +194,7 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let test = gtk::Button::with_label("Тестовое уведомление");
     test.add_css_class("ps-btn-primary");
     test.connect_clicked(|_| {
-        let _ = run_command_background(&["notify-send", "Plume", "Тестовое уведомление работает"]);
+        let _ = run_command_background(&["notify-send", "Plume", "Тестовое уведомление"]);
     });
     let dismiss = gtk::Button::with_label("Закрыть все");
     dismiss.add_css_class("ps-btn");
@@ -701,9 +714,10 @@ fn save_search_prefs(app: &SettingsApp) {
 
 pub fn build_search_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let (scroll, container) = settings_page();
-    container.append(&make_page_header(
+    container.append(&shortcut_header(
         "Поиск приложений",
-        "Нажмите Super + D и введите название приложения",
+        "Открыть меню для поиска по названию",
+        "Super + D",
     ));
     let sources = gtk::Box::new(Orientation::Vertical, 16);
     sources.add_css_class("ps-card");
@@ -1085,7 +1099,7 @@ pub fn build_privacy_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let clip_sw = gtk::Switch::new();
     card.append(&setting_with_hint(
         "История буфера обмена",
-        "Сохранять до 30 текстов и изображений локально. Super + V открывает историю и позволяет удалить записи. Отключение останавливает запись и сохраняет прежние элементы.",
+        "На устройстве хранится до 30 записей с текстом и изображениями. Отключение не удаляет историю. Просмотр и удаление записей — Super + V.",
         &clip_sw,
     ));
     card.append(&gtk::Separator::new(Orientation::Horizontal));

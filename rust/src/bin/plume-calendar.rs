@@ -7,7 +7,7 @@ use std::{cell::Cell, ffi::OsStr};
 const TWO_COLUMN_WIDTH: i32 = 800;
 
 fn clock_text(now: &glib::DateTime) -> Result<(glib::GString, glib::GString), glib::BoolError> {
-    Ok((now.format("%H:%M")?, now.format("%A, %e %B")?))
+    Ok((now.format("%H:%M")?, now.format("%A, %-d %B")?))
 }
 
 fn clock() -> gtk::Box {
@@ -70,11 +70,7 @@ fn notification_controls(window: &gtk::ApplicationWindow) -> gtk::Box {
     controls.append(&text);
     controls.append(&plume::quiet_switch(&status));
 
-    let settings = gtk::Button::from_icon_name("preferences-system-symbolic");
-    let description = "Параметры уведомлений";
-    settings.add_css_class("plume-icon");
-    settings.set_tooltip_text(Some(description));
-    settings.update_property(&[gtk::accessible::Property::Label(description)]);
+    let settings = plume::icon_button(c"preferences-system-symbolic", c"Настройки уведомлений");
     settings.connect_clicked(glib::clone!(
         #[weak]
         window,
@@ -150,8 +146,7 @@ mod tests {
         assert_eq!(last_minute, "23:59");
         assert_eq!(first_minute, "00:00");
         assert_ne!(last_day, first_day);
-        // GLib can pad single-digit days with a Unicode figure space.
         assert!(last_day.split_whitespace().any(|word| word == "31"));
-        assert!(first_day.split_whitespace().any(|word| word == "1"));
+        assert!(first_day.contains(", 1 "));
     }
 }

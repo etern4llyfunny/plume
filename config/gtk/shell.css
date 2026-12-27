@@ -311,8 +311,23 @@ button.ps-btn-primary:disabled, button.pt-primary:disabled, .plume-surface butto
 }
 .osd-bar progress { background: @plume_accent; }
 .shot-card { min-width: 312px; }
+.shot-card separator { margin: 4px 8px; }
+.shot-card .plume-muted { font-feature-settings: "tnum"; }
+.shot-card .shot-area .plume-muted {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: @plume_control;
+  color: @plume_secondary;
+  border: 1px solid @plume_line;
+}
 .clip-card { min-width: 392px; }
-.clip-card button.clip-item { padding: 8px 12px; }
+.clip-card button.clip-item {
+  min-height: 36px;
+  padding: 8px 12px;
+  background: @plume_card;
+}
+.clip-card button.clip-item:hover { background: @plume_hover; }
+.clip-card .clip-text-icon { color: @plume_muted; }
 .clip-card .clip-entry image { margin-right: 8px; color: @plume_muted; }
 popover.plume-dmenu > contents, popover.dock-menu > contents {
   min-width: 224px;
@@ -332,7 +347,8 @@ popover.plume-dmenu > contents, popover.dock-menu > contents {
   font-size: 0.93em;
   padding: 0 8px;
 }
-.launcher { min-width: 26em; }
+.launcher { min-width: 26em; transition: opacity 120ms ease-out; }
+.launcher.drop-active { opacity: 0.55; }
 .launcher entry { min-height: 30px; padding: 4px 8px; }
 .launcher entry image { color: @plume_muted; margin-right: 8px; }
 .launcher button.favorite {

@@ -978,12 +978,9 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     setting_row(&style, "Значки на рабочем столе", &icons);
     container.append(&style);
 
-    let win_card = gtk::Box::new(Orientation::Vertical, 10);
+    let win_card = gtk::Box::new(Orientation::Vertical, 8);
     win_card.add_css_class("ps-card");
-    win_card.append(&make_field_header(
-        "Окна",
-        Some("Прозрачность активного и фоновых окон, а также форма их границ"),
-    ));
+    win_card.append(&make_field_header("Окна", None));
     let win_ini = fs::read_to_string(config_dir().join("windows.ini")).unwrap_or_default();
     let win_get = |key: &str| -> Option<String> {
         win_ini
@@ -1007,20 +1004,20 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     win_active_opacity.set_size_request(208, -1);
     win_active_opacity.set_value(win_num("active_opacity", 100.0, 20.0, 100.0));
     format_units_scale(&win_active_opacity, "%");
-    setting_row(&win_card, "Активное окно", &win_active_opacity);
+    setting_row(&win_card, "Непрозрачность активного окна", &win_active_opacity);
 
     let win_inactive_opacity = gtk::Scale::with_range(Orientation::Horizontal, 20.0, 100.0, 1.0);
     win_inactive_opacity.set_size_request(208, -1);
     win_inactive_opacity.set_value(win_num("inactive_opacity", 100.0, 20.0, 100.0));
     format_units_scale(&win_inactive_opacity, "%");
-    setting_row(&win_card, "Неактивные окна", &win_inactive_opacity);
+    setting_row(&win_card, "Непрозрачность фоновых окон", &win_inactive_opacity);
 
     win_card.append(&gtk::Separator::new(Orientation::Horizontal));
 
     let shape_modes = gtk::Box::new(Orientation::Horizontal, 2);
     shape_modes.add_css_class("ps-modes");
-    let win_shape_sharp = gtk::ToggleButton::with_label("Острые");
-    let win_shape_rounded = gtk::ToggleButton::with_label("Скруглённые");
+    let win_shape_sharp = gtk::ToggleButton::with_label("Прямые углы");
+    let win_shape_rounded = gtk::ToggleButton::with_label("Скругление");
     let win_shape_custom = gtk::ToggleButton::with_label("Своя форма");
     win_shape_rounded.set_group(Some(&win_shape_sharp));
     win_shape_custom.set_group(Some(&win_shape_sharp));
@@ -1045,18 +1042,18 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     win_mask_preview.set_content_fit(gtk::ContentFit::Contain);
     let edit_shape_btn = gtk::Button::with_label("Редактировать форму…");
     edit_shape_btn.add_css_class("ps-btn");
-    let custom_controls = gtk::Box::new(Orientation::Horizontal, 10);
+    let custom_controls = gtk::Box::new(Orientation::Horizontal, 8);
     custom_controls.set_valign(Align::Center);
     custom_controls.append(&win_mask_preview);
     custom_controls.append(&edit_shape_btn);
-    let win_custom_row = setting_row(&win_card, "Нарисованная маска", &custom_controls);
+    let win_custom_row = setting_row(&win_card, "Контур окна", &custom_controls);
 
     let win_footer = gtk::Box::new(Orientation::Horizontal, 8);
     let win_status_label = plume::label("Изменения применяются сразу", "ps-muted");
     win_status_label.set_xalign(0.0);
     win_status_label.set_wrap(true);
     win_status_label.set_hexpand(true);
-    let win_reset_btn = gtk::Button::with_label("Сбросить окна");
+    let win_reset_btn = gtk::Button::with_label("Сбросить настройки окон");
     win_reset_btn.add_css_class("ps-btn");
     win_reset_btn.set_valign(Align::Center);
     win_footer.append(&win_status_label);
@@ -1159,14 +1156,11 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let panel = gtk::Box::new(Orientation::Vertical, 8);
     panel.add_css_class("ps-card");
     let panel_head = gtk::Box::new(Orientation::Horizontal, 8);
-    let panel_head_text = make_field_header(
-        "Панель и док",
-        Some("Пресеты, модули, шрифты, цвета, форма и свой CSS"),
-    );
+    let panel_head_text = make_field_header("Панель и док", None);
     panel_head_text.set_hexpand(true);
     panel_head.append(&panel_head_text);
     let open_customizer = gtk::Button::with_label("Конструктор панели…");
-    open_customizer.add_css_class("ps-btn-primary");
+    open_customizer.add_css_class("ps-btn");
     open_customizer.set_valign(Align::Center);
     open_customizer.connect_clicked(glib::clone!(
         #[weak]
@@ -1191,7 +1185,7 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                     sw.set_active(saved.contains_module("memory"));
                 }
                 if let Some(lbl) = app_cb.panel_status_label.borrow().as_ref() {
-                    lbl.set_text("Настройки конструктора панели применены");
+                    lbl.set_text("Настройки панели сохранены");
                 }
                 if let Some(btn) = app_cb.apply_panel.borrow().as_ref() {
                     btn.set_sensitive(false);
@@ -1309,8 +1303,8 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
 
     panel.append(&gtk::Separator::new(Orientation::Horizontal));
     panel.append(&plume::label("Меню приложений", "ps-card-title"));
-    let launcher_scale = panel_slider(app, &panel, "Масштаб меню приложений", "launcher_scale", 75.0, 150.0);
-    let launcher_opacity = panel_slider(app, &panel, "Непрозрачность меню приложений", "launcher_opacity", 20.0, 100.0);
+    let launcher_scale = panel_slider(app, &panel, "Масштаб", "launcher_scale", 75.0, 150.0);
+    let launcher_opacity = panel_slider(app, &panel, "Непрозрачность", "launcher_opacity", 20.0, 100.0);
 
     panel.append(&gtk::Separator::new(Orientation::Horizontal));
     panel.append(&plume::label("Быстрые настройки", "ps-card-title"));

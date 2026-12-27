@@ -49,6 +49,15 @@ pub const CLOCK_STYLE_LABELS: &[&str] = &[
 pub const SEPARATOR_STYLES: &[&str] = &["none", "pipe", "dot", "slash"];
 pub const SEPARATOR_STYLE_LABELS: &[&str] = &["Нет", "Черта |", "Точка ·", "Слэш /"];
 
+pub const TASKBAR_STYLES: &[&str] = &["icons", "titles", "both"];
+pub const TASKBAR_MODES: &[&str] = &["off", "icons", "titles", "both"];
+pub const TASKBAR_MODE_LABELS: &[&str] = &[
+    "Выключено",
+    "Только иконки",
+    "Только названия",
+    "Иконки и названия",
+];
+
 pub const FONT_WEIGHTS: &[i64] = &[0, 400, 500, 600, 700];
 pub const FONT_WEIGHT_LABELS: &[&str] = &[
     "По умолчанию",
@@ -168,7 +177,7 @@ pub struct PanelConfig {
     pub network_style: String,
     pub audio_style: String,
     pub battery_style: String,
-    pub taskbar_icons_only: bool,
+    pub taskbar_style: String,
     pub taskbar_max_len: i64,
     pub disk_path: String,
 
@@ -235,7 +244,7 @@ impl Default for PanelConfig {
             network_style: "icon".into(),
             audio_style: "full".into(),
             battery_style: "full".into(),
-            taskbar_icons_only: false,
+            taskbar_style: "titles".into(),
             taskbar_max_len: 22,
             disk_path: "/".into(),
 
@@ -448,7 +457,19 @@ impl PanelConfig {
         } else {
             "full".into()
         };
-        cfg.taskbar_icons_only = get("taskbar_icons_only") == Some("true");
+        let legacy_icons_only = get("taskbar_icons_only") == Some("true");
+        cfg.taskbar_style = if let Some(raw) = get("taskbar_style") {
+            if raw.trim() == "off" {
+                cfg.set_module_present("taskbar", false);
+                if legacy_icons_only { "icons" } else { "titles" }.to_owned()
+            } else {
+                sanitize_choice(Some(raw), TASKBAR_STYLES, "titles")
+            }
+        } else if legacy_icons_only {
+            "icons".into()
+        } else {
+            "titles".into()
+        };
         cfg.taskbar_max_len = sanitize_int(get("taskbar_max_len"), 22, 8, 40);
         cfg.disk_path = sanitize_disk_path(get("disk_path"));
 
@@ -474,6 +495,27 @@ impl PanelConfig {
             || self.modules_right.iter().any(|m| m == id)
     }
 
+    pub fn taskbar_mode(&self) -> &str {
+        if !self.contains_module("taskbar") {
+            "off"
+        } else {
+            match self.taskbar_style.as_str() {
+                "icons" | "titles" | "both" => &self.taskbar_style,
+                _ => "titles",
+            }
+        }
+    }
+
+    pub fn set_taskbar_mode(&mut self, mode: &str) {
+        self.custom_layout = true;
+        if mode == "off" {
+            self.set_module_present("taskbar", false);
+            return;
+        }
+        self.taskbar_style = sanitize_choice(Some(mode), TASKBAR_STYLES, "titles");
+        self.set_module_present("taskbar", true);
+    }
+
     pub fn set_module_present(&mut self, id: &str, present: bool) {
         if present {
             if !self.contains_module(id) {
@@ -485,6 +527,15 @@ impl PanelConfig {
                         .map(|i| i + 1)
                         .unwrap_or(0);
                     self.modules_right.insert(pos, "memory".into());
+                } else if id == "taskbar" {
+                    let pos = self
+                        .modules_left
+                        .iter()
+                        .position(|m| m == "workspaces")
+                        .or_else(|| self.modules_left.iter().position(|m| m == "launcher"))
+                        .map(|i| i + 1)
+                        .unwrap_or(self.modules_left.len());
+                    self.modules_left.insert(pos, "taskbar".into());
                 } else {
                     self.modules_right.push(id.into());
                 }
@@ -567,7 +618,7 @@ impl PanelConfig {
             "ws_style={}\nws_active={}\nmemory_style={}\nmemory_interval={}\n\
              memory_warn={}\nmemory_crit={}\ncpu_style={}\ncpu_interval={}\n\
              clock_style={}\nnetwork_style={}\naudio_style={}\nbattery_style={}\n\
-             taskbar_icons_only={}\ntaskbar_max_len={}\ndisk_path={}\n",
+             taskbar_style={}\ntaskbar_max_len={}\ndisk_path={}\n",
             self.ws_style,
             self.ws_active,
             self.memory_style,
@@ -580,7 +631,7 @@ impl PanelConfig {
             self.network_style,
             self.audio_style,
             self.battery_style,
-            if self.taskbar_icons_only { "true" } else { "false" },
+            self.taskbar_style,
             self.taskbar_max_len.clamp(8, 40),
             self.disk_path,
         ));
@@ -861,5 +912,34 @@ mod tests {
         assert_eq!(hostile.disk_path, "/");
         assert_eq!(hostile.radius, 28);
         assert_eq!(hostile.memory_interval, 1);
+    }
+
+    #[test]
+    fn taskbar_modes_migrate_and_roundtrip() {
+        let mut cfg = PanelConfig::default();
+        assert_eq!(cfg.taskbar_mode(), "off");
+
+        for mode in ["icons", "titles", "both"] {
+            cfg.set_taskbar_mode(mode);
+            assert_eq!(cfg.taskbar_mode(), mode);
+            assert_eq!(cfg.modules_left, vec!["launcher", "workspaces", "taskbar"]);
+            let parsed = parse_panel_ini(&cfg.to_ini());
+            assert_eq!(parsed.taskbar_mode(), mode);
+        }
+
+        cfg.set_taskbar_mode("off");
+        assert_eq!(cfg.taskbar_mode(), "off");
+        assert!(!cfg.contains_module("taskbar"));
+        let parsed_off = parse_panel_ini(&cfg.to_ini());
+        assert_eq!(parsed_off.taskbar_mode(), "off");
+
+        let legacy_icons = parse_panel_ini("modules_left=launcher,taskbar\ntaskbar_icons_only=true\n");
+        assert_eq!(legacy_icons.taskbar_mode(), "icons");
+
+        let legacy_titles = parse_panel_ini("modules_left=launcher,taskbar\ntaskbar_icons_only=false\n");
+        assert_eq!(legacy_titles.taskbar_mode(), "titles");
+
+        let explicit_off = parse_panel_ini("modules_left=launcher,taskbar\ntaskbar_style=off\n");
+        assert_eq!(explicit_off.taskbar_mode(), "off");
     }
 }

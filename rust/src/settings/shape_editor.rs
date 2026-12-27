@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const MASK_SIZE: usize = 512;
-const CANVAS_DISPLAY: i32 = 368;
+const CANVAS_DISPLAY: i32 = 336;
 const MIN_COVERAGE: f64 = 0.05;
 const MAX_UNDO: usize = 16;
 
@@ -400,7 +400,7 @@ impl EditorState {
             let mut col = row % 2;
             while x < w {
                 let c = if col % 2 == 0 { c1 } else { c2 };
-                cr.set_source_rgb(c, c, c + if self.light { 0.02 } else { 0.02 });
+                cr.set_source_rgb(c, c, c + 0.02);
                 cr.rectangle(x, y, cell, cell);
                 let _ = cr.fill();
                 x += cell;
@@ -456,13 +456,14 @@ impl EditorState {
             let _ = cr.restore();
         }
 
-        // Faint mock window border and header dots as spatial guides.
+        // Keep the title bar guide visible on both themes.
+        let ink = if self.light { 0.0 } else { 1.0 };
         let _ = cr.save();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+        cr.set_source_rgba(ink, ink, ink, 0.16);
         cr.set_line_width(1.0);
         cr.rectangle(0.5, 0.5, w - 1.0, h - 1.0);
         let _ = cr.stroke();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+        cr.set_source_rgba(ink, ink, ink, 0.48);
         cr.set_dash(&[4.0, 4.0], 0.0);
         let hdr_y = h * (56.0 / MASK_SIZE as f64);
         cr.move_to(0.0, hdr_y);
@@ -529,19 +530,26 @@ pub fn open_shape_editor(
     light: bool,
     on_saved: impl Fn(PathBuf, ShapeMask) + 'static,
 ) {
-    let dialog = plume::dialog_window(parent, "Редактор формы окна", 500, 620);
+    let dialog = plume::dialog_window(parent, "Редактор формы окна", 560, 696);
     let root = gtk::Box::new(Orientation::Vertical, 12);
     root.add_css_class("ps-page");
     root.add_css_class("narrow");
     dialog.set_child(Some(&root));
 
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+    let editor = gtk::Box::new(Orientation::Vertical, 8);
+    scroll.set_child(Some(&editor));
+    root.append(&scroll);
+
     let hint = plume::label(
-        "Нарисуйте форму окна: в режиме «Лассо» обведите контур и отпустите, либо поправьте края кистью и ластиком. Пунктир показывает границу заголовка.",
+        "Обведите окно лассо или уточните края кистью и ластиком. Пунктир показывает нижнюю границу заголовка.",
         "ps-muted",
     );
     hint.set_wrap(true);
     hint.set_xalign(0.0);
-    root.append(&hint);
+    editor.append(&hint);
 
     let tools_box = gtk::Box::new(Orientation::Horizontal, 2);
     tools_box.add_css_class("ps-modes");
@@ -555,7 +563,7 @@ pub fn open_shape_editor(
     tools_box.append(&btn_lasso);
     tools_box.append(&btn_brush);
     tools_box.append(&btn_eraser);
-    root.append(&tools_box);
+    editor.append(&tools_box);
 
     let brush_row = gtk::Box::new(Orientation::Horizontal, 12);
     brush_row.set_halign(Align::Center);
@@ -567,7 +575,7 @@ pub fn open_shape_editor(
     brush_scale.set_value_pos(gtk::PositionType::Right);
     brush_row.append(&brush_scale);
     brush_row.set_visible(false);
-    root.append(&brush_row);
+    editor.append(&brush_row);
 
     let frame = gtk::Frame::new(None);
     frame.set_halign(Align::Center);
@@ -577,13 +585,13 @@ pub fn open_shape_editor(
     area.set_content_height(CANVAS_DISPLAY);
     area.set_cursor_from_name(Some("crosshair"));
     frame.set_child(Some(&area));
-    root.append(&frame);
+    editor.append(&frame);
 
     let presets_row = gtk::FlowBox::new();
     presets_row.set_selection_mode(gtk::SelectionMode::None);
     presets_row.set_halign(Align::Center);
-    presets_row.set_column_spacing(6);
-    presets_row.set_row_spacing(6);
+    presets_row.set_column_spacing(8);
+    presets_row.set_row_spacing(8);
     presets_row.set_max_children_per_line(6);
 
     let undo_btn = gtk::Button::with_label("Отменить");
@@ -754,11 +762,11 @@ pub fn open_shape_editor(
     ));
 
     for (label, preset) in [
-        ("Прямоуг.", Preset::Rect),
-        ("Скругл.", Preset::Rounded),
+        ("Прямоугольник", Preset::Rect),
+        ("Скругление", Preset::Rounded),
         ("Капсула", Preset::Capsule),
         ("Овал", Preset::Oval),
-        ("Скошен.", Preset::Chamfer),
+        ("Скосы", Preset::Chamfer),
     ] {
         let b = gtk::Button::with_label(label);
         b.add_css_class("ps-btn");
@@ -777,14 +785,14 @@ pub fn open_shape_editor(
         ));
         presets_row.append(&b);
     }
-    root.append(&presets_row);
+    editor.append(&presets_row);
 
     let edit_actions = gtk::Box::new(Orientation::Horizontal, 8);
     edit_actions.set_halign(Align::Center);
     edit_actions.append(&undo_btn);
     edit_actions.append(&fill_btn);
     edit_actions.append(&clear_btn);
-    root.append(&edit_actions);
+    editor.append(&edit_actions);
 
     undo_btn.connect_clicked(glib::clone!(
         #[weak]
@@ -815,7 +823,8 @@ pub fn open_shape_editor(
     root.append(&error_lbl);
 
     let bottom = gtk::Box::new(Orientation::Horizontal, 8);
-    let safety = plume::label("Super + Q всегда закрывает активное окно", "ps-muted");
+    bottom.append(&super::widgets::shortcut_label("Super + Q"));
+    let safety = plume::label("Закрыть окно", "ps-muted");
     safety.set_hexpand(true);
     safety.set_xalign(0.0);
     safety.set_wrap(true);
@@ -843,7 +852,7 @@ pub fn open_shape_editor(
             if mask.coverage() < MIN_COVERAGE {
                 state
                     .error_lbl
-                    .set_text("Нарисуйте форму побольше, чтобы окно оставалось видимым.");
+                    .set_text("Увеличьте форму, чтобы окно оставалось видимым");
                 state.error_lbl.set_visible(true);
                 return;
             }

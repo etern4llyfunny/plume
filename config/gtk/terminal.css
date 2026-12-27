@@ -18,9 +18,10 @@ window.plume-terminal, .plume-terminal notebook,
 .plume-terminal headerbar menubutton > button:checked { background: @plume_hover; }
 .terminal-search searchentry.error { border-color: @plume_danger; }
 .terminal-form { padding: 16px 20px; }
+.terminal-row { min-height: 36px; }
 .terminal-form .error { color: @plume_danger; }
 .terminal-preview { padding: 12px; border-radius: 8px; }
-.terminal-options { padding: 4px 12px 4px 2px; }
+.terminal-options { padding: 4px 12px 4px 4px; }
 .terminal-form stackswitcher {
   background: @plume_control;
   border-radius: 10px;
@@ -43,6 +44,7 @@ window.plume-terminal, .plume-terminal notebook,
 }
 .terminal-form spinbutton {
   background: @plume_control;
+  font-feature-settings: "tnum";
   color: @plume_fg;
   border: none;
   border-radius: 8px;

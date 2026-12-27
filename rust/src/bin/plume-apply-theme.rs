@@ -450,6 +450,15 @@ fn system_time_locale() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn taskbar_format(cfg: &PanelConfig) -> String {
+    let max_len = cfg.taskbar_max_len.clamp(8, 40);
+    match cfg.taskbar_style.as_str() {
+        "icons" => "{icon}".to_owned(),
+        "both" => format!("{{icon}} {{title:.{max_len}}}"),
+        _ => format!("{{title:.{max_len}}}"),
+    }
+}
+
 fn expand_module(id: &str, cfg: &PanelConfig) -> Vec<Value> {
     let mut out = Vec::new();
     let push = |out: &mut Vec<Value>, s: &str| out.push(Value::Str(s.to_owned()));
@@ -786,15 +795,10 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
             ),
         ]),
     );
-    let tb_fmt = if cfg.taskbar_icons_only {
-        "{icon}".to_owned()
-    } else {
-        format!("{{title:.{}}}", cfg.taskbar_max_len.clamp(8, 40))
-    };
     config.insert(
         "wlr/taskbar",
         Value::obj(vec![
-            ("format", Value::Str(tb_fmt)),
+            ("format", Value::Str(taskbar_format(cfg))),
             ("icon-size", Value::Int((18.0 * scale_f).round().max(12.0) as i64)),
             ("on-click", Value::Str("activate".to_owned())),
             ("on-click-middle", Value::Str("close".to_owned())),
@@ -1177,4 +1181,27 @@ fn main() -> ExitCode {
         apply_theme(&rt, no_reload, panel_only, typography);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_module, taskbar_format};
+    use plume::panel::PanelConfig;
+
+    #[test]
+    fn taskbar_format_supports_icons_titles_and_both() {
+        let mut cfg = PanelConfig::default();
+        cfg.taskbar_max_len = 16;
+
+        cfg.taskbar_style = "icons".into();
+        assert_eq!(taskbar_format(&cfg), "{icon}");
+
+        cfg.taskbar_style = "titles".into();
+        assert_eq!(taskbar_format(&cfg), "{title:.16}");
+
+        cfg.taskbar_style = "both".into();
+        assert_eq!(taskbar_format(&cfg), "{icon} {title:.16}");
+
+        assert_eq!(expand_module("taskbar", &cfg).len(), 1);
+    }
 }

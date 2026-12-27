@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_millis(1500);
 
+fn decimal(value: f64) -> String {
+    format!("{value:.1}").replace('.', ",")
+}
+
 struct Monitor {
     summary: graph::Summary,
     table: table::Table,

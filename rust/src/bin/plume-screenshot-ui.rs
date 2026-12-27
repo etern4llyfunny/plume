@@ -14,7 +14,7 @@ fn launch(mode: &str) {
 }
 
 fn build_picker(app: &gtk::Application) {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("shot-card");
     let window = plume::popup(
         app,
@@ -25,32 +25,38 @@ fn build_picker(app: &gtk::Application) {
     let title = gtk::Label::new(Some("Снимок экрана"));
     title.add_css_class("shot-title");
     title.set_xalign(0.0);
+    title.set_margin_bottom(8);
     card.append(&title);
 
     let pending = Rc::new(Cell::new(None::<glib::SourceId>));
-    for (icon, label, mode, delay) in [
-        (c"video-display-symbolic", c"Весь экран", "full", HIDE_DELAY),
+    for (icon, label, hint, mode, delay) in [
+        (c"video-display-symbolic", c"Весь экран", None, "full", HIDE_DELAY),
         (
             c"edit-select-all-symbolic",
             c"Выбрать область",
+            Some(c"Shift + Print"),
             "area",
             HIDE_DELAY,
         ),
         (
             c"alarm-symbolic",
-            c"Весь экран через 3 секунды",
+            c"Весь экран",
+            Some(c"через 3 с"),
             "full",
             Duration::from_secs(3),
         ),
         (
             c"alarm-symbolic",
-            c"Весь экран через 5 секунд",
+            c"Весь экран",
+            Some(c"через 5 с"),
             "full",
             Duration::from_secs(5),
         ),
     ] {
-        let button = plume::action(icon, label);
-        button.add_css_class("shot-btn");
+        let button = plume::action_with_hint(icon, label, hint);
+        if mode == "area" {
+            button.add_css_class("shot-area");
+        }
         button.connect_clicked(glib::clone!(
             #[weak]
             window,
@@ -74,7 +80,7 @@ fn build_picker(app: &gtk::Application) {
     }
 
     let folder = plume::action(c"folder-open-symbolic", c"Открыть папку снимков");
-    folder.add_css_class("shot-btn");
+    card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     folder.connect_clicked(glib::clone!(
         #[weak]
         window,

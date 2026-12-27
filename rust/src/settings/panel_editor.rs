@@ -6,8 +6,9 @@ use plume::panel::{
     ALL_MODULES, CLOCK_STYLE_LABELS, CLOCK_STYLES, CPU_STYLE_LABELS, CPU_STYLES,
     FONT_WEIGHT_LABELS, FONT_WEIGHTS, MEMORY_STYLE_LABELS, MEMORY_STYLES, PANEL_POSITION_LABELS,
     PANEL_POSITIONS, PANEL_PRESETS, PANEL_STYLE_LABELS, PANEL_STYLES, PanelConfig,
-    SEPARATOR_STYLE_LABELS, SEPARATOR_STYLES, WS_ACTIVE_LABELS, WS_ACTIVES, WS_STYLE_LABELS,
-    WS_STYLES, apply_preset, load_custom_css, module_meta, save_custom_css, separator_glyph,
+    SEPARATOR_STYLE_LABELS, SEPARATOR_STYLES, TASKBAR_MODE_LABELS, TASKBAR_MODES,
+    WS_ACTIVE_LABELS, WS_ACTIVES, WS_STYLE_LABELS, WS_STYLES, apply_preset, load_custom_css,
+    module_meta, save_custom_css, separator_glyph,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -59,6 +60,38 @@ fn rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
     cr.close_path();
 }
 
+enum PreviewContent {
+    Icon(&'static str),
+    Text(String),
+    IconText(&'static str, String),
+}
+
+fn preview_icon(id: &str, cfg: &PanelConfig) -> Option<&'static str> {
+    match id {
+        "network" if cfg.network_style != "full" => Some("network-wireless-signal-excellent-symbolic"),
+        "audio" if cfg.audio_style == "icon" => Some("audio-volume-high-symbolic"),
+        "battery" if cfg.battery_style == "icon" => Some("battery-level-90-symbolic"),
+        "tray" => Some("view-more-horizontal-symbolic"),
+        "settings" => Some("preferences-system-symbolic"),
+        "power" => Some("system-shutdown-symbolic"),
+        _ => None,
+    }
+}
+
+fn preview_module_content(id: &str, cfg: &PanelConfig) -> PreviewContent {
+    if id == "taskbar" {
+        return match cfg.taskbar_mode() {
+            "icons" => PreviewContent::Icon("utilities-terminal-symbolic"),
+            "both" => PreviewContent::IconText("utilities-terminal-symbolic", "Терминал".to_owned()),
+            _ => PreviewContent::Text("Терминал".to_owned()),
+        };
+    }
+    if let Some(icon) = preview_icon(id, cfg) {
+        return PreviewContent::Icon(icon);
+    }
+    PreviewContent::Text(preview_module_text(id, cfg))
+}
+
 fn preview_module_text(id: &str, cfg: &PanelConfig) -> String {
     match id {
         "launcher" => {
@@ -77,13 +110,6 @@ fn preview_module_text(id: &str, cfg: &PanelConfig) -> String {
             "roman" => "I II III".to_owned(),
             _ => "1  2  3".to_owned(),
         },
-        "taskbar" => {
-            if cfg.taskbar_icons_only {
-                "A  B".to_owned()
-            } else {
-                "Терминал".to_owned()
-            }
-        }
         "clock" => match cfg.clock_style.as_str() {
             "time" => "14:32".to_owned(),
             "seconds" => "14:32:07".to_owned(),
@@ -95,7 +121,7 @@ fn preview_module_text(id: &str, cfg: &PanelConfig) -> String {
         "memory" => match cfg.memory_style.as_str() {
             "icon" => "RAM 42%".to_owned(),
             "percent" => "42%".to_owned(),
-            "gib" => "6.7/16 ГиБ".to_owned(),
+            "gib" => "6,7/16 ГиБ".to_owned(),
             "custom" if !cfg.memory_format.is_empty() => "42%".to_owned(),
             _ => "ОЗУ 42%".to_owned(),
         },
@@ -106,15 +132,12 @@ fn preview_module_text(id: &str, cfg: &PanelConfig) -> String {
         },
         "temperature" => "48°C".to_owned(),
         "disk" => "31%".to_owned(),
-        "network" => if cfg.network_style == "full" { "Wi-Fi Home" } else { "Wi-Fi" }.to_owned(),
-        "audio" => if cfg.audio_style == "icon" { "Зв." } else { "65%" }.to_owned(),
+        "network" => "Wi-Fi Home".to_owned(),
+        "audio" => "65%".to_owned(),
         "backlight" => "80%".to_owned(),
-        "battery" => if cfg.battery_style == "icon" { "BAT" } else { "92%" }.to_owned(),
+        "battery" => "92%".to_owned(),
         "kbd" => "RU".to_owned(),
-        "tray" => "••".to_owned(),
         "privacy" => "●".to_owned(),
-        "settings" => "Опц.".to_owned(),
-        "power" => "Вых.".to_owned(),
         "sep1" | "sep2" => {
             let g = separator_glyph(&cfg.separator_style);
             if g.is_empty() { "|" } else { g }.to_owned()
@@ -123,25 +146,21 @@ fn preview_module_text(id: &str, cfg: &PanelConfig) -> String {
     }
 }
 
+// Centre the middle group when possible. If all three groups cannot fit,
+// shrink the whole row uniformly so the icons keep their proportions.
+fn preview_layout(available: f64, widths: [f64; 3], gap: f64) -> (f64, f64, f64) {
+    let [left, middle, right] = widths;
+    let span = available.max(left + middle + right + 2.0 * gap);
+    let center_x = ((span - middle) * 0.5)
+        .max(left + gap)
+        .min(span - right - gap - middle);
+    (available / span, center_x, span - right)
+}
+
 fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, height: i32) {
     let w = width.max(100) as f64;
     let h = height.max(48) as f64;
     let cfg = state.cfg.borrow();
-
-    // Wallpaper-like backdrop gradient so transparency & floating margins stand out.
-    let grad = cairo::LinearGradient::new(0.0, 0.0, w, h);
-    grad.add_color_stop_rgb(0.0, 0.08, 0.17, 0.34);
-    grad.add_color_stop_rgb(0.55, 0.14, 0.34, 0.56);
-    grad.add_color_stop_rgb(1.0, 0.07, 0.12, 0.24);
-    rounded_rect_path(cr, 0.0, 0.0, w, h, 10.0);
-    let _ = cr.set_source(&grad);
-    let _ = cr.fill();
-
-    // Subtle diagonal stripe to make opacity clearly visible.
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
-    let _ = cr.rectangle(w * 0.18, 0.0, w * 0.08, h);
-    let _ = cr.rectangle(w * 0.58, 0.0, w * 0.12, h);
-    let _ = cr.fill();
 
     let bg_rgb = parse_rgb(
         if cfg.bg_color.is_empty() { &state.theme_base } else { &cfg.bg_color },
@@ -177,7 +196,7 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
     let scale_f = (cfg.scale.clamp(75, 150) as f64) / 100.0;
     let bar_h = ((34.0 + cfg.height_extra as f64 * 0.5) * scale_f).clamp(24.0, h - 12.0);
     let mx = (cfg.margin_x as f64 * 0.7).clamp(0.0, 48.0);
-    let my = (cfg.margin_y as f64 * 0.7).clamp(0.0, 18.0);
+    let my = (cfg.margin_y as f64 * 0.7).clamp(0.0, 18.0_f64.min(h - bar_h));
     let bar_x = mx;
     let bar_w = (w - mx * 2.0).max(80.0);
     let bar_y = if cfg.position == "bottom" {
@@ -214,9 +233,9 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
         &cfg.font_family
     };
     let fsize = if cfg.font_size > 0 {
-        (cfg.font_size as f64 * 0.68).clamp(8.5, 13.5)
+        (cfg.font_size as f64 * 0.8).clamp(11.0, 16.0)
     } else {
-        (9.8 * scale_f).clamp(8.5, 12.5)
+        (12.0 * scale_f).clamp(11.0, 16.0)
     };
     let weight = if cfg.font_weight >= 600 {
         cairo::FontWeight::Bold
@@ -232,23 +251,35 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
     let mod_y = bar_y + (bar_h - mod_h) * 0.5;
     let mod_rad = (cfg.module_radius as f64 * 0.8).clamp(0.0, mod_h * 0.5);
 
-    let measure_group = |ids: &[String]| -> Vec<(String, String, f64)> {
+    let icons = gtk::IconTheme::for_display(&state.preview.display());
+    let icon_size = 16.0;
+    let measure_group = |ids: &[String]| -> Vec<(String, PreviewContent, f64)> {
+        let icon_gap = 4.0;
         ids.iter()
             .map(|id| {
-                let txt = preview_module_text(id, &cfg);
-                let tw = cr.text_extents(&txt).map(|e| e.width()).unwrap_or(24.0);
-                let mw = if matches!(id.as_str(), "sep1" | "sep2") {
-                    (tw + 4.0).max(8.0)
-                } else {
-                    (tw + pad * 2.0).max(18.0)
+                let content = preview_module_content(id, &cfg);
+                let mw = match &content {
+                    PreviewContent::Icon(_) => icon_size + pad * 2.0,
+                    PreviewContent::Text(txt) => {
+                        let tw = cr.text_extents(txt).map(|e| e.width()).unwrap_or(24.0);
+                        if matches!(id.as_str(), "sep1" | "sep2") {
+                            (tw + 4.0).max(8.0)
+                        } else {
+                            (tw + pad * 2.0).max(18.0)
+                        }
+                    }
+                    PreviewContent::IconText(_, txt) => {
+                        let tw = cr.text_extents(txt).map(|e| e.width()).unwrap_or(24.0);
+                        (icon_size + icon_gap + tw + pad * 2.0).max(18.0)
+                    }
                 };
-                (id.clone(), txt, mw)
+                (id.clone(), content, mw)
             })
             .collect()
     };
 
-    let draw_group = |items: &[(String, String, f64)], mut x: f64| {
-        for (id, txt, mw) in items {
+    let draw_group = |items: &[(String, PreviewContent, f64)], mut x: f64| {
+        for (id, content, mw) in items {
             let is_sep = matches!(id.as_str(), "sep1" | "sep2");
             let is_ws = id == "workspaces";
             if !is_sep && is_islands {
@@ -262,7 +293,8 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
                 } else {
                     cr.new_path();
                 }
-            } else if is_ws {
+            }
+            if is_ws {
                 let aw = (mw / 3.0).max(12.0);
                 match cfg.ws_active.as_str() {
                     "pill" => {
@@ -295,11 +327,40 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
                 (fg_rgb.0, fg_rgb.1, fg_rgb.2, 1.0)
             };
             cr.set_source_rgba(tr, tg, tb, ta);
-            if let Ok(ext) = cr.text_extents(txt) {
-                let tx = x + (mw - ext.width()) * 0.5 - ext.x_bearing();
-                let ty = mod_y + (mod_h - ext.height()) * 0.5 - ext.y_bearing();
-                cr.move_to(tx, ty);
-                let _ = cr.show_text(txt);
+            let draw_symbolic = |name: &str, ix: f64| {
+                let icon = icons.lookup_icon(
+                    name, &[], icon_size as i32, state.preview.scale_factor(),
+                    gtk::TextDirection::None, gtk::IconLookupFlags::FORCE_SYMBOLIC,
+                );
+                let snapshot = gtk::Snapshot::new();
+                let ink = gdk::RGBA::new(tr as f32, tg as f32, tb as f32, ta as f32);
+                icon.snapshot_symbolic(&snapshot, icon_size, icon_size, &[ink]);
+                if let Some(node) = snapshot.to_node() {
+                    let _ = cr.save();
+                    cr.translate(ix.round(), (mod_y + (mod_h - icon_size) * 0.5).round());
+                    node.draw(cr);
+                    let _ = cr.restore();
+                }
+            };
+            match content {
+                PreviewContent::Icon(name) => draw_symbolic(name, x + pad),
+                PreviewContent::Text(txt) => {
+                    if let Ok(ext) = cr.text_extents(txt) {
+                        let tx = x + (mw - ext.width()) * 0.5 - ext.x_bearing();
+                        let ty = mod_y + (mod_h - ext.height()) * 0.5 - ext.y_bearing();
+                        cr.move_to(tx, ty);
+                        let _ = cr.show_text(txt);
+                    }
+                }
+                PreviewContent::IconText(name, txt) => {
+                    draw_symbolic(name, x + pad);
+                    if let Ok(ext) = cr.text_extents(txt) {
+                        let tx = x + pad + icon_size + 4.0 - ext.x_bearing();
+                        let ty = mod_y + (mod_h - ext.height()) * 0.5 - ext.y_bearing();
+                        cr.move_to(tx, ty);
+                        let _ = cr.show_text(txt);
+                    }
+                }
             }
             x += mw + gap;
         }
@@ -308,7 +369,7 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
     let left_items = measure_group(&cfg.modules_left);
     let center_items = measure_group(&cfg.modules_center);
     let right_items = measure_group(&cfg.modules_right);
-    let group_w = |items: &[(String, String, f64)]| -> f64 {
+    let group_w = |items: &[(String, PreviewContent, f64)]| -> f64 {
         if items.is_empty() {
             return 0.0;
         }
@@ -316,11 +377,15 @@ fn draw_panel_preview(state: &EditorState, cr: &cairo::Context, width: i32, heig
     };
 
     let pad_edge = if is_islands { 0.0 } else { 6.0 };
-    draw_group(&left_items, bar_x + pad_edge);
-    let cw = group_w(&center_items);
-    draw_group(&center_items, bar_x + (bar_w - cw) * 0.5);
-    let rw = group_w(&right_items);
-    draw_group(&right_items, (bar_x + bar_w - rw - pad_edge).max(bar_x));
+    let widths = [group_w(&left_items), group_w(&center_items), group_w(&right_items)];
+    let (fit, center_x, right_x) = preview_layout(bar_w - 2.0 * pad_edge, widths, gap);
+    let _ = cr.save();
+    cr.translate(bar_x + pad_edge, (bar_y + bar_h * 0.5) * (1.0 - fit));
+    cr.scale(fit, fit);
+    draw_group(&left_items, 0.0);
+    draw_group(&center_items, center_x);
+    draw_group(&right_items, right_x);
+    let _ = cr.restore();
 }
 
 fn zone_list<'a>(cfg: &'a mut PanelConfig, zone: usize) -> &'a mut Vec<String> {
@@ -337,12 +402,12 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
         container.remove(&child);
     }
 
-    let columns = gtk::Box::new(Orientation::Horizontal, 10);
+    let columns = gtk::Box::new(Orientation::Horizontal, 12);
     columns.set_homogeneous(true);
     let titles = ["Слева", "По центру", "Справа"];
 
     for zone in 0..3 {
-        let col = gtk::Box::new(Orientation::Vertical, 6);
+        let col = gtk::Box::new(Orientation::Vertical, 8);
         col.add_css_class("ps-card");
         col.append(&plume::label(titles[zone], "ps-card-title"));
 
@@ -352,8 +417,8 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
         };
         if items.is_empty() {
             let empty = plume::label("Пусто", "ps-muted");
-            empty.set_margin_top(6);
-            empty.set_margin_bottom(6);
+            empty.set_margin_top(8);
+            empty.set_margin_bottom(8);
             col.append(&empty);
         }
         for (idx, id) in items.iter().enumerate() {
@@ -365,15 +430,8 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
             row.append(&lbl);
             let btns = gtk::Box::new(Orientation::Horizontal, 4);
 
-            let mk_btn = |txt: &str, tip: &str| {
-                let b = gtk::Button::with_label(txt);
-                b.add_css_class("ps-btn");
-                b.add_css_class("ps-btn-sm");
-                b.set_tooltip_text(Some(tip));
-                b
-            };
             if zone > 0 {
-                let b = mk_btn("←", "В зону слева");
+                let b = plume::icon_button(c"go-previous-symbolic", c"Переместить влево");
                 let id_c = id.clone();
                 b.connect_clicked(glib::clone!(
                     #[strong]
@@ -392,7 +450,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                 btns.append(&b);
             }
             if idx > 0 {
-                let b = mk_btn("↑", "Выше");
+                let b = plume::icon_button(c"go-up-symbolic", c"Переместить выше");
                 b.connect_clicked(glib::clone!(
                     #[strong]
                     state,
@@ -412,7 +470,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                 btns.append(&b);
             }
             if idx + 1 < items.len() {
-                let b = mk_btn("↓", "Ниже");
+                let b = plume::icon_button(c"go-down-symbolic", c"Переместить ниже");
                 b.connect_clicked(glib::clone!(
                     #[strong]
                     state,
@@ -432,7 +490,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                 btns.append(&b);
             }
             if zone < 2 {
-                let b = mk_btn("→", "В зону справа");
+                let b = plume::icon_button(c"go-next-symbolic", c"Переместить вправо");
                 let id_c = id.clone();
                 b.connect_clicked(glib::clone!(
                     #[strong]
@@ -450,7 +508,9 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                 ));
                 btns.append(&b);
             }
-            let del = mk_btn("×", "Убрать модуль");
+            let del = plume::icon_button(c"window-close-symbolic", c"Убрать модуль");
+            del.set_hexpand(true);
+            del.set_halign(gtk::Align::End);
             let id_c = id.clone();
             del.connect_clicked(glib::clone!(
                 #[strong]
@@ -460,6 +520,11 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                         let mut cfg = state.cfg.borrow_mut();
                         cfg.custom_layout = true;
                         cfg.set_module_present(&id_c, false);
+                    }
+                    if id_c == "taskbar"
+                        && let Some(ref f) = *state.refresh_controls.borrow()
+                    {
+                        f();
                     }
                     state.preview.queue_draw();
                     rebuild_modules_ui(&state);
@@ -481,8 +546,8 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
     pool_card.append(&plume::label("Добавить модуль", "ps-card-title"));
     let flow = gtk::FlowBox::new();
     flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_row_spacing(6);
-    flow.set_column_spacing(6);
+    flow.set_row_spacing(8);
+    flow.set_column_spacing(8);
     flow.set_max_children_per_line(6);
 
     let mut any_avail = false;
@@ -491,7 +556,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
             continue;
         }
         any_avail = true;
-        let btn = gtk::Button::with_label(&format!("+ {}", meta.label));
+        let btn = gtk::Button::with_label(meta.label);
         btn.add_css_class("ps-btn");
         let id = meta.id;
         btn.connect_clicked(glib::clone!(
@@ -502,6 +567,11 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                     let mut cfg = state.cfg.borrow_mut();
                     cfg.custom_layout = true;
                     cfg.set_module_present(id, true);
+                }
+                if id == "taskbar"
+                    && let Some(ref f) = *state.refresh_controls.borrow()
+                {
+                    f();
                 }
                 state.preview.queue_draw();
                 rebuild_modules_ui(&state);
@@ -526,7 +596,7 @@ fn choice_dropdown(labels: &[&str], values: &[&str], current: &str) -> gtk::Drop
 
 fn int_scale(min: f64, max: f64, step: f64, value: i64, suffix: &'static str) -> gtk::Scale {
     let s = gtk::Scale::with_range(Orientation::Horizontal, min, max, step);
-    s.set_size_request(210, -1);
+    s.set_size_request(256, -1);
     s.set_value((value as f64).clamp(min, max));
     super::widgets::format_units_scale(&s, suffix);
     s
@@ -564,16 +634,18 @@ pub fn open_panel_editor(
     }
 
     let root = gtk::Box::new(Orientation::Vertical, 12);
-    root.set_margin_top(14);
-    root.set_margin_bottom(14);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
+    root.add_css_class("ps-page");
+    root.add_css_class("narrow");
     dialog.set_child(Some(&root));
 
     let preview = gtk::DrawingArea::new();
-    preview.set_content_height(68);
-    preview.set_hexpand(true);
-    root.append(&preview);
+    let wallpaper = gtk::Picture::new();
+    if let Some(source) = app.wall_pic.borrow().as_ref() {
+        wallpaper.set_paintable(source.paintable().as_ref());
+    }
+    let frame = super::widgets::wall_preview(&wallpaper, -1, 80);
+    frame.add_overlay(&preview);
+    root.append(&frame);
 
     let tabs = gtk::Box::new(Orientation::Horizontal, 2);
     tabs.add_css_class("ps-modes");
@@ -607,9 +679,11 @@ pub fn open_panel_editor(
     root.append(&tabs);
     root.append(&stack);
 
-    let modules_box = gtk::Box::new(Orientation::Vertical, 10);
-    let status_lbl = plume::label("Настройте панель — превью обновляется сразу", "ps-muted");
+    let modules_box = gtk::Box::new(Orientation::Vertical, 12);
+    let status_lbl = plume::label("Изменения видны в предпросмотре", "ps-muted");
     status_lbl.set_hexpand(true);
+    status_lbl.set_wrap(true);
+    status_lbl.set_wrap_mode(pango::WrapMode::WordChar);
     let css_buf = gtk::TextBuffer::new(None);
     css_buf.set_text(&load_custom_css());
 
@@ -629,8 +703,11 @@ pub fn open_panel_editor(
     });
     keep_editor_alive(&dialog, &state);
 
-    let st_draw = state.clone();
-    preview.set_draw_func(move |_, cr, w, h| draw_panel_preview(&st_draw, cr, w, h));
+    preview.set_draw_func(glib::clone!(
+        #[weak]
+        state,
+        move |_, cr, w, h| draw_panel_preview(&state, cr, w, h)
+    ));
 
     // --- Tab 0: Стиль и форма ---
     let tab0_scroll = gtk::ScrolledWindow::new();
@@ -641,11 +718,11 @@ pub fn open_panel_editor(
 
     let preset_card = gtk::Box::new(Orientation::Vertical, 8);
     preset_card.add_css_class("ps-card");
-    preset_card.append(&plume::label("Готовые стили в один клик", "ps-card-title"));
+    preset_card.append(&plume::label("Готовые стили", "ps-card-title"));
     let preset_flow = gtk::FlowBox::new();
     preset_flow.set_selection_mode(gtk::SelectionMode::None);
-    preset_flow.set_row_spacing(6);
-    preset_flow.set_column_spacing(6);
+    preset_flow.set_row_spacing(8);
+    preset_flow.set_column_spacing(8);
     preset_flow.set_max_children_per_line(6);
     for preset in PANEL_PRESETS {
         let btn = gtk::Button::with_label(preset.name);
@@ -661,7 +738,7 @@ pub fn open_panel_editor(
                 }
                 rebuild_modules_ui(&state);
                 state.preview.queue_draw();
-                state.status_lbl.set_text(&format!("Применён пресет «{}» — нажмите «Сохранить»", preset.name));
+                state.status_lbl.set_text(&format!("Выбран стиль «{}»", preset.name));
             }
         ));
         preset_flow.append(&btn);
@@ -671,7 +748,7 @@ pub fn open_panel_editor(
 
     let geom_card = gtk::Box::new(Orientation::Vertical, 8);
     geom_card.add_css_class("ps-card");
-    geom_card.append(&plume::label("Геометрия и вид", "ps-card-title"));
+    geom_card.append(&plume::label("Размер и положение", "ps-card-title"));
 
     let dd_style = choice_dropdown(PANEL_STYLE_LABELS, PANEL_STYLES, &cfg.style);
     setting_row(&geom_card, "Стиль панели", &dd_style);
@@ -680,7 +757,7 @@ pub fn open_panel_editor(
     let sc_scale = int_scale(75.0, 150.0, 5.0, cfg.scale, "%");
     setting_row(&geom_card, "Масштаб", &sc_scale);
     let sc_height = int_scale(-12.0, 32.0, 2.0, cfg.height_extra, " px");
-    setting_row(&geom_card, "Поправка толщины", &sc_height);
+    setting_row(&geom_card, "Изменение толщины", &sc_height);
     let sc_opacity = int_scale(20.0, 100.0, 5.0, cfg.opacity, "%");
     setting_row(&geom_card, "Непрозрачность", &sc_opacity);
     let sc_radius = int_scale(0.0, 28.0, 1.0, cfg.radius, " px");
@@ -692,9 +769,9 @@ pub fn open_panel_editor(
     let sc_my = int_scale(0.0, 32.0, 1.0, cfg.margin_y, " px");
     setting_row(&geom_card, "Отступ от края", &sc_my);
     let sc_spacing = int_scale(0.0, 24.0, 1.0, cfg.spacing, " px");
-    setting_row(&geom_card, "Зазор между модулями", &sc_spacing);
+    setting_row(&geom_card, "Расстояние между модулями", &sc_spacing);
     let sc_pad = int_scale(2.0, 24.0, 1.0, cfg.module_padding, " px");
-    setting_row(&geom_card, "Внутр. отступ модулей", &sc_pad);
+    setting_row(&geom_card, "Отступ внутри модулей", &sc_pad);
     let sc_border = int_scale(0.0, 4.0, 1.0, cfg.border_width, " px");
     setting_row(&geom_card, "Толщина рамки", &sc_border);
     let dd_sep = choice_dropdown(SEPARATOR_STYLE_LABELS, SEPARATOR_STYLES, &cfg.separator_style);
@@ -719,8 +796,10 @@ pub fn open_panel_editor(
     dd_font.set_selected(font_idx as u32);
     setting_row(&typo_card, "Семейство шрифта", &dd_font);
     let sc_fsize = int_scale(0.0, 22.0, 1.0, cfg.font_size, " px");
-    sc_fsize.set_tooltip_text(Some("0 — использовать размер шрифта из темы"));
-    setting_row(&typo_card, "Размер шрифта (0 = из темы)", &sc_fsize);
+    sc_fsize.set_format_value_func(|_, value| {
+        if value == 0.0 { "Из темы".into() } else { format!("{value:.0} px") }
+    });
+    setting_row(&typo_card, "Размер шрифта", &sc_fsize);
     let weight_idx = FONT_WEIGHTS.iter().position(|w| *w == cfg.font_weight).unwrap_or(0);
     let dd_weight = gtk::DropDown::from_strings(FONT_WEIGHT_LABELS);
     dd_weight.set_selected(weight_idx as u32);
@@ -748,7 +827,7 @@ pub fn open_panel_editor(
     launch_card.append(&plume::label("Кнопка меню приложений", "ps-card-title"));
     let ent_launcher = gtk::Entry::new();
     ent_launcher.add_css_class("ps-entry");
-    ent_launcher.set_placeholder_text(Some("Например: Меню или Приложения"));
+    ent_launcher.set_placeholder_text(Some("Меню"));
     ent_launcher.set_text(&cfg.launcher_text);
     ent_launcher.set_width_chars(22);
     setting_row(&launch_card, "Подпись рядом с логотипом", &ent_launcher);
@@ -763,12 +842,12 @@ pub fn open_panel_editor(
     let dd_ws_style = choice_dropdown(WS_STYLE_LABELS, WS_STYLES, &cfg.ws_style);
     setting_row(&ws_card, "Вид кнопок", &dd_ws_style);
     let dd_ws_active = choice_dropdown(WS_ACTIVE_LABELS, WS_ACTIVES, &cfg.ws_active);
-    setting_row(&ws_card, "Подсветка активного", &dd_ws_active);
+    setting_row(&ws_card, "Выделение активного стола", &dd_ws_active);
     tab2.append(&ws_card);
 
     let mem_card = gtk::Box::new(Orientation::Vertical, 8);
     mem_card.add_css_class("ps-card");
-    mem_card.append(&plume::label("Монитор ОЗУ, ЦП и диска", "ps-card-title"));
+    mem_card.append(&plume::label("Память, процессор и диск", "ps-card-title"));
     let dd_mem_style = choice_dropdown(MEMORY_STYLE_LABELS, MEMORY_STYLES, &cfg.memory_style);
     setting_row(&mem_card, "Формат ОЗУ", &dd_mem_style);
     let ent_mem_fmt = gtk::Entry::new();
@@ -806,7 +885,7 @@ pub fn open_panel_editor(
     ent_clock_fmt.set_placeholder_text(Some("{:%H:%M  %d.%m}"));
     ent_clock_fmt.set_text(&cfg.clock_format);
     ent_clock_fmt.set_width_chars(22);
-    let row_clock_fmt = setting_row(&misc_card, "Свой strftime-формат", &ent_clock_fmt);
+    let row_clock_fmt = setting_row(&misc_card, "Шаблон времени (strftime)", &ent_clock_fmt);
     row_clock_fmt.set_visible(cfg.clock_style == "custom");
     let sw_net_full = gtk::Switch::new();
     sw_net_full.set_active(cfg.network_style == "full");
@@ -817,11 +896,11 @@ pub fn open_panel_editor(
     let sw_bat_icon = gtk::Switch::new();
     sw_bat_icon.set_active(cfg.battery_style == "icon");
     setting_row(&misc_card, "Батарея: только иконка", &sw_bat_icon);
-    let sw_tb_icons = gtk::Switch::new();
-    sw_tb_icons.set_active(cfg.taskbar_icons_only);
-    setting_row(&misc_card, "Открытые окна: только иконки", &sw_tb_icons);
+    let dd_taskbar = choice_dropdown(TASKBAR_MODE_LABELS, TASKBAR_MODES, cfg.taskbar_mode());
+    setting_row(&misc_card, "Открытые окна", &dd_taskbar);
     let sc_tb_len = int_scale(8.0, 40.0, 2.0, cfg.taskbar_max_len, " зн.");
-    setting_row(&misc_card, "Макс. длина заголовка окна", &sc_tb_len);
+    let row_tb_len = setting_row(&misc_card, "Длина заголовка окна", &sc_tb_len);
+    row_tb_len.set_visible(matches!(cfg.taskbar_mode(), "titles" | "both"));
     tab2.append(&misc_card);
     stack.add_named(&tab2_scroll, Some("tab-2"));
 
@@ -834,16 +913,16 @@ pub fn open_panel_editor(
 
     let color_card = gtk::Box::new(Orientation::Vertical, 8);
     color_card.add_css_class("ps-card");
-    color_card.append(&plume::label("Свои цвета (пусто — из текущей темы)", "ps-card-title"));
+    color_card.append(&plume::label("Цвета панели", "ps-card-title"));
 
     #[derive(Clone, Copy)]
     enum ColorField { Bg, Fg, Accent, ModBg, Hover, Border, Mem }
     let color_specs: &[(ColorField, &str)] = &[
         (ColorField::Bg, "Фон панели"),
         (ColorField::Fg, "Цвет текста"),
-        (ColorField::Accent, "Акцент и столы"),
-        (ColorField::ModBg, "Фон модулей (островов)"),
-        (ColorField::Hover, "Подсветка наведения"),
+        (ColorField::Accent, "Акцент рабочих столов"),
+        (ColorField::ModBg, "Фон модулей"),
+        (ColorField::Hover, "Фон при наведении"),
         (ColorField::Border, "Цвет рамки"),
         (ColorField::Mem, "Цвет текста ОЗУ"),
     ];
@@ -934,7 +1013,7 @@ pub fn open_panel_editor(
     let css_card = gtk::Box::new(Orientation::Vertical, 8);
     css_card.add_css_class("ps-card");
     let css_head = gtk::Box::new(Orientation::Horizontal, 8);
-    let css_title = plume::label("Свой CSS для Waybar (дополнительно)", "ps-card-title");
+    let css_title = plume::label("Стили Waybar (CSS)", "ps-card-title");
     css_title.set_hexpand(true);
     css_head.append(&css_title);
     let css_clear = gtk::Button::with_label("Очистить CSS");
@@ -1034,9 +1113,11 @@ pub fn open_panel_editor(
         #[weak]
         sw_bat_icon,
         #[weak]
-        sw_tb_icons,
+        dd_taskbar,
         #[weak]
         sc_tb_len,
+        #[weak]
+        row_tb_len,
         move || {
             state.syncing.set(true);
             let c = state.cfg.borrow();
@@ -1081,8 +1162,9 @@ pub fn open_panel_editor(
             sw_net_full.set_active(c.network_style == "full");
             sw_audio_icon.set_active(c.audio_style == "icon");
             sw_bat_icon.set_active(c.battery_style == "icon");
-            sw_tb_icons.set_active(c.taskbar_icons_only);
+            dd_taskbar.set_selected(sel(TASKBAR_MODES, c.taskbar_mode()));
             sc_tb_len.set_value(c.taskbar_max_len as f64);
+            row_tb_len.set_visible(matches!(c.taskbar_mode(), "titles" | "both"));
             for (f, lbl) in &color_labels {
                 let v = get_color(&c, *f);
                 lbl.set_text(if v.is_empty() { "Из темы" } else { &v });
@@ -1273,13 +1355,26 @@ pub fn open_panel_editor(
             state.preview.queue_draw();
         }
     ));
-    sw_tb_icons.connect_active_notify(glib::clone!(
+    dd_taskbar.connect_selected_notify(glib::clone!(
         #[strong]
         state,
-        move |sw| {
+        #[weak]
+        row_tb_len,
+        move |d| {
             if state.syncing.get() { return; }
-            state.cfg.borrow_mut().taskbar_icons_only = sw.is_active();
-            state.preview.queue_draw();
+            if let Some(mode) = TASKBAR_MODES.get(d.selected() as usize) {
+                let changed_presence = {
+                    let mut c = state.cfg.borrow_mut();
+                    let was = c.contains_module("taskbar");
+                    c.set_taskbar_mode(mode);
+                    was != c.contains_module("taskbar")
+                };
+                row_tb_len.set_visible(matches!(*mode, "titles" | "both"));
+                if changed_presence {
+                    rebuild_modules_ui(&state);
+                }
+                state.preview.queue_draw();
+            }
         }
     ));
     bind_scale!(sc_tb_len, taskbar_max_len);
@@ -1299,7 +1394,7 @@ pub fn open_panel_editor(
             }
             rebuild_modules_ui(&state);
             state.preview.queue_draw();
-            state.status_lbl.set_text("Возвращены стандартные настройки — нажмите «Сохранить»");
+            state.status_lbl.set_text("Выбраны стандартные настройки");
         }
     ));
     let btn_cancel = gtk::Button::with_label("Отмена");
@@ -1349,4 +1444,21 @@ pub fn open_panel_editor(
     root.append(&footer);
 
     dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_layout;
+
+    #[test]
+    fn preview_keeps_middle_centred_until_a_side_needs_room() {
+        assert_eq!(preview_layout(400.0, [40.0, 80.0, 120.0], 8.0), (1.0, 160.0, 280.0));
+        assert_eq!(preview_layout(400.0, [40.0, 80.0, 200.0], 8.0), (1.0, 112.0, 200.0));
+    }
+
+    #[test]
+    fn crowded_preview_fits_both_gaps_without_overlaps() {
+        let (fit, center, right) = preview_layout(160.0, [104.0, 80.0, 120.0], 8.0);
+        assert_eq!((fit, center, right), (0.5, 112.0, 200.0));
+    }
 }

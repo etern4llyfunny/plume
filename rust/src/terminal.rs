@@ -927,7 +927,7 @@ impl Form {
 }
 
 fn add_page(stack: &gtk::Stack, name: &str, title: &str) -> gtk::Box {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
     page.add_css_class("terminal-options");
     stack.add_titled(&page, Some(name), title);
     page
@@ -935,6 +935,7 @@ fn add_page(stack: &gtk::Stack, name: &str, title: &str) -> gtk::Box {
 
 fn add_row<W: IsA<gtk::Widget>>(bx: &gtk::Box, name: &str, control: W) -> W {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("terminal-row");
     let lbl = label(name, "");
     lbl.set_hexpand(true);
     lbl.set_wrap(true);
@@ -947,12 +948,14 @@ fn add_row<W: IsA<gtk::Widget>>(bx: &gtk::Box, name: &str, control: W) -> W {
 }
 
 fn path_entry(bx: &gtk::Box, title: &str, hint: &str) -> gtk::Entry {
+    let field = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let lbl = label(title, "plume-title");
     let entry = gtk::Entry::new();
     lbl.set_mnemonic_widget(Some(&entry));
     entry.set_placeholder_text(Some(hint));
-    bx.append(&lbl);
-    bx.append(&entry);
+    field.append(&lbl);
+    field.append(&entry);
+    bx.append(&field);
     entry
 }
 
@@ -1016,7 +1019,7 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
         vte_terminal_set_input_enabled(ptr, 0);
         vte_terminal_feed(
             ptr,
-            c"\x1b[32mplume\x1b[0m \x1b[34m~/Проекты\x1b[0m $ echo Привет\r\nПривет\r\n\x1b[32mplume\x1b[0m \x1b[34m~/Проекты\x1b[0m $ "
+            c"\x1b[32mplume\x1b[0m \x1b[34m~/plume\x1b[0m $ ls\r\nassets  config  rust\r\n\x1b[32mplume\x1b[0m \x1b[34m~/plume\x1b[0m $ "
                 .as_ptr(),
             -1,
         );
@@ -1051,7 +1054,7 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
     add_row(&app_page, "Текст, фон и курсор", colors);
     let family = add_row(&app_page, "Шрифт", font_list());
     let size = add_row(&app_page, "Размер шрифта, пт", gtk::SpinButton::with_range(6.0, 48.0, 1.0));
-    let padding = add_row(&app_page, "Отступы, пикс.", gtk::SpinButton::with_range(0.0, 48.0, 1.0));
+    let padding = add_row(&app_page, "Отступы, пкс", gtk::SpinButton::with_range(0.0, 48.0, 1.0));
     let opacity = add_row(&app_page, "Непрозрачность фона, %", gtk::SpinButton::with_range(50.0, 100.0, 1.0));
 
     let beh_page = add_page(&pages, "behavior", "Поведение");
@@ -1067,10 +1070,10 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
         gtk::SpinButton::with_range(0.0, 1_000_000.0, 100.0),
     );
     let scrollbar = add_row(&beh_page, "Полоса прокрутки", gtk::Switch::new());
-    let scroll_output = add_row(&beh_page, "Прокручивать при выводе текста", gtk::Switch::new());
+    let scroll_output = add_row(&beh_page, "Прокручивать при новом выводе", gtk::Switch::new());
     let bell = add_row(&beh_page, "Звуковой сигнал", gtk::Switch::new());
-    let confirm_close = add_row(&beh_page, "Подтверждать закрытие активных задач", gtk::Switch::new());
-    let confirm_paste = add_row(&beh_page, "Подтверждать вставку нескольких строк", gtk::Switch::new());
+    let confirm_close = add_row(&beh_page, "Спрашивать перед закрытием вкладки с активной задачей", gtk::Switch::new());
+    let confirm_paste = add_row(&beh_page, "Спрашивать перед вставкой нескольких строк", gtk::Switch::new());
 
     let start_page = add_page(&pages, "startup", "Запуск");
     let shell = path_entry(&start_page, "Оболочка", "Системная оболочка");
@@ -1082,8 +1085,8 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
         gtk::Switch::new(),
     );
     let hint = label(
-        "Укажите полный путь, например /bin/bash. Оставьте поля пустыми, \
-         чтобы использовать системную оболочку и домашнюю папку. Изменения действуют для новых сеансов.",
+        "Укажите полные пути или оставьте поля пустыми для системной оболочки и домашней папки. \
+         Настройки действуют для новых сеансов.",
         "plume-muted",
     );
     hint.set_wrap(true);

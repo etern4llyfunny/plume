@@ -137,6 +137,9 @@ button.pf-sort-button:first-child { padding-left: 48px; }
   background: @plume_selection;
   color: @plume_fg;
 }
+.pf-list > row:selected:hover, .pf-grid > child:selected:hover, .pf-compact > child:selected:hover {
+  background: mix(@plume_selection, @plume_highlight, 0.08);
+}
 .pf-file-row { min-height: 38px; padding: 0 8px; }
 .pf-file-icon { margin-right: 12px; }
 .pf-detail { font-size: 0.93em; font-feature-settings: "tnum"; }
@@ -184,15 +187,16 @@ textview.pt-editor, textview.pt-editor text {
 .pm-processes > listview, .pm-processes > listview > row { background: @plume_bg; color: @plume_fg; }
 .pm-processes > listview > row:hover { background: @plume_hover; }
 .pm-processes > listview > row:selected { background: @plume_selection; }
+.pm-processes > listview > row:selected:hover { background: mix(@plume_selection, @plume_highlight, 0.08); }
 .pm-processes > listview > row:selected label { color: @plume_fg; }
 .pm-processes cell { min-height: 20px; padding: 4px 12px; font-feature-settings: "tnum"; }
 button.pm-kill:disabled { opacity: 0.65; color: @plume_muted; }
 .pm-value { font-size: 1.21em; font-weight: 500; font-feature-settings: "tnum"; }
-.pm-graph { color: @plume_highlight; background: @plume_base; border-radius: 6px; }
+.pm-graph { color: @plume_highlight; background: @plume_base; border-radius: 8px; }
 .pm-cpu-key, .pm-ram-key { min-width: 20px; }
 .pm-cpu-key { border-top: 2px solid @plume_highlight; }
 .pm-ram-key { color: @plume_positive; border-top: 2px dashed @plume_positive; }
-.pm-muted { font-size: 0.93em; }
+.pm-muted { font-size: 0.93em; font-feature-settings: "tnum"; }
 button.pm-kill {
   background: @plume_card;
   color: @plume_danger;

@@ -248,7 +248,11 @@ fn append_group(center: &Rc<Center>, reply: Option<&glib::Variant>, active: bool
     let items = reply.child_value(0);
     let count = items.n_children().min(40);
     if count > 0 && !active {
-        center.list.append(&label("Недавние", "section-label"));
+        let heading = label("Недавние", "section-label");
+        if center.list.first_child().is_some() {
+            heading.set_margin_top(8);
+        }
+        center.list.append(&heading);
     }
     for i in 0..count {
         let item = items.child_value(i);
@@ -336,22 +340,27 @@ pub fn notification_list() -> gtk::Widget {
     head.append(&title);
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let empty = gtk::Label::new(Some("Служба уведомлений недоступна"));
+    let bus = gio::Application::default().and_then(|app| app.dbus_connection());
+    let empty = gtk::Label::new(Some(if bus.is_some() {
+        "Загрузка уведомлений…"
+    } else {
+        "Служба уведомлений недоступна"
+    }));
+    empty.set_wrap(true);
+    empty.set_justify(gtk::Justification::Center);
     empty.add_css_class("plume-muted");
 
-    let bus = gio::Application::default().and_then(|app| app.dbus_connection());
-
-    let restore_placeholder = ui::icon_button("edit-undo-symbolic", "Вернуть последнее");
-    let dismiss_placeholder = ui::icon_button("edit-clear-all-symbolic", "Закрыть все");
-    restore_placeholder.set_sensitive(false);
-    dismiss_placeholder.set_sensitive(false);
+    let restore = ui::icon_button("edit-undo-symbolic", "Вернуть последнее");
+    let dismiss = ui::icon_button("edit-clear-all-symbolic", "Закрыть все");
+    restore.set_sensitive(false);
+    dismiss.set_sensitive(false);
 
     let center = Rc::new(Center {
         view: view.clone(),
         list: list.clone(),
         empty: empty.clone(),
-        restore: restore_placeholder.clone(),
-        dismiss: dismiss_placeholder.clone(),
+        restore: restore.clone(),
+        dismiss: dismiss.clone(),
         bus: bus.clone(),
         active: RefCell::new(None),
         _subscription: RefCell::new(None),
@@ -359,9 +368,8 @@ pub fn notification_list() -> gtk::Widget {
         again: Cell::new(false),
     });
 
-    // Replace placeholders with wired action buttons
     let weak_r = Rc::downgrade(&center);
-    restore_placeholder.connect_clicked(move |_| {
+    restore.connect_clicked(move |_| {
         if let Some(c) = weak_r.upgrade() {
             let weak_done = Rc::downgrade(&c);
             query(&c.view, &["makoctl", "restore"], move |_| {
@@ -372,7 +380,7 @@ pub fn notification_list() -> gtk::Widget {
         }
     });
     let weak_d = Rc::downgrade(&center);
-    dismiss_placeholder.connect_clicked(move |_| {
+    dismiss.connect_clicked(move |_| {
         if let Some(c) = weak_d.upgrade() {
             let weak_done = Rc::downgrade(&c);
             query(&c.view, &["makoctl", "dismiss", "-a"], move |_| {
@@ -383,8 +391,8 @@ pub fn notification_list() -> gtk::Widget {
         }
     });
 
-    head.append(&restore_placeholder);
-    head.append(&dismiss_placeholder);
+    head.append(&restore);
+    head.append(&dismiss);
     view.append(&head);
 
     let overlay = gtk::Overlay::new();

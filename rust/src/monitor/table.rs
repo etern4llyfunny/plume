@@ -1,4 +1,4 @@
-use super::{label, stats::Process};
+use super::{decimal, label, stats::Process};
 use gtk::{gio, glib, prelude::*};
 use std::cell::{OnceCell, Ref, RefCell};
 use std::rc::Rc;
@@ -77,8 +77,8 @@ impl Column {
             match self {
                 Self::Name => cell.set_text(&process.name),
                 Self::Pid => cell.set_text(&process.pid.to_string()),
-                Self::Cpu => cell.set_text(&format!("{:.1} %", process.cpu)),
-                Self::Memory => cell.set_text(&format!("{:.1} МиБ", process.mib)),
+                Self::Cpu => cell.set_text(&format!("{} %", decimal(process.cpu))),
+                Self::Memory => cell.set_text(&format!("{} МиБ", decimal(process.mib))),
             }
         });
         let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));

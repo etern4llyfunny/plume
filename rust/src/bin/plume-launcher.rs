@@ -162,45 +162,6 @@ fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
     let _ = plume::runtime::write_changed(&path, &content);
 }
 
-fn install_launcher_css() {
-    if let Some(display) = gdk::Display::default() {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(
-            "popover.launcher-ctx > contents {\n\
-               min-width: 0;\n\
-               padding: 4px;\n\
-               border-radius: 10px;\n\
-               background: alpha(@plume_card, 0.96);\n\
-               color: @plume_fg;\n\
-               border: 1px solid alpha(@plume_border, 0.85);\n\
-               box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);\n\
-             }\n\
-             popover.launcher-ctx button.launcher-ctx-item {\n\
-               min-height: 24px;\n\
-               padding: 4px 10px;\n\
-               border: none;\n\
-               border-radius: 7px;\n\
-               background: transparent;\n\
-               color: @plume_fg;\n\
-               box-shadow: none;\n\
-               font-size: 0.92em;\n\
-             }\n\
-             popover.launcher-ctx button.launcher-ctx-item:hover {\n\
-               background: @plume_hover;\n\
-             }\n\
-             .launcher.drop-active {\n\
-               opacity: 0.55;\n\
-               transition: opacity 120ms ease-out;\n\
-             }\n",
-        );
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_USER + 6,
-        );
-    }
-}
-
 fn attach_shortcut_controllers(
     widget: &impl IsA<gtk::Widget>,
     info: &gio::AppInfo,
@@ -266,20 +227,12 @@ fn attach_shortcut_controllers(
         };
         gesture.set_state(gtk::EventSequenceState::Claimed);
         let pop = gtk::Popover::new();
-        pop.add_css_class("launcher-ctx");
+        pop.add_css_class("plume-dmenu");
         pop.set_parent(&anchor);
         pop.set_has_arrow(false);
         pop.set_position(gtk::PositionType::Bottom);
         pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        let add_btn = gtk::Button::new();
-        add_btn.add_css_class("launcher-ctx-item");
-        let row = gtk::Box::new(Orientation::Horizontal, 6);
-        let icon = gtk::Image::from_icon_name("list-add-symbolic");
-        icon.set_pixel_size(14);
-        let label = gtk::Label::new(Some("На рабочий стол"));
-        row.append(&icon);
-        row.append(&label);
-        add_btn.set_child(Some(&row));
+        let add_btn = plume::action(c"list-add-symbolic", c"Добавить на рабочий стол");
         let info_action = info_copy.clone();
         let launcher_action = launcher_weak.clone();
         add_btn.connect_clicked(glib::clone!(
@@ -296,10 +249,9 @@ fn attach_shortcut_controllers(
             }
         ));
         pop.set_child(Some(&add_btn));
-        let pop_cleanup = pop.clone();
-        pop.connect_closed(move |_| {
-            if pop_cleanup.parent().is_some() {
-                pop_cleanup.unparent();
+        pop.connect_closed(|popover| {
+            if popover.parent().is_some() {
+                popover.unparent();
             }
         });
         pop.popup();
@@ -595,7 +547,6 @@ fn activate(app: &gtk::Application, daemon: bool) {
     let card = gtk::Box::new(Orientation::Vertical, 12);
     card.add_css_class("launcher");
     let window = plume::popup(app, &card, c"plume-launcher", plume::PopupAnchor::Apps);
-    install_launcher_css();
     window.set_hide_on_close(daemon);
     let entry = gtk::Entry::new();
     entry.add_css_class("plume-search");

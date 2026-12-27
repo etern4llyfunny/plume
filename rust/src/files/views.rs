@@ -254,6 +254,7 @@ pub fn list_factory(tab: &Rc<FileTab>, date_head: &gtk::Button) -> gtk::SignalLi
             let name = gtk::Label::new(None);
             name.set_xalign(0.0);
             name.set_ellipsize(pango::EllipsizeMode::Middle);
+            show_truncated_name(&name);
             name.set_hexpand(true);
             let size = gtk::Label::new(None);
             size.set_xalign(1.0);
@@ -296,7 +297,6 @@ pub fn list_factory(tab: &Rc<FileTab>, date_head: &gtk::Button) -> gtk::SignalLi
             load_scaled_thumb(&tab, &icon, &info);
             let display = info.display_name();
             name.set_text(&display);
-            row.set_tooltip_text(Some(&display));
             size.set_text(&if is_directory(&info) {
                 glib::GString::from("—")
             } else {
@@ -337,8 +337,11 @@ pub fn grid_factory(tab: &Rc<FileTab>, app: &Rc<FileApp>) -> gtk::SignalListItem
             icon.set_pixel_size(size);
             let name = gtk::Label::new(None);
             name.set_ellipsize(pango::EllipsizeMode::End);
+            show_truncated_name(&name);
             name.set_max_width_chars(15);
             name.set_lines(2);
+            name.set_wrap_mode(pango::WrapMode::WordChar);
+            name.set_justify(gtk::Justification::Center);
             name.set_wrap(true);
             cell.append(&icon);
             cell.append(&name);
@@ -395,6 +398,7 @@ pub fn compact_factory(tab: &Rc<FileTab>) -> gtk::SignalListItemFactory {
             let name = gtk::Label::new(None);
             name.set_xalign(0.0);
             name.set_ellipsize(pango::EllipsizeMode::End);
+            show_truncated_name(&name);
             name.set_size_request(120, -1);
             cell.append(&icon);
             cell.append(&name);
@@ -451,6 +455,17 @@ pub fn update_icon_widgets(widget: &gtk::Widget, size: i32) {
         update_icon_widgets(&next, size);
         child = next.next_sibling();
     }
+}
+
+fn show_truncated_name(name: &gtk::Label) {
+    name.set_has_tooltip(true);
+    name.connect_query_tooltip(|label, _, _, _, tooltip| {
+        if !label.layout().is_ellipsized() {
+            return false;
+        }
+        tooltip.set_text(Some(&label.text()));
+        true
+    });
 }
 
 pub fn make_sort_button(

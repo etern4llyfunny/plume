@@ -1,4 +1,4 @@
-use super::{INTERVAL, label, stats::Snapshot};
+use super::{INTERVAL, decimal, label, stats::Snapshot};
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 
 const HISTORY: Duration = Duration::from_secs(90);
 const MAX_POINTS: usize = (HISTORY.as_millis() / INTERVAL.as_millis()) as usize + 1;
+
+// Leave room for the endpoint marker and align with the centres of the scale labels.
+fn graph_y(height: i32, percent: f64) -> f64 {
+    let span = f64::from((height - 16).max(0));
+    8.0 + span * (1.0 - percent.clamp(0.0, 100.0) / 100.0)
+}
 
 struct Point {
     time: Instant,
@@ -57,7 +63,7 @@ impl History {
             };
             let age = last.time.duration_since(point.time).as_secs_f64();
             let x = 4.0 + f64::from(width - 8) * (1.0 - age / HISTORY.as_secs_f64());
-            let y = 4.0 + f64::from(height - 8) * (1.0 - percent.clamp(0.0, 100.0) / 100.0);
+            let y = graph_y(height, percent);
             // Do not interpolate across a pause or a missed series of samples.
             if previous.is_some_and(|t| point.time.duration_since(t) <= INTERVAL * 3) {
                 cr.line_to(x, y);
@@ -115,20 +121,36 @@ impl Summary {
         ram_key.add_css_class("pm-ram-key");
         let cpu = column(&row, "Процессор", Some(&cpu_key));
         let ram = column(&row, "Память", Some(&ram_key));
-        let disk = column(&row, "Диск /", None);
+        let disk = column(&row, "Корневой раздел /", None);
         card.append(&row);
 
         let graph = gtk::DrawingArea::new();
         graph.add_css_class("pm-graph");
         graph.set_size_request(-1, 84);
-        card.append(&graph);
-        let labels = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        graph.set_hexpand(true);
+        let chart = gtk::Grid::new();
+        chart.set_column_spacing(8);
+        chart.set_row_spacing(8);
+        let scale = gtk::CenterBox::new();
+        scale.set_orientation(gtk::Orientation::Vertical);
+        let tick = |value: &str| {
+            let tick = label(value, "pm-muted");
+            tick.set_xalign(1.0);
+            tick
+        };
+        scale.set_start_widget(Some(&tick("100 %")));
+        scale.set_center_widget(Some(&tick("50 %")));
+        scale.set_end_widget(Some(&tick("0 %")));
+        chart.attach(&scale, 0, 0, 1, 1);
+        chart.attach(&graph, 1, 0, 1, 1);
+
+        let labels = gtk::CenterBox::new();
         let span = label(&format!("{} с назад", HISTORY.as_secs()), "pm-muted");
-        span.set_hexpand(true);
-        labels.append(&span);
         let axis = label("Сейчас", "pm-muted");
-        labels.append(&axis);
-        card.append(&labels);
+        labels.set_start_widget(Some(&span));
+        labels.set_end_widget(Some(&axis));
+        chart.attach(&labels, 1, 1, 1, 1);
+        card.append(&chart);
         root.append(&card);
 
         let history = Rc::new(RefCell::new(History::default()));
@@ -139,8 +161,8 @@ impl Summary {
             grid.set_alpha(0.18);
             cr.set_source_color(&grid);
             cr.set_line_width(1.0);
-            for i in 1..4 {
-                let y = f64::from(4 + (h - 8) * i / 4) + 0.5;
+            for percent in [0.0, 25.0, 50.0, 75.0, 100.0] {
+                let y = graph_y(h, percent).floor() + 0.5;
                 cr.move_to(0.0, y);
                 cr.line_to(f64::from(w), y);
             }
@@ -164,22 +186,30 @@ impl Summary {
     }
 
     pub fn pause(&self, paused: bool) {
-        self.axis.set_text(if paused { "Пауза" } else { "Сейчас" });
+        if paused {
+            let time = gtk::glib::DateTime::now_local().and_then(|now| now.format("%H:%M:%S"));
+            self.axis.set_text(&time.map_or_else(
+                |_| "Пауза".to_owned(),
+                |stamp| format!("Пауза · {stamp}"),
+            ));
+        } else {
+            self.axis.set_text("Сейчас");
+        }
     }
 
     pub fn update(&self, snapshot: &Snapshot) {
         self.cpu.set_text(
             &snapshot
                 .cpu
-                .map_or_else(|| "…".into(), |v| format!("{v:.1} %")),
+                .map_or_else(|| "…".into(), |v| format!("{} %", decimal(v))),
         );
         self.ram.set_text(&snapshot.ram.as_ref().map_or_else(
             || "—".into(),
             |r| {
                 format!(
-                    "{:.1} из {:.1} ГиБ · {:.0} %",
-                    r.used_gib,
-                    r.total_gib,
+                    "{} из {} ГиБ · {:.0} %",
+                    decimal(r.used_gib),
+                    decimal(r.total_gib),
                     r.percent()
                 )
             },
@@ -200,6 +230,20 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_scale_matches_ticks_and_clamps_outliers() {
+        for (percent, expected) in [(-5.0, 76.0), (0.0, 76.0), (50.0, 42.0), (100.0, 8.0), (110.0, 8.0)] {
+            assert_eq!(graph_y(84, percent), expected);
+        }
+    }
+
+    #[test]
+    fn readings_use_one_decimal_place_and_a_comma() {
+        assert_eq!(decimal(0.0), "0,0");
+        assert_eq!(decimal(3.76), "3,8");
+        assert_eq!(decimal(104.16), "104,2");
+    }
 
     #[test]
     fn history_limits_samples_and_expires_old_points() {

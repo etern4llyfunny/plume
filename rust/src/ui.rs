@@ -392,6 +392,8 @@ fn luminance(c: gdk::RGBA) -> f64 {
         + 0.0722 * linear(f64::from(c.blue()))
 }
 
+const DARK_INK: &str = "#070b12";
+
 fn control_color(mut color: gdk::RGBA, light: bool) -> (String, bool) {
     let y = luminance(color);
     let bright = y >= 0.28;
@@ -450,7 +452,7 @@ fn refresh_palette(provider: &gtk::CssProvider) {
     } else {
         "white"
     };
-    let on_accent = if bright { "#070b12" } else { "#ffffff" };
+    let on_accent = if bright { DARK_INK } else { "#ffffff" };
     let hover_mix = if bright { "white" } else { "black" };
     let highlight_mix = if bright == t.light { "0.36" } else { "0.24" };
     let selection_mix = if t.light { "0.12" } else { "0.18" };
@@ -741,4 +743,37 @@ pub fn device_row(
         row.append(widget);
     }
     row
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn button_text_keeps_contrast_after_css_rounding() {
+        let ink = luminance(gdk::RGBA::parse(DARK_INK).unwrap());
+        let mut worst = (f64::INFINITY, String::new());
+        for light in [false, true] {
+            for r in (0..=255).step_by(5) {
+                for g in (0..=255).step_by(5) {
+                    for b in (0..=255).step_by(5) {
+                        let swatch = gdk::RGBA::new(
+                            r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0,
+                        );
+                        let (css, bright) = control_color(swatch, light);
+                        let fill = luminance(gdk::RGBA::parse(&css).unwrap());
+                        let ratio = if bright {
+                            (fill + 0.05) / (ink + 0.05)
+                        } else {
+                            1.05 / (fill + 0.05)
+                        };
+                        if ratio < worst.0 {
+                            worst = (ratio, format!("{swatch} → {css}, light={light}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(worst.0 >= 4.5, "contrast {:.3} for {}", worst.0, worst.1);
+    }
 }
