@@ -1,17 +1,26 @@
 #![forbid(unsafe_code)]
 
 use gtk::{Align, ContentFit, Orientation, gdk, gio, glib, pango, prelude::*};
-use plume::PanelEdge;
+use plume::{
+    PanelEdge,
+    json::Value,
+    wallpaper::{WallpaperConfig, WallpaperKind},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::{CStr, CString, OsString},
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::{ffi::OsStringExt, fs::{OpenOptionsExt, PermissionsExt}},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     rc::Rc,
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 const CELL_W: i32 = 112;
@@ -809,9 +818,355 @@ fn icon_margins(edge: PanelEdge, scale_percent: i32) -> (i32, i32, i32) {
     (12 + top, 12 + bottom, 12 + left)
 }
 
+type FrameSlot = Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>;
+
+struct MediaPlayer {
+    stop: Arc<AtomicBool>,
+    child_pid: Arc<AtomicI32>,
+    timer: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+impl MediaPlayer {
+    fn stop_worker(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let pid = self.child_pid.swap(0, Ordering::Relaxed);
+        if pid > 1
+            && let Some(rpid) = rustix::process::Pid::from_raw(pid)
+        {
+            let _ = rustix::process::kill_process(rpid, rustix::process::Signal::KILL);
+        }
+        if let Some(id) = self.timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+}
+
+impl Drop for MediaPlayer {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
+struct StreamSpec<'a> {
+    path: &'a Path,
+    cfg: &'a WallpaperConfig,
+    out_w: u32,
+    out_h: u32,
+    hwaccel: Option<&'a str>,
+    with_audio: bool,
+    animated: bool,
+    single_frame: bool,
+}
+
+fn spawn_ffmpeg_stream(spec: StreamSpec<'_>) -> Option<Child> {
+    let StreamSpec {
+        path,
+        cfg,
+        out_w,
+        out_h,
+        hwaccel,
+        with_audio,
+        animated,
+        single_frame,
+    } = spec;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    if let Some(hw) = hwaccel
+        && hw != "none"
+    {
+        cmd.args(["-hwaccel", hw]);
+    }
+    let can_stream_loop = animated
+        && !single_frame
+        && cfg.loop_mode == "loop"
+        && cfg.start_offset_secs <= 0.05
+        && cfg.end_offset_secs <= 0.05;
+    if can_stream_loop {
+        cmd.args(["-stream_loop", "-1"]);
+    }
+    if animated && cfg.start_offset_secs > 0.05 {
+        cmd.args(["-ss", &format!("{:.2}", cfg.start_offset_secs)]);
+    }
+    cmd.arg("-i").arg(path);
+    if animated && !single_frame && cfg.end_offset_secs > cfg.start_offset_secs {
+        let dur = cfg.end_offset_secs - cfg.start_offset_secs;
+        cmd.args(["-t", &format!("{dur:.2}")]);
+    }
+    let vf = cfg.build_video_filters(out_w, out_h, animated && !single_frame);
+    if single_frame {
+        cmd.args(["-frames:v", "1"]);
+    }
+    cmd.args(["-map", "0:v:0", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    if with_audio
+        && let Some(af) = cfg.build_audio_filter()
+    {
+        cmd.args(["-map", "0:a:0?", "-af", &af, "-f", "pulse", "Plume Wallpaper"]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn start_media_player(
+    desktop: &Rc<Desktop>,
+    path: PathBuf,
+    cfg: WallpaperConfig,
+    kind: WallpaperKind,
+    paused_mode: bool,
+    generation: u64,
+) -> MediaPlayer {
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(AtomicI32::new(0));
+    let frame_slot: FrameSlot = Arc::new(Mutex::new(None));
+    let dirty = Arc::new(AtomicBool::new(false));
+
+    let stop_w = stop.clone();
+    let pid_w = child_pid.clone();
+    let slot_w = frame_slot.clone();
+    let dirty_w = dirty.clone();
+    let single_frame = kind == WallpaperKind::StaticImage || paused_mode;
+    let animated = kind.is_animated();
+
+    std::thread::spawn(move || {
+        let Some(info) = plume::wallpaper::probe_media(&path) else {
+            return;
+        };
+        if stop_w.load(Ordering::Relaxed) {
+            return;
+        }
+        let (out_w, out_h) = cfg.scaled_dimensions(info.width, info.height);
+        let frame_bytes = (out_w as usize).saturating_mul(out_h as usize).saturating_mul(4);
+        if frame_bytes == 0 || frame_bytes > 64 * 1024 * 1024 {
+            return;
+        }
+        let target_fps = if cfg.fps_limit > 0 {
+            cfg.fps_limit.clamp(5, 120) as f64
+        } else if info.fps > 0.5 {
+            (info.fps * cfg.speed).clamp(1.0, 120.0)
+        } else {
+            24.0
+        };
+        let frame_interval = Duration::from_secs_f64(1.0 / target_fps);
+        let mut try_hw: Option<String> = (cfg.hwaccel != "none").then(|| cfg.hwaccel.clone());
+        let mut try_audio = animated && !single_frame && info.has_audio && cfg.build_audio_filter().is_some();
+
+        loop {
+            if stop_w.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(mut child) = spawn_ffmpeg_stream(StreamSpec {
+                path: &path,
+                cfg: &cfg,
+                out_w,
+                out_h,
+                hwaccel: try_hw.as_deref(),
+                with_audio: try_audio,
+                animated,
+                single_frame,
+            }) else {
+                if try_hw.is_some() || try_audio {
+                    try_hw = None;
+                    try_audio = false;
+                    continue;
+                }
+                break;
+            };
+            pid_w.store(child.id() as i32, Ordering::Relaxed);
+            let mut decoded_any = false;
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut buf = vec![0u8; frame_bytes];
+                let mut next_tick = Instant::now();
+                loop {
+                    if stop_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if stdout.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    decoded_any = true;
+                    if let Ok(mut guard) = slot_w.lock() {
+                        *guard = Some((buf.clone(), out_w, out_h));
+                        dirty_w.store(true, Ordering::Relaxed);
+                    }
+                    if single_frame {
+                        break;
+                    }
+                    next_tick += frame_interval;
+                    let now = Instant::now();
+                    if next_tick > now {
+                        std::thread::sleep(next_tick - now);
+                    } else {
+                        next_tick = now;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            pid_w.store(0, Ordering::Relaxed);
+
+            if stop_w.load(Ordering::Relaxed) {
+                break;
+            }
+            if !decoded_any && (try_hw.is_some() || try_audio) {
+                try_hw = None;
+                try_audio = false;
+                continue;
+            }
+            if single_frame || cfg.loop_mode != "loop" {
+                break;
+            }
+            if !decoded_any {
+                break;
+            }
+        }
+    });
+
+    let weak = Rc::downgrade(desktop);
+    let slot_ui = frame_slot;
+    let dirty_ui = dirty;
+    let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let timer_cb = timer_slot.clone();
+    let timer_id = glib::timeout_add_local(Duration::from_millis(16), move || {
+        let Some(desktop) = weak.upgrade() else {
+            timer_cb.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        };
+        if desktop.media_gen.get() != generation {
+            timer_cb.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        }
+        if !dirty_ui.swap(false, Ordering::Relaxed) {
+            return glib::ControlFlow::Continue;
+        }
+        let frame = slot_ui.lock().ok().and_then(|mut g| g.take());
+        if let Some((bytes, w, h)) = frame {
+            let stride = (w as usize) * 4;
+            let tex = gdk::MemoryTexture::new(
+                w as i32,
+                h as i32,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_owned(bytes),
+                stride,
+            );
+            desktop.background.replace(Some(tex.upcast::<gdk::Texture>()));
+            desktop.paint();
+            if single_frame {
+                timer_cb.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+    timer_slot.replace(Some(timer_id));
+
+    MediaPlayer {
+        stop,
+        child_pid,
+        timer: timer_slot,
+    }
+}
+
+fn is_battery_discharging() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("BAT") {
+            continue;
+        }
+        if let Ok(st) = fs::read_to_string(entry.path().join("status"))
+            && st.trim() == "Discharging"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_window_state(check_fullscreen: bool, check_maximized: bool) -> bool {
+    if !check_fullscreen && !check_maximized {
+        return false;
+    }
+    let Ok(views) = plume::runtime::call("window-rules/list-views", None) else {
+        return false;
+    };
+    let Some(list) = views.as_array() else {
+        return false;
+    };
+    for v in list {
+        if v.get("mapped").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if check_fullscreen && v.get("fullscreen").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if check_maximized && v.get("tiled-edges").and_then(Value::as_i64) == Some(15) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_signature(path: &Path, cfg: &WallpaperConfig, paused: bool) -> String {
+    format!(
+        "{}|{}|{}|{:.2}|{}|{}|{}|{}|{:.2}|{:.2}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        path.display(),
+        cfg.enabled,
+        paused,
+        cfg.speed,
+        cfg.loop_mode,
+        cfg.fps_limit,
+        cfg.hwaccel,
+        cfg.max_resolution,
+        cfg.start_offset_secs,
+        cfg.end_offset_secs,
+        cfg.muted,
+        cfg.volume,
+        cfg.rotation,
+        cfg.flip_h,
+        cfg.flip_v,
+        cfg.brightness,
+        cfg.contrast,
+        cfg.saturation,
+        cfg.gamma,
+        cfg.hue,
+        cfg.blur,
+        cfg.sharpen,
+        cfg.vignette,
+        cfg.grayscale,
+        cfg.sepia,
+        cfg.invert,
+    )
+}
+
+fn content_fit_from_str(fit: &str) -> ContentFit {
+    match fit {
+        "contain" => ContentFit::Contain,
+        "fill" => ContentFit::Fill,
+        "none" => ContentFit::ScaleDown,
+        _ => ContentFit::Cover,
+    }
+}
+
+fn hex_to_rgba_css(hex: &str, opacity_pct: i64) -> String {
+    if !plume::wallpaper::valid_hex(hex) {
+        return format!("rgba(0, 0, 0, {:.3})", (opacity_pct.clamp(0, 100) as f64) / 100.0);
+    }
+    let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(0);
+    let g = u8::from_str_radix(&hex[3..5], 16).unwrap_or(0);
+    let b = u8::from_str_radix(&hex[5..7], 16).unwrap_or(0);
+    format!("rgba({r}, {g}, {b}, {:.3})", (opacity_pct.clamp(0, 100) as f64) / 100.0)
+}
+
 struct Output {
     window: gtk::ApplicationWindow,
     monitor: gdk::Monitor,
+    media_fixed: gtk::Fixed,
     picture: gtk::Picture,
     canvas: gtk::Fixed,
     overlay_layer: gtk::Fixed,
@@ -849,10 +1204,22 @@ impl Output {
         let area = gtk::Overlay::new();
         area.set_overflow(gtk::Overflow::Hidden);
         window.set_child(Some(&area));
+        let media_fixed = gtk::Fixed::new();
+        media_fixed.set_hexpand(true);
+        media_fixed.set_vexpand(true);
+        media_fixed.set_overflow(gtk::Overflow::Hidden);
         let picture = gtk::Picture::new();
         picture.set_can_shrink(true);
         picture.set_content_fit(ContentFit::Cover);
-        area.set_child(Some(&picture));
+        media_fixed.put(&picture, 0.0, 0.0);
+        area.set_child(Some(&media_fixed));
+
+        let effect_overlay = gtk::Box::new(Orientation::Vertical, 0);
+        effect_overlay.add_css_class("desktop-effect-overlay");
+        effect_overlay.set_hexpand(true);
+        effect_overlay.set_vexpand(true);
+        effect_overlay.set_can_target(false);
+        area.add_overlay(&effect_overlay);
 
         let canvas = gtk::Fixed::new();
         canvas.set_hexpand(true);
@@ -875,6 +1242,7 @@ impl Output {
         let output = Rc::new(Self {
             window,
             monitor: monitor.clone(),
+            media_fixed,
             picture,
             canvas,
             overlay_layer,
@@ -889,7 +1257,10 @@ impl Output {
         let sig_geom = monitor.connect_geometry_notify(glib::clone!(
             #[weak]
             desktop,
-            move |_| desktop.schedule_icons()
+            move |_| {
+                desktop.apply_framing();
+                desktop.schedule_icons();
+            }
         ));
         let sig_conn = monitor.connect_connector_notify(glib::clone!(
             #[weak]
@@ -1483,6 +1854,68 @@ impl Output {
                 Some(c"--page=appearance"),
                 None,
             );
+            if desktop.wall_kind.get().is_animated() {
+                let paused = desktop.wall_cfg.borrow().paused;
+                let btn = gtk::Button::new();
+                btn.add_css_class("plume-action");
+                let row = gtk::Box::new(Orientation::Horizontal, 10);
+                let img = gtk::Image::from_icon_name(if paused {
+                    "media-playback-start-symbolic"
+                } else {
+                    "media-playback-pause-symbolic"
+                });
+                img.set_pixel_size(16);
+                row.append(&img);
+                let lbl = gtk::Label::new(Some(if paused {
+                    "Воспроизвести фон"
+                } else {
+                    "Пауза фона"
+                }));
+                lbl.set_xalign(0.0);
+                lbl.set_hexpand(true);
+                row.append(&lbl);
+                btn.set_child(Some(&row));
+                let pop_w = pop.downgrade();
+                btn.connect_clicked(glib::clone!(
+                    #[weak]
+                    desktop,
+                    move |_| {
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
+                        let mut cfg = WallpaperConfig::load();
+                        cfg.paused = !cfg.paused;
+                        let _ = cfg.save();
+                        desktop.update_wallpaper();
+                    }
+                ));
+                menu.append(&btn);
+            }
+            if desktop.wall_cfg.borrow().playlist.len() >= 2 {
+                let btn = gtk::Button::new();
+                btn.add_css_class("plume-action");
+                let row = gtk::Box::new(Orientation::Horizontal, 10);
+                let img = gtk::Image::from_icon_name("media-skip-forward-symbolic");
+                img.set_pixel_size(16);
+                row.append(&img);
+                let lbl = gtk::Label::new(Some("Следующие обои"));
+                lbl.set_xalign(0.0);
+                lbl.set_hexpand(true);
+                row.append(&lbl);
+                btn.set_child(Some(&row));
+                let pop_w = pop.downgrade();
+                btn.connect_clicked(glib::clone!(
+                    #[weak]
+                    desktop,
+                    move |_| {
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
+                        desktop.advance_playlist();
+                    }
+                ));
+                menu.append(&btn);
+            }
             add(
                 c"video-display-symbolic",
                 c"Дисплеи…",
@@ -1532,6 +1965,15 @@ struct Desktop {
     files: gtk::DirectoryList,
     background: RefCell<Option<gdk::Texture>>,
     path: RefCell<Option<PathBuf>>,
+    wall_cfg: RefCell<WallpaperConfig>,
+    wall_kind: Cell<WallpaperKind>,
+    wall_sig: RefCell<String>,
+    wall_css: gtk::CssProvider,
+    media_player: RefCell<Option<MediaPlayer>>,
+    media_gen: Cell<u64>,
+    smart_paused: Cell<bool>,
+    playlist_index: Cell<usize>,
+    playlist_last_switch: Cell<Instant>,
     show_icons: Cell<bool>,
     margins: Cell<(i32, i32, i32)>,
     positions: RefCell<HashMap<String, IconPlacement>>,
@@ -1547,6 +1989,9 @@ struct Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        if let Some(mut mp) = self.media_player.borrow_mut().take() {
+            mp.stop_worker();
+        }
         if let Some(id) = self.pending.borrow_mut().take() {
             id.remove();
         }
@@ -1944,6 +2389,74 @@ impl Desktop {
         for output in self.outputs.borrow().iter() {
             output.picture.set_paintable(texture.as_ref());
         }
+    }
+
+    fn apply_framing(&self) {
+        let cfg = self.wall_cfg.borrow();
+        let fit = content_fit_from_str(&cfg.fit);
+        let scale = (cfg.scale_pct.clamp(50, 200) as f64) / 100.0;
+        let ox_pct = cfg.offset_x.clamp(-50, 50) as f64 / 100.0;
+        let oy_pct = cfg.offset_y.clamp(-50, 50) as f64 / 100.0;
+        for output in self.outputs.borrow().iter() {
+            output.picture.set_content_fit(fit);
+            let geom = output.monitor.geometry();
+            let mw = geom.width().max(1) as f64;
+            let mh = geom.height().max(1) as f64;
+            let pw = (mw * scale).round().max(1.0) as i32;
+            let ph = (mh * scale).round().max(1.0) as i32;
+            let ox = (mw - pw as f64) * 0.5 + mw * ox_pct;
+            let oy = (mh - ph as f64) * 0.5 + mh * oy_pct;
+            output.picture.set_size_request(pw, ph);
+            output.media_fixed.move_(&output.picture, ox, oy);
+        }
+        let dim = hex_to_rgba_css("#000000", cfg.dim_opacity);
+        let tint_css = if cfg.tint_opacity > 0 {
+            let tint = hex_to_rgba_css(&cfg.tint_color, cfg.tint_opacity);
+            format!("background-image: linear-gradient({tint}, {tint}), linear-gradient({dim}, {dim});")
+        } else if cfg.dim_opacity > 0 {
+            format!("background: {dim};")
+        } else {
+            "background: transparent;".to_owned()
+        };
+        let css = format!(
+            "window.plume-desktop-bg {{ background-color: {}; }}\n\
+             .desktop-effect-overlay {{ {tint_css} }}\n",
+            cfg.bg_color
+        );
+        self.wall_css.load_from_string(&css);
+    }
+
+    fn advance_playlist(self: &Rc<Self>) {
+        let (list, shuffle) = {
+            let cfg = self.wall_cfg.borrow();
+            let valid: Vec<String> = cfg
+                .playlist
+                .iter()
+                .filter(|p| Path::new(p).is_file())
+                .cloned()
+                .collect();
+            (valid, cfg.playlist_shuffle)
+        };
+        if list.is_empty() {
+            return;
+        }
+        let cur = self.playlist_index.get();
+        let next = if shuffle && list.len() > 1 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let mut pick = nanos % list.len();
+            if pick == cur % list.len() {
+                pick = (pick + 1) % list.len();
+            }
+            pick
+        } else {
+            (cur + 1) % list.len()
+        };
+        self.playlist_index.set(next);
+        self.playlist_last_switch.set(Instant::now());
+        self.load_background(PathBuf::from(&list[next]));
     }
 
     fn position_icons(&self) {
@@ -2874,42 +3387,112 @@ impl Desktop {
     }
 
     fn load_background(self: &Rc<Self>, path: PathBuf) {
-        if self.path.borrow().as_deref() == Some(path.as_path()) {
+        let cfg = self.wall_cfg.borrow().clone();
+        let kind = plume::wallpaper::classify_wallpaper(&path);
+        let eff_paused = cfg.paused || self.smart_paused.get() || !cfg.enabled;
+        let sig = decode_signature(&path, &cfg, eff_paused);
+        let same_sig = self.wall_sig.borrow().as_str() == sig;
+        self.path.replace(Some(path.clone()));
+        self.wall_kind.set(kind);
+        self.apply_framing();
+        if let Some(st) = plume::wallpaper::current_wallpaper_state_path() {
+            let _ = plume::runtime::write_changed(&st, &format!("{}\n", path.display()));
+        }
+        if same_sig {
             return;
         }
-        self.path.replace(Some(path.clone()));
-        let path_str = path.to_string_lossy().into_owned();
-        let weak = Rc::downgrade(self);
-        plume::load_texture_async(&path_str, move |result| {
-            let Some(desktop) = weak.upgrade() else {
-                return;
-            };
-            if desktop.path.borrow().as_deref() != Some(path.as_path()) {
-                return;
-            }
-            match result {
-                Ok(texture) => {
-                    desktop.background.replace(Some(texture));
-                    desktop.paint();
+        self.wall_sig.replace(sig);
+        let next_gen = self.media_gen.get().wrapping_add(1);
+        self.media_gen.set(next_gen);
+        if let Some(mut mp) = self.media_player.borrow_mut().take() {
+            mp.stop_worker();
+        }
+
+        if kind == WallpaperKind::StaticImage && !cfg.has_ffmpeg_effects() {
+            let path_str = path.to_string_lossy().into_owned();
+            let weak = Rc::downgrade(self);
+            plume::load_texture_async(&path_str, move |result| {
+                let Some(desktop) = weak.upgrade() else {
+                    return;
+                };
+                if desktop.media_gen.get() != next_gen {
+                    return;
                 }
-                Err(error) => {
-                    eprintln!("Обои: {error}");
-                    desktop.load_background(plume::theme_wallpaper());
+                match result {
+                    Ok(texture) => {
+                        desktop.background.replace(Some(texture));
+                        desktop.paint();
+                    }
+                    Err(error) => {
+                        eprintln!("Обои: {error}");
+                        desktop.wall_sig.borrow_mut().clear();
+                        desktop.load_background(plume::theme_wallpaper());
+                    }
                 }
-            }
-        });
+            });
+            return;
+        }
+
+        let player = start_media_player(self, path, cfg, kind, eff_paused, next_gen);
+        self.media_player.replace(Some(player));
     }
 
     fn update_wallpaper(self: &Rc<Self>) {
-        let pref_path = glib::user_config_dir().join("plume/wallpaper");
-        let chosen = std::fs::read_to_string(pref_path)
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .map(PathBuf::from)
-            .filter(|path| Path::is_file(path));
-        let path = chosen.unwrap_or_else(plume::theme_wallpaper);
+        let cfg = WallpaperConfig::load();
+        let playlist_valid: Vec<PathBuf> = if cfg.playlist_enabled {
+            cfg.playlist
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let path = if !playlist_valid.is_empty() {
+            let idx = self.playlist_index.get() % playlist_valid.len();
+            self.playlist_index.set(idx);
+            playlist_valid[idx].clone()
+        } else {
+            let pref_path = glib::user_config_dir().join("plume/wallpaper");
+            std::fs::read_to_string(pref_path)
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| Path::is_file(path))
+                .unwrap_or_else(plume::theme_wallpaper)
+        };
+        self.wall_cfg.replace(cfg);
         self.load_background(path);
+    }
+
+    fn poll_wallpaper_state(self: &Rc<Self>) {
+        let cfg = self.wall_cfg.borrow().clone();
+        if cfg.playlist_enabled {
+            let count = cfg.playlist.iter().filter(|p| Path::new(p).is_file()).count();
+            if count >= 2
+                && self.playlist_last_switch.get().elapsed()
+                    >= Duration::from_secs(cfg.playlist_interval_secs.clamp(10, 3600) as u64)
+            {
+                self.advance_playlist();
+            }
+        }
+        if !self.wall_kind.get().is_animated() {
+            if self.smart_paused.replace(false)
+                && let Some(p) = self.path.borrow().clone()
+            {
+                self.load_background(p);
+            }
+            return;
+        }
+        let battery_pause = cfg.pause_on_battery && is_battery_discharging();
+        let window_pause = has_window_state(cfg.pause_on_fullscreen, cfg.pause_on_maximized);
+        let should_pause = battery_pause || window_pause;
+        if self.smart_paused.replace(should_pause) != should_pause
+            && let Some(p) = self.path.borrow().clone()
+        {
+            self.load_background(p);
+        }
     }
 
     fn monitors_changed(self: &Rc<Self>, monitors: &gio::ListModel) {
@@ -2923,6 +3506,7 @@ impl Desktop {
             }
         }
         self.outputs.replace(created);
+        self.apply_framing();
         self.paint();
         self.position_icons();
         self.schedule_icons();
@@ -2959,6 +3543,14 @@ fn activate(app: &gtk::Application) {
     plume::install_style(app);
     install_desktop_css();
 
+    let wall_css = gtk::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &wall_css,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 4,
+        );
+    }
     let files = gtk::DirectoryList::new(Some("standard::*"), gio::File::NONE);
     let desktop = Rc::new(Desktop {
         app: app.clone(),
@@ -2966,6 +3558,15 @@ fn activate(app: &gtk::Application) {
         files,
         background: RefCell::default(),
         path: RefCell::default(),
+        wall_cfg: RefCell::new(WallpaperConfig::load()),
+        wall_kind: Cell::new(WallpaperKind::StaticImage),
+        wall_sig: RefCell::new(String::new()),
+        wall_css,
+        media_player: RefCell::new(None),
+        media_gen: Cell::new(0),
+        smart_paused: Cell::new(false),
+        playlist_index: Cell::new(0),
+        playlist_last_switch: Cell::new(Instant::now()),
         show_icons: Cell::new(false),
         margins: Cell::new(icon_margins(plume::panel_edge(), 100)),
         positions: RefCell::new(load_positions()),
@@ -2996,6 +3597,15 @@ fn activate(app: &gtk::Application) {
     plume::watch(
         &desktop.files,
         "wallpaper",
+        glib::clone!(
+            #[weak]
+            desktop,
+            move || desktop.update_wallpaper()
+        ),
+    );
+    plume::watch(
+        &desktop.files,
+        "wallpaper.ini",
         glib::clone!(
             #[weak]
             desktop,
@@ -3041,6 +3651,15 @@ fn activate(app: &gtk::Application) {
     desktop.consume_drop_hints();
     desktop.update_wallpaper();
     desktop.update_icons();
+
+    let weak_poll = Rc::downgrade(&desktop);
+    glib::timeout_add_seconds_local(2, move || {
+        let Some(d) = weak_poll.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        d.poll_wallpaper_state();
+        glib::ControlFlow::Continue
+    });
 
     // Keep the Desktop controller alive until application shutdown.
     let keep = desktop.clone();

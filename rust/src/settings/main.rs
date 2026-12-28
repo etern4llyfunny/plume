@@ -8,6 +8,7 @@ mod model;
 mod panel_editor;
 mod shape_editor;
 mod system;
+mod wallpaper_editor;
 mod widgets;
 
 use gtk::{Orientation, PolicyType, gdk, gio, glib, pango, prelude::*};
@@ -34,7 +35,7 @@ const PAGES: &[PageDef] = &[
         id: "appearance",
         title: "Внешний вид",
         icon: "preferences-desktop-appearance-symbolic",
-        keywords: "тема темная тёмная светлая акцент цвет шрифт гарнитура текст панель док конструктор модули цп часы обои фон значки прозрачность waybar озу память ram логотип logo ouvert окна окно форма скругление углы маска рисовать css",
+        keywords: "тема темная тёмная светлая акцент цвет шрифт гарнитура текст панель док конструктор модули цп часы обои фон видео гиф gif анимация живые плейлист размытие значки прозрачность waybar озу память ram логотип logo ouvert окна окно форма скругление углы маска рисовать css",
         new_group: false,
         build: |app| appearance::build_appearance_page(app).upcast(),
         refresh: None,

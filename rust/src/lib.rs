@@ -21,6 +21,7 @@ pub mod terminal;
 pub mod toplevel;
 mod transfer;
 mod ui;
+pub mod wallpaper;
 
 pub use desktop::{
     app_runs_in_terminal, desktop_app, desktop_app_filename, desktop_app_from_path, keywords,

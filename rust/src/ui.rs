@@ -300,15 +300,18 @@ pub fn sync_wallpaper_for_mode(light: bool) -> Result<(), glib::Error> {
 pub fn set_wallpaper(path: &str) -> Result<(), glib::Error> {
     if !path.is_empty() {
         let p = Path::new(path);
-        if !p.is_absolute()
-            || path.contains('\n')
-            || !p.is_file()
-            || gdk_pixbuf::Pixbuf::file_info(p).is_none()
-        {
+        let valid_media = p.is_file()
+            && (crate::wallpaper::is_supported_wallpaper(p)
+                || gdk_pixbuf::Pixbuf::file_info(p).is_some());
+        if !p.is_absolute() || path.contains('\n') || !valid_media {
             return Err(glib::Error::new(
                 gio::IOErrorEnum::InvalidData,
-                "Не удалось прочитать изображение для фона",
+                "Не удалось прочитать файл для обоев",
             ));
+        }
+        if crate::wallpaper::classify_wallpaper(p).is_animated() {
+            let cfg = crate::wallpaper::WallpaperConfig::load();
+            let _ = crate::wallpaper::extract_poster(p, &cfg);
         }
     }
     let dir = glib::user_config_dir().join("plume");

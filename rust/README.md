@@ -1,4 +1,4 @@
-# Компоненты Plume на Rust (0.3.0)
+# Компоненты Plume на Rust (0.4.0)
 
 В автономной сборке (`rust/`) на чистый Rust переписаны **все 28 исполняемых компонентов Plume** и общие модули (`ui`, `popup`, `notifications`, `history`, `startup`, `transfer`, `sound`, `mixer`, `brightness`, `network`, `bluetooth`, `display_settings`, `terminal`, `toplevel`, `panel`, `keybindings`, `runtime`, `json`):
 
@@ -20,7 +20,7 @@
 
 ## Автообновление через `sudo pacman -Syu`
 
-После push тега вида `v*-rust` (например `v0.3.0-rust`) workflow [`.github/workflows/release-pacman.yml`](../.github/workflows/release-pacman.yml)
+После push тега вида `v*-rust` (например `v0.4.0-rust`) workflow [`.github/workflows/release-pacman.yml`](../.github/workflows/release-pacman.yml)
 собирает пакет из `rust/`, запускает `make -C rust unit` и `tests/cli_regression.py`,
 обновляет базу `plume.db` через `repo-add` и публикует их в rolling-релиз `pacman-rust` на GitHub.
 
@@ -76,6 +76,7 @@ Server = https://github.com/etern4llyfunny/plume/releases/download/pacman-rust
 - В **Настройках → Уведомления** добавлены параметры оформления баннеров `mako` (`anchor`, `opacity`, `radius`, `timeout_secs` в `~/.config/plume/notifications.ini`).
 - В `plume-control` плитка темы циклически переключает `light → dark → purple`, а в нижней панели добавлена кнопка «Док».
 - В `plume-clip` ([`src/history.rs`](src/history.rs)) можно закреплять записи: закреплённые держатся сверху и не удаляются общей очисткой.
+- В `plume-desktop` ([`src/wallpaper.rs`](src/wallpaper.rs), [`src/settings/wallpaper_editor.rs`](src/settings/wallpaper_editor.rs)) добавлены живые обои на `ffmpeg`/`ffprobe`: видеоформаты (`mp4`, `mkv`, `webm`, `mov`, `avi`, `wmv`, `flv`, `ogv`, `ts` и др.), `gif`, `apng`, анимированный `webp`, расширенные фотоформаты, пресеты эффектов, цветокоррекция, масштаб/позиция/поворот, звук, умная пауза, плейлист и постер для `plume-lock`.
 
 ## Остальные компоненты
 

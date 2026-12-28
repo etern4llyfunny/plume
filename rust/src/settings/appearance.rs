@@ -400,6 +400,7 @@ pub fn update_wall_preview(app: &SettingsApp) {
             "Перо · меняется вместе с темой".to_owned(),
         ),
     };
+    let kind = plume::wallpaper::classify_wallpaper(Path::new(&path));
     if custom.is_some() {
         let root = plume::root_dir();
         for (file, label) in WALLPAPER_FILES.iter().zip(WALLPAPER_TITLES) {
@@ -408,10 +409,25 @@ pub fn update_wall_preview(app: &SettingsApp) {
                 title = (*label).to_owned();
             }
         }
+        if kind.is_animated() {
+            if let Some(info) = plume::wallpaper::probe_media(Path::new(&path)) {
+                title = format!("{title}  ·  {}", info.summary(Path::new(&path), kind));
+            } else {
+                title = format!("{title}  ·  {}", kind.label_ru());
+            }
+        }
     }
+    let preview_path = if kind.is_animated() {
+        let wcfg = plume::wallpaper::WallpaperConfig::load();
+        plume::wallpaper::poster_for_source(Path::new(&path), &wcfg)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone())
+    } else {
+        path.clone()
+    };
     if app.cur_wall.borrow().as_deref() != Some(path.as_str()) {
         app.cur_wall.replace(Some(path.clone()));
-        wall_pic.set_filename(Some(&path));
+        wall_pic.set_filename(Some(&preview_path));
     }
     if let Some(lbl) = app.wall_path_lbl.borrow().as_ref() {
         lbl.set_text(&title);
@@ -1027,14 +1043,7 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         app,
         move |_| {
             let dlg = gtk::FileDialog::builder().title("Выбор обоев").build();
-            let flt = gtk::FileFilter::new();
-            flt.set_name(Some("Изображения (PNG, JPG, WebP)"));
-            flt.add_mime_type("image/png");
-            flt.add_mime_type("image/jpeg");
-            flt.add_mime_type("image/webp");
-            let filters = gio::ListStore::new::<gtk::FileFilter>();
-            filters.append(&flt);
-            dlg.set_filters(Some(&filters));
+            dlg.set_filters(Some(&super::wallpaper_editor::wallpaper_file_filters()));
             let win = app.window.borrow().clone();
             dlg.open(win.as_ref(), gio::Cancellable::NONE, glib::clone!(
                 #[weak]
@@ -1050,6 +1059,44 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         }
     ));
     buttons.append(&choose);
+    let customize_wall = gtk::Button::with_label("Настроить…");
+    customize_wall.add_css_class("ps-btn");
+    customize_wall.set_tooltip_text(Some("Видео, GIF, эффекты, позиция, звук, плейлист"));
+    customize_wall.connect_clicked(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            let app_cb = app.clone();
+            super::wallpaper_editor::open_wallpaper_editor(&app, move |_| {
+                app_cb.cur_wall.replace(None);
+                update_wall_preview(&app_cb);
+            });
+        }
+    ));
+    buttons.append(&customize_wall);
+    let pause_wall = gtk::Button::new();
+    pause_wall.add_css_class("ps-btn");
+    let sync_pause_btn = |btn: &gtk::Button| {
+        let paused = plume::wallpaper::WallpaperConfig::load().paused;
+        btn.set_icon_name(if paused {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        });
+        btn.set_tooltip_text(Some(if paused {
+            "Воспроизвести анимацию обоев"
+        } else {
+            "Поставить обои на паузу"
+        }));
+    };
+    sync_pause_btn(&pause_wall);
+    pause_wall.connect_clicked(move |btn| {
+        let mut cfg = plume::wallpaper::WallpaperConfig::load();
+        cfg.paused = !cfg.paused;
+        let _ = cfg.save();
+        sync_pause_btn(btn);
+    });
+    buttons.append(&pause_wall);
     options.append(&buttons);
     wall.append(&options);
     container.append(&wall);

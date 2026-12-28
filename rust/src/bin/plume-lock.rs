@@ -45,10 +45,20 @@ fn main() -> ExitCode {
         accent = hex.to_owned();
     }
 
-    let mut wall = fs::read_to_string(&wall_file)
-        .ok()
+    let mut wall = plume::wallpaper::current_wallpaper_state_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .or_else(|| fs::read_to_string(&wall_file).ok())
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
+    if !wall.is_empty() && Path::new(&wall).is_absolute() && PathBuf::from(&wall).is_file() {
+        let wp = PathBuf::from(&wall);
+        if plume::wallpaper::classify_wallpaper(&wp).is_animated() {
+            let wcfg = plume::wallpaper::WallpaperConfig::load();
+            wall = plume::wallpaper::poster_for_source(&wp, &wcfg)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+    }
     if wall.is_empty() || !Path::new(&wall).is_absolute() || !PathBuf::from(&wall).is_file() {
         let assets = root.join("assets");
         let chosen = if mode == "light" {

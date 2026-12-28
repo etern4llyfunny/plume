@@ -19,7 +19,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             git github-cli rust pkgconf glm \
-            wayfire wlr-randr wdisplays mako swaybg \
+            wayfire wlr-randr wdisplays mako ffmpeg swaybg \
             gtk4 gtk4-layer-shell adwaita-icon-theme adwaita-fonts \
             desktop-file-utils libnotify gvfs swaylock swayidle \
             pacman-contrib grim slurp wl-clipboard xdg-user-dirs \
