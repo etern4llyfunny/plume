@@ -30,6 +30,7 @@ const DISPLAY_ENV: &[&str] = &["WAYLAND_DISPLAY", "WAYFIRE_SOCKET", "DISPLAY", "
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGKILL: c_int = 9;
+const SIGUSR1: c_int = 10;
 const SIGUSR2: c_int = 12;
 const SIGTERM: c_int = 15;
 const POLLIN: i16 = 0x0001;
@@ -47,7 +48,6 @@ unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
     fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-    fn __libc_current_sigrtmin() -> c_int;
 }
 
 extern "C" fn handle_stop(_sig: c_int) {
@@ -336,17 +336,10 @@ impl Session {
             return;
         };
         self.replace("desktop", Some(vec!["plume-desktop".to_owned()]));
-        self.replace(
-            "waybar",
-            Some(vec![
-                "waybar".to_owned(),
-                "-c".to_owned(),
-                rt.join("waybar/config.jsonc").to_string_lossy().into_owned(),
-                "-s".to_owned(),
-                rt.join("waybar/style.css").to_string_lossy().into_owned(),
-            ]),
-        );
-        self.once(&["plume-apply-theme", "--panel"]);
+        let _ = Command::new("plume-apply-theme")
+            .args(["--panel", "--no-reload"])
+            .status();
+        self.replace("panel", Some(vec!["plume-panel".to_owned()]));
         self.replace(
             "mako",
             Some(vec![
@@ -445,7 +438,6 @@ impl Session {
         let Some(action) = msg.get("action").and_then(Value::as_str) else {
             return;
         };
-        let rtmin = unsafe { __libc_current_sigrtmin() };
         match action {
             "ready" => {
                 let env_val = msg
@@ -456,13 +448,8 @@ impl Session {
             }
             "logout" => self.stopping = true,
             _ if self.started => match action {
-                "panel" => {
-                    if let Some(argv) = self.components.get("waybar").map(|c| c.argv.clone()) {
-                        self.replace("waybar", Some(argv));
-                    }
-                }
-                "theme" => {
-                    if let Some(c) = self.components.get_mut("waybar") {
+                "panel" | "theme" => {
+                    if let Some(c) = self.components.get_mut("panel") {
                         c.notify(SIGUSR2);
                     }
                 }
@@ -470,8 +457,8 @@ impl Session {
                 "clipboard" => self.clipboard(),
                 "color" => self.apply_color(),
                 "keyboard" => {
-                    if let Some(c) = self.components.get_mut("waybar") {
-                        c.notify(rtmin + 9);
+                    if let Some(c) = self.components.get_mut("panel") {
+                        c.notify(SIGUSR1);
                     }
                 }
                 "workspace" => {
@@ -515,7 +502,6 @@ impl Session {
         };
         let _ = fs::write(rt.join("wm.pid"), format!("{}\n", wm.id()));
 
-        let rtmin = unsafe { __libc_current_sigrtmin() };
         let mut buf = [0u8; 16384];
         let mut wm_status = None;
 
@@ -542,8 +528,8 @@ impl Session {
             let mut timeout = Duration::from_millis(500);
             if let Some(at) = self.refresh_at {
                 if now >= at {
-                    if let Some(c) = self.components.get_mut("waybar") {
-                        c.notify(rtmin + 8);
+                    if let Some(c) = self.components.get_mut("panel") {
+                        c.notify(SIGUSR1);
                     }
                     self.refresh_at = None;
                 } else {

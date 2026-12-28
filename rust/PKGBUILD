@@ -1,6 +1,6 @@
 pkgname=plume
-pkgver=0.1.0beta2
-pkgrel=9
+pkgver=0.3.0
+pkgrel=1
 pkgdesc='Plume — лёгкое рабочее окружение Wayland (Wayfire + Rust/GTK4)'
 arch=('x86_64')
 url='https://github.com/etern4llyfunny/plume'
@@ -9,7 +9,6 @@ depends=(
   'wayfire'
   'wlr-randr'
   'wdisplays'
-  'waybar'
   'mako'
   'swaybg'
   'gtk4'

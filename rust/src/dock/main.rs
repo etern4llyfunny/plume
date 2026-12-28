@@ -10,15 +10,18 @@ mod toplevel;
 use gtk::{Orientation, gio, glib, prelude::*};
 use layer::Edge;
 use model::{Item, Pin};
+use plume::panel::write_dock_state;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 use tile::{Tile, desktop_entry};
 use toplevel::Tracker;
 
 struct Dock {
     window: gtk::ApplicationWindow,
+    trigger: gtk::ApplicationWindow,
     bar: gtk::Box,
     scroll: gtk::ScrolledWindow,
     row: gtk::Box,
@@ -26,6 +29,13 @@ struct Dock {
     theme: gtk::IconTheme,
     css: gtk::CssProvider,
     edge: Cell<Edge>,
+    enabled: Cell<bool>,
+    autohide: Cell<bool>,
+    revealed: Cell<bool>,
+    hovered: Cell<bool>,
+    has_items: Cell<bool>,
+    icon_size: Cell<i32>,
+    hide_timer: RefCell<Option<glib::SourceId>>,
     context: Option<gio::AppLaunchContext>,
     tracker: Tracker,
     _app_monitor: gio::AppInfoMonitor,
@@ -52,6 +62,15 @@ impl Dock {
         let separator = gtk::Separator::new(Orientation::Vertical);
         separator.set_visible(false);
         row.append(&separator);
+
+        let trigger = gtk::ApplicationWindow::new(app);
+        trigger.add_css_class("plume-dock-win");
+        trigger.set_decorated(false);
+        layer::init_trigger(&trigger);
+        let strip = gtk::Box::new(Orientation::Horizontal, 0);
+        strip.add_css_class("plume-dock-trigger");
+        trigger.set_child(Some(&strip));
+
         let display = WidgetExt::display(&window);
         let theme = gtk::IconTheme::for_display(&display);
         let css = gtk::CssProvider::new();
@@ -70,6 +89,7 @@ impl Dock {
             });
             Self {
                 window,
+                trigger,
                 bar,
                 scroll,
                 row,
@@ -80,11 +100,47 @@ impl Dock {
                 tracker,
                 _app_monitor: app_monitor.clone(),
                 edge: Cell::new(Edge::Bottom),
+                enabled: Cell::new(true),
+                autohide: Cell::new(false),
+                revealed: Cell::new(false),
+                hovered: Cell::new(false),
+                has_items: Cell::new(false),
+                icon_size: Cell::new(32),
+                hide_timer: RefCell::new(None),
                 pins: RefCell::default(),
                 tiles: RefCell::default(),
                 popover: glib::WeakRef::new(),
             }
         });
+
+        // Hover controllers for autohide trigger strip and dock window.
+        let trig_motion = gtk::EventControllerMotion::new();
+        trig_motion.connect_enter(glib::clone!(
+            #[weak]
+            dock,
+            move |_, _, _| {
+                dock.on_pointer_enter();
+            }
+        ));
+        dock.trigger.add_controller(trig_motion);
+
+        let dock_motion = gtk::EventControllerMotion::new();
+        dock_motion.connect_enter(glib::clone!(
+            #[weak]
+            dock,
+            move |_, _, _| {
+                dock.on_pointer_enter();
+            }
+        ));
+        dock_motion.connect_leave(glib::clone!(
+            #[weak]
+            dock,
+            move |_| {
+                dock.on_pointer_leave();
+            }
+        ));
+        dock.bar.add_controller(dock_motion);
+
         plume::watch(
             &dock.window,
             "pinned",
@@ -131,21 +187,89 @@ impl Dock {
         dock
     }
 
+    fn cancel_hide(&self) {
+        if let Some(id) = self.hide_timer.take() {
+            id.remove();
+        }
+    }
+
+    fn on_pointer_enter(self: &Rc<Self>) {
+        self.hovered.set(true);
+        self.cancel_hide();
+        if self.autohide.get() && self.enabled.get() && self.has_items.get() {
+            self.revealed.set(true);
+            self.update_visibility();
+        }
+    }
+
+    fn on_pointer_leave(self: &Rc<Self>) {
+        self.hovered.set(false);
+        if !self.autohide.get() || self.popover.upgrade().is_some() {
+            return;
+        }
+        self.cancel_hide();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(380), move || {
+            if let Some(dock) = weak.upgrade() {
+                dock.hide_timer.replace(None);
+                if dock.autohide.get() && !dock.hovered.get() && dock.popover.upgrade().is_none() {
+                    dock.revealed.set(false);
+                    dock.update_visibility();
+                }
+            }
+        });
+        self.hide_timer.replace(Some(id));
+    }
+
+    fn update_visibility(&self) {
+        let active = self.enabled.get() && self.has_items.get();
+        let show_dock = active && (!self.autohide.get() || self.revealed.get());
+        let show_trigger = active && self.autohide.get() && !show_dock;
+        if show_dock {
+            self.window.present();
+        } else {
+            self.window.set_visible(false);
+        }
+        if show_trigger {
+            self.trigger.present();
+        } else {
+            self.trigger.set_visible(false);
+        }
+        write_dock_state(show_dock);
+    }
+
     fn configure(self: &Rc<Self>) {
         let path = glib::user_config_dir().join("plume/panel.ini");
-        let (edge, opacity) = layer::settings(&std::fs::read_to_string(path).unwrap_or_default());
+        let cfg = layer::settings(&std::fs::read_to_string(path).unwrap_or_default());
+        let btn_size = (cfg.icon_size + 16).max(36);
         self.css.load_from_string(&format!(
-            ".plume-dock-bar {{ background: alpha(@plume_base, {}.{:02}); }}",
-            opacity / 100,
-            opacity % 100
+            ".plume-dock-bar {{ background: alpha(@plume_base, {}.{:02}); }}\n\
+             button.plume-dock-item {{ min-width: {btn_size}px; min-height: {btn_size}px; }}\n\
+             .plume-dock-trigger {{ background: rgba(0, 0, 0, 0.01); min-width: 6px; min-height: 6px; }}",
+            cfg.opacity / 100,
+            cfg.opacity % 100
         ));
-        self.edge.set(edge);
-        edge.apply(&self.window, &self.bar, &self.row, &self.scroll);
-        self.separator.set_orientation(if edge.vertical() {
+        self.enabled.set(cfg.enabled);
+        self.autohide.set(cfg.autohide);
+        self.icon_size.set(cfg.icon_size);
+        if !cfg.autohide {
+            self.cancel_hide();
+            self.revealed.set(false);
+        }
+        self.edge.set(cfg.edge);
+        layer::set_exclusive_auto(&self.window, !cfg.autohide);
+        cfg.edge.apply(&self.window, &self.bar, &self.row, &self.scroll);
+        if let Some(strip) = self.trigger.child().and_downcast::<gtk::Box>() {
+            cfg.edge.apply_trigger(&self.trigger, &strip);
+        }
+        self.separator.set_orientation(if cfg.edge.vertical() {
             Orientation::Horizontal
         } else {
             Orientation::Vertical
         });
+        for tile in self.tiles.borrow().iter() {
+            tile.set_icon_size(cfg.icon_size);
+        }
         self.sync(true);
     }
 
@@ -164,6 +288,7 @@ impl Dock {
     fn sync(self: &Rc<Self>, force: bool) {
         let items = model::layout(&self.pins.borrow(), &self.tracker.windows());
         let edge = self.edge.get();
+        let icon_size = self.icon_size.get();
         let mut old = self.tiles.take();
         // Title and focus updates are frequent. Leave GTK children, their
         // textures and the open menu alone until the targets actually change.
@@ -181,6 +306,7 @@ impl Dock {
                 }
             }
             self.tiles.replace(old);
+            self.update_visibility();
             return;
         }
         self.close_menu();
@@ -199,11 +325,12 @@ impl Dock {
             {
                 let mut tile = old.remove(index);
                 tile.item = item;
+                tile.set_icon_size(icon_size);
                 self.row
                     .reorder_child_after(&tile.button, previous.as_ref());
                 tile
             } else {
-                let tile = Tile::new(self, item);
+                let tile = Tile::new(self, item, icon_size);
                 self.row.insert_child_after(&tile.button, previous.as_ref());
                 tile
             };
@@ -214,8 +341,9 @@ impl Dock {
         for tile in old {
             self.row.remove(&tile.button);
         }
+        self.has_items.set(previous.is_some());
         self.tiles.replace(tiles);
-        self.window.set_visible(previous.is_some());
+        self.update_visibility();
     }
 
     fn lookup(&self, button: &gtk::Button) -> Option<Item> {
@@ -259,6 +387,7 @@ impl Dock {
 
     fn menu(self: &Rc<Self>, button: &gtk::Button, item: &Item) {
         self.close_menu();
+        self.cancel_hide();
         let menu = gtk::Popover::new();
         menu.add_css_class("dock-menu");
         menu.set_position(self.edge.get().menu_position());
@@ -333,9 +462,16 @@ impl Dock {
         }
         menu.set_child(Some(&list));
         menu.set_parent(button);
-        menu.connect_closed(|menu| {
+        let dock_closed = Rc::downgrade(self);
+        menu.connect_closed(move |menu| {
             if menu.parent().is_some() {
                 menu.unparent();
+            }
+            if let Some(dock) = dock_closed.upgrade() {
+                dock.popover.set(None);
+                if dock.autohide.get() && !dock.hovered.get() {
+                    dock.on_pointer_leave();
+                }
             }
         });
         self.popover.set(Some(&menu));
@@ -345,7 +481,9 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
+        self.cancel_hide();
         self.close_menu();
+        write_dock_state(false);
     }
 }
 
@@ -355,6 +493,7 @@ fn main() -> glib::ExitCode {
         Some("org.ouvert.plume.dock"),
         gio::ApplicationFlags::empty(),
     );
+    let _hold = app.hold();
     let dock = Rc::new(OnceCell::new());
     app.connect_activate(glib::clone!(
         #[weak]

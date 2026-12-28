@@ -6,16 +6,19 @@ mod desktop;
 mod display_settings;
 pub mod history;
 pub mod json;
+pub mod keybindings;
 pub mod layer_shell;
 mod mixer;
 mod network;
 mod notifications;
+pub mod palette;
 pub mod panel;
 mod popup;
 pub mod runtime;
 pub mod sound;
 mod startup;
 pub mod terminal;
+pub mod toplevel;
 mod transfer;
 mod ui;
 
@@ -198,7 +201,15 @@ pub fn pref(file: &CStr, key: &CStr, fallback: &CStr) -> String {
 }
 
 pub fn is_light_theme() -> bool {
-    ui::pref_str("theme.ini", "mode", "dark") == "light"
+    ui::theme().light
+}
+
+pub fn theme_mode() -> String {
+    ui::theme().mode
+}
+
+pub fn theme_tint() -> String {
+    ui::theme().tint
 }
 
 pub fn panel_edge() -> PanelEdge {
@@ -211,6 +222,10 @@ pub fn default_wallpaper(light: bool) -> PathBuf {
 
 pub fn default_wallpaper_for(light: bool, accent: &str) -> PathBuf {
     ui::default_wallpaper_for(light, accent)
+}
+
+pub fn default_wallpaper_for_mode(mode: &str, accent: &str) -> PathBuf {
+    ui::default_wallpaper_for_mode(mode, accent)
 }
 
 pub fn theme_wallpaper() -> PathBuf {

@@ -119,16 +119,37 @@ fn apply_panel_logo_pref(app: &SettingsApp, logo: &str, logo_file: Option<&str>)
     }
 }
 
+pub fn is_effective_light(app: &SettingsApp) -> bool {
+    let mode = app.mode.borrow();
+    mode.as_str() == "light"
+        || (mode.as_str() == "custom" && plume::palette::is_light_tint(&app.tint.borrow()))
+}
+
 pub fn apply_window_css(app: &SettingsApp) {
-    let light = app.mode.borrow().as_str() == "light";
-    if let (Some(btn_dark), Some(btn_light)) =
-        (app.btn_dark.borrow().as_ref(), app.btn_light.borrow().as_ref())
-    {
-        if light {
-            btn_light.set_active(true);
-        } else {
-            btn_dark.set_active(true);
+    let mode = app.mode.borrow().clone();
+    if let (Some(btn_dark), Some(btn_light), Some(btn_purple), Some(btn_custom)) = (
+        app.btn_dark.borrow().as_ref(),
+        app.btn_light.borrow().as_ref(),
+        app.btn_purple.borrow().as_ref(),
+        app.btn_custom.borrow().as_ref(),
+    ) {
+        match mode.as_str() {
+            "light" => btn_light.set_active(true),
+            "purple" => btn_purple.set_active(true),
+            "custom" => btn_custom.set_active(true),
+            _ => btn_dark.set_active(true),
         }
+    }
+    if let Some(row) = app.tint_row.borrow().as_ref() {
+        row.set_visible(mode == "custom");
+    }
+    if let Some(provider) = app.tint_css.borrow().as_ref() {
+        let tint = app.tint.borrow();
+        provider.load_from_string(&format!("button.ps-tint-btn {{ background: {tint}; }}"));
+    }
+    if let Some(btn) = app.tint_btn.borrow().as_ref() {
+        let tint = app.tint.borrow();
+        btn.set_tooltip_text(Some(&format!("Основной цвет темы: {tint}")));
     }
     let accent = app.accent.borrow().clone();
     let mut custom = true;
@@ -198,7 +219,7 @@ fn refresh_window_mask_preview(app: &SettingsApp, override_mask: Option<&shape_e
     let Some(pic) = app.win_mask_preview.borrow().clone() else {
         return;
     };
-    let light = app.mode.borrow().as_str() == "light";
+    let light = is_effective_light(app);
     let accent = app.accent.borrow().clone();
     let tex = match override_mask {
         Some(mask) => shape_editor::render_mask_preview(mask, 72, &accent, light),
@@ -311,7 +332,7 @@ fn open_custom_shape_dialog(app: &Rc<SettingsApp>) {
     let Some(win) = app.window.borrow().clone() else {
         return;
     };
-    let light = app.mode.borrow().as_str() == "light";
+    let light = is_effective_light(app);
     let accent = app.accent.borrow().clone();
     let app_weak = Rc::downgrade(app);
     shape_editor::open_shape_editor(win.upcast_ref::<gtk::Window>(), &accent, light, move |_, mask| {
@@ -332,14 +353,16 @@ fn open_custom_shape_dialog(app: &Rc<SettingsApp>) {
 fn save_and_apply_theme(app: &SettingsApp) -> bool {
     let ini = config_dir().join("theme.ini");
     let body = format!(
-        "mode={}\naccent={}\n",
+        "mode={}\naccent={}\ntint={}\n",
         app.mode.borrow(),
-        app.accent.borrow()
+        app.accent.borrow(),
+        app.tint.borrow()
     );
     if let Err(err) = super::model::write_private_file(&ini, &body) {
-        let (mode, accent) = load_theme_state();
+        let (mode, accent, tint) = load_theme_state();
         app.mode.replace(mode);
         app.accent.replace(accent);
+        app.tint.replace(tint);
         apply_window_css(app);
         show_error(app, &err.to_string());
         return false;
@@ -362,9 +385,9 @@ pub fn update_wall_preview(app: &SettingsApp) {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && Path::new(s).is_file());
-    let light = app.mode.borrow().as_str() == "light";
+    let mode = app.mode.borrow().clone();
     let accent = app.accent.borrow().clone();
-    let automatic = plume::default_wallpaper_for(light, &accent);
+    let automatic = plume::default_wallpaper_for_mode(&mode, &accent);
     let (path, mut title) = match custom {
         Some(ref custom_path) => {
             let base = Path::new(custom_path)
@@ -452,6 +475,35 @@ fn on_panel_apply(app: &SettingsApp) {
         .borrow()
         .as_ref()
         .map_or(100, |s| s.value().round() as i32);
+    let dock_enabled = app
+        .dock_enabled
+        .borrow()
+        .as_ref()
+        .is_none_or(gtk::Switch::is_active);
+    let dock_pos_idx = app
+        .dock_position
+        .borrow()
+        .as_ref()
+        .map_or(0, |d| d.selected() as usize);
+    let dock_position = plume::panel::DOCK_POSITIONS
+        .get(dock_pos_idx)
+        .copied()
+        .unwrap_or("opposite");
+    let dock_autohide = app
+        .dock_autohide
+        .borrow()
+        .as_ref()
+        .is_some_and(gtk::Switch::is_active);
+    let dock_icon_size = app
+        .dock_icon_size
+        .borrow()
+        .as_ref()
+        .map_or(32, |s| s.value().round() as i64);
+    let tb_when_hidden = app
+        .taskbar_when_dock_hidden
+        .borrow()
+        .as_ref()
+        .is_some_and(gtk::Switch::is_active);
     let launcher_scale = app
         .launcher_scale
         .borrow()
@@ -488,7 +540,12 @@ fn on_panel_apply(app: &SettingsApp) {
     cfg.logo_file = valid_custom_logo;
     cfg.scale = scale as i64;
     cfg.opacity = opacity as i64;
+    cfg.dock_enabled = dock_enabled;
+    cfg.dock_position = dock_position.to_owned();
+    cfg.dock_autohide = dock_autohide;
+    cfg.dock_icon_size = dock_icon_size.clamp(24, 64);
     cfg.dock_opacity = dock_opacity as i64;
+    cfg.taskbar_only_when_dock_hidden = tb_when_hidden;
     cfg.set_module_present("memory", memory);
     cfg.launcher_scale = launcher_scale as i64;
     cfg.launcher_opacity = launcher_opacity as i64;
@@ -551,6 +608,118 @@ fn percent_scale(min: f64, max: f64, initial: f64) -> gtk::Scale {
     scale
 }
 
+fn sync_panel_widgets_from_cfg(app: &SettingsApp, cfg: &plume::panel::PanelConfig) {
+    const POS: &[&str] = &["top", "bottom", "left", "right"];
+    if let (Some(dd), Some(idx)) = (
+        app.panel_position.borrow().as_ref(),
+        POS.iter().position(|p| *p == cfg.position),
+    ) {
+        dd.set_selected(idx as u32);
+    }
+    if let Some(sc) = app.panel_scale.borrow().as_ref() {
+        sc.set_value(cfg.scale as f64);
+    }
+    if let Some(sc) = app.panel_opacity.borrow().as_ref() {
+        sc.set_value(cfg.opacity as f64);
+    }
+    if let Some(sw) = app.panel_memory.borrow().as_ref() {
+        sw.set_active(cfg.contains_module("memory"));
+    }
+    if let Some(sw) = app.dock_enabled.borrow().as_ref() {
+        sw.set_active(cfg.dock_enabled);
+    }
+    if let (Some(dd), Some(idx)) = (
+        app.dock_position.borrow().as_ref(),
+        plume::panel::DOCK_POSITIONS.iter().position(|p| *p == cfg.dock_position),
+    ) {
+        dd.set_selected(idx as u32);
+    }
+    if let Some(sw) = app.dock_autohide.borrow().as_ref() {
+        sw.set_active(cfg.dock_autohide);
+    }
+    if let Some(sc) = app.dock_icon_size.borrow().as_ref() {
+        sc.set_value(cfg.dock_icon_size as f64);
+    }
+    if let Some(sc) = app.dock_opacity.borrow().as_ref() {
+        sc.set_value(cfg.dock_opacity as f64);
+    }
+    if let Some(sw) = app.taskbar_when_dock_hidden.borrow().as_ref() {
+        sw.set_active(cfg.taskbar_only_when_dock_hidden);
+    }
+    if let Some(sc) = app.launcher_scale.borrow().as_ref() {
+        sc.set_value(cfg.launcher_scale as f64);
+    }
+    if let Some(sc) = app.launcher_opacity.borrow().as_ref() {
+        sc.set_value(cfg.launcher_opacity as f64);
+    }
+    if let Some(sw) = app.popup_mode_switch.borrow().as_ref() {
+        sw.set_active(cfg.popup_mode == "individual");
+    }
+    if let Some(sc) = app.popup_scale.borrow().as_ref() {
+        sc.set_value(cfg.popup_scale as f64);
+    }
+    if let Some(sc) = app.popup_opacity.borrow().as_ref() {
+        sc.set_value(cfg.popup_opacity as f64);
+    }
+    let scales = app.popup_scales.borrow();
+    let opacities = app.popup_opacities.borrow();
+    for i in 0..4 {
+        if let Some(sc) = scales[i].as_ref() {
+            sc.set_value(cfg.popup_scales[i] as f64);
+        }
+        if let Some(sc) = opacities[i].as_ref() {
+            sc.set_value(cfg.popup_opacities[i] as f64);
+        }
+    }
+    if let Some(btn) = app.apply_panel.borrow().as_ref() {
+        btn.set_sensitive(false);
+    }
+    if let Some(lbl) = app.panel_status_label.borrow().as_ref() {
+        lbl.set_text("Профиль применён");
+    }
+}
+
+fn apply_windows_profile(app: &Rc<SettingsApp>, shape: Option<&str>, radius: Option<i64>, act: Option<i64>, inact: Option<i64>) {
+    app.win_loading.set(true);
+    if let Some(v) = act
+        && let Some(sc) = app.win_active_opacity.borrow().as_ref()
+    {
+        sc.set_value((v.clamp(20, 100)) as f64);
+    }
+    if let Some(v) = inact
+        && let Some(sc) = app.win_inactive_opacity.borrow().as_ref()
+    {
+        sc.set_value((v.clamp(20, 100)) as f64);
+    }
+    if let Some(v) = radius
+        && let Some(sc) = app.win_radius_scale.borrow().as_ref()
+    {
+        sc.set_value((v.clamp(2, 48)) as f64);
+    }
+    if let Some(sh) = shape {
+        match normalize_window_shape(Some(sh)) {
+            "sharp" => {
+                if let Some(b) = app.win_shape_sharp.borrow().as_ref() {
+                    b.set_active(true);
+                }
+            }
+            "custom" => {
+                if let Some(b) = app.win_shape_custom.borrow().as_ref() {
+                    b.set_active(true);
+                }
+            }
+            _ => {
+                if let Some(b) = app.win_shape_rounded.borrow().as_ref() {
+                    b.set_active(true);
+                }
+            }
+        }
+    }
+    app.win_loading.set(false);
+    update_window_shape_rows(app);
+    schedule_windows_apply(app, true);
+}
+
 fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
     let Some(flow) = app.profiles_flow.borrow().clone() else {
         return;
@@ -572,6 +741,29 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                     apply_panel_logo_pref(&app, logo, None);
                 } else if current_panel_logo(&app) == "ouvert" {
                     apply_panel_logo_pref(&app, "mono", None);
+                }
+                if let Some(preset) = profile.panel_preset {
+                    let mut cfg = plume::panel::PanelConfig::load();
+                    plume::panel::apply_preset(&mut cfg, preset);
+                    if cfg.save().is_ok() {
+                        sync_panel_widgets_from_cfg(&app, &cfg);
+                        if std::env::var_os("PLUME_RUNTIME").is_some() {
+                            plume::start(c"plume-apply-theme", Some(c"--panel"));
+                        }
+                    }
+                }
+                if profile.win_shape.is_some()
+                    || profile.win_radius.is_some()
+                    || profile.win_active_opacity.is_some()
+                    || profile.win_inactive_opacity.is_some()
+                {
+                    apply_windows_profile(
+                        &app,
+                        profile.win_shape,
+                        profile.win_radius,
+                        profile.win_active_opacity,
+                        profile.win_inactive_opacity,
+                    );
                 }
                 if save_and_apply_theme(&app) {
                     if let Some(wall_file) = profile.wallpaper {
@@ -623,8 +815,38 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                 if let Some(accent) = data.accent {
                     app.accent.replace(accent);
                 }
+                if let Some(tint) = data.tint {
+                    app.tint.replace(tint);
+                }
                 if let Some(logo) = data.logo {
                     apply_panel_logo_pref(&app, &logo, data.logo_file.as_deref());
+                }
+                if !data.panel_kv.is_empty() {
+                    let map: std::collections::HashMap<String, String> =
+                        data.panel_kv.into_iter().collect();
+                    let cfg = plume::panel::PanelConfig::from_map(&map);
+                    if cfg.save().is_ok() {
+                        sync_panel_widgets_from_cfg(&app, &cfg);
+                        if std::env::var_os("PLUME_RUNTIME").is_some() {
+                            plume::start(c"plume-apply-theme", Some(c"--panel"));
+                        }
+                    }
+                }
+                if !data.windows_kv.is_empty() {
+                    let get = |key: &str| {
+                        data.windows_kv
+                            .iter()
+                            .find(|(k, _)| k == key)
+                            .map(|(_, v)| v.as_str())
+                    };
+                    let num = |key: &str| get(key).and_then(|v| v.parse::<i64>().ok());
+                    apply_windows_profile(
+                        &app,
+                        get("shape"),
+                        num("corner_radius"),
+                        num("active_opacity"),
+                        num("inactive_opacity"),
+                    );
                 }
                 if !save_and_apply_theme(&app) {
                     return;
@@ -850,7 +1072,11 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     modes.set_homogeneous(true);
     let btn_dark = mode_button("weather-clear-night-symbolic", "Тёмная");
     let btn_light = mode_button("weather-clear-symbolic", "Светлая");
+    let btn_purple = mode_button("color-select-symbolic", "Фиолетовая");
+    let btn_custom = mode_button("applications-graphics-symbolic", "Своя");
     btn_dark.set_group(Some(&btn_light));
+    btn_purple.set_group(Some(&btn_light));
+    btn_custom.set_group(Some(&btn_light));
     btn_dark.connect_toggled(glib::clone!(
         #[weak]
         app,
@@ -881,12 +1107,107 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             }
         }
     ));
+    btn_purple.connect_toggled(glib::clone!(
+        #[weak]
+        app,
+        move |btn| {
+            if btn.is_active() && app.mode.borrow().as_str() != "purple" {
+                app.mode.replace("purple".to_owned());
+                if save_and_apply_theme(&app)
+                    && let Err(err) = plume::sync_wallpaper_for_mode(false)
+                {
+                    show_error(&app, err.message());
+                }
+                update_wall_preview(&app);
+            }
+        }
+    ));
+    btn_custom.connect_toggled(glib::clone!(
+        #[weak]
+        app,
+        move |btn| {
+            if btn.is_active() && app.mode.borrow().as_str() != "custom" {
+                app.mode.replace("custom".to_owned());
+                let is_light = plume::palette::is_light_tint(&app.tint.borrow());
+                if save_and_apply_theme(&app)
+                    && let Err(err) = plume::sync_wallpaper_for_mode(is_light)
+                {
+                    show_error(&app, err.message());
+                }
+                update_wall_preview(&app);
+            }
+        }
+    ));
     modes.append(&btn_light);
     modes.append(&btn_dark);
+    modes.append(&btn_purple);
+    modes.append(&btn_custom);
     setting_row(&style, "Тема", &modes);
+
+    let tint_controls = gtk::Box::new(Orientation::Horizontal, 8);
+    tint_controls.set_valign(Align::Center);
+    let tint_btn = gtk::Button::new();
+    tint_btn.add_css_class("ps-swatch");
+    tint_btn.add_css_class("ps-tint-btn");
+    tint_btn.set_valign(Align::Center);
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 5,
+        );
+        app.tint_css.replace(Some(provider));
+    }
+    let tint_pick = gtk::Button::with_label("Выбрать оттенок…");
+    tint_pick.add_css_class("ps-btn");
+    let open_tint_picker = glib::clone!(
+        #[weak]
+        app,
+        move |_: &gtk::Button| {
+            let dlg = gtk::ColorDialog::builder()
+                .title("Основной цвет темы")
+                .with_alpha(false)
+                .build();
+            let cur = gdk::RGBA::parse(app.tint.borrow().as_str())
+                .unwrap_or_else(|_| gdk::RGBA::new(0.43, 0.16, 0.85, 1.0));
+            let win = app.window.borrow().clone();
+            dlg.choose_rgba(win.as_ref(), Some(&cur), gio::Cancellable::NONE, glib::clone!(
+                #[weak]
+                app,
+                move |res| {
+                    if let Ok(rgba) = res {
+                        let r = clamp_byte(rgba.red() as f64 * 255.0);
+                        let g = clamp_byte(rgba.green() as f64 * 255.0);
+                        let b = clamp_byte(rgba.blue() as f64 * 255.0);
+                        app.tint.replace(format!("#{r:02x}{g:02x}{b:02x}"));
+                        app.mode.replace("custom".to_owned());
+                        let is_light = plume::palette::is_light_tint(&app.tint.borrow());
+                        if save_and_apply_theme(&app)
+                            && let Err(err) = plume::sync_wallpaper_for_mode(is_light)
+                        {
+                            show_error(&app, err.message());
+                        }
+                        update_wall_preview(&app);
+                    }
+                }
+            ));
+        }
+    );
+    tint_btn.connect_clicked(open_tint_picker.clone());
+    tint_pick.connect_clicked(open_tint_picker);
+    tint_controls.append(&tint_btn);
+    tint_controls.append(&tint_pick);
+    let tint_row = setting_row(&style, "Свой цвет темы", &tint_controls);
+    tint_row.set_visible(app.mode.borrow().as_str() == "custom");
+
     style.append(&gtk::Separator::new(Orientation::Horizontal));
     app.btn_dark.replace(Some(btn_dark));
     app.btn_light.replace(Some(btn_light));
+    app.btn_purple.replace(Some(btn_purple));
+    app.btn_custom.replace(Some(btn_custom));
+    app.tint_btn.replace(Some(tint_btn));
+    app.tint_row.replace(Some(tint_row));
 
     let colors = gtk::Box::new(Orientation::Horizontal, 8);
     let mut swatches = [const { None }; 6];
@@ -1184,6 +1505,9 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                 if let Some(sw) = app_cb.panel_memory.borrow().as_ref() {
                     sw.set_active(saved.contains_module("memory"));
                 }
+                if let Some(sw) = app_cb.taskbar_when_dock_hidden.borrow().as_ref() {
+                    sw.set_active(saved.taskbar_only_when_dock_hidden);
+                }
                 if let Some(lbl) = app_cb.panel_status_label.borrow().as_ref() {
                     lbl.set_text("Настройки панели сохранены");
                 }
@@ -1299,7 +1623,70 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     setting_row(&panel, "Показывать загрузку ОЗУ", &panel_memory);
     let panel_scale = panel_slider(app, &panel, "Масштаб панели", "scale", 75.0, 150.0);
     let panel_opacity = panel_slider(app, &panel, "Непрозрачность панели", "opacity", 20.0, 100.0);
+
+    let panel_cfg = plume::panel::PanelConfig::load();
+    panel.append(&gtk::Separator::new(Orientation::Horizontal));
+    panel.append(&plume::label("Док", "ps-card-title"));
+
+    let dock_enabled = gtk::Switch::new();
+    dock_enabled.set_active(panel_cfg.dock_enabled);
+    dock_enabled.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(&panel, "Показывать док", &dock_enabled);
+
+    let dock_position = gtk::DropDown::from_strings(plume::panel::DOCK_POSITION_LABELS);
+    let dp_idx = plume::panel::DOCK_POSITIONS
+        .iter()
+        .position(|p| *p == panel_cfg.dock_position)
+        .unwrap_or(0) as u32;
+    dock_position.set_selected(dp_idx);
+    dock_position.connect_selected_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(&panel, "Положение дока", &dock_position);
+
+    let dock_autohide = gtk::Switch::new();
+    dock_autohide.set_active(panel_cfg.dock_autohide);
+    dock_autohide.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(&panel, "Автоматически скрывать док", &dock_autohide);
+
+    let dock_icon_size = gtk::Scale::with_range(Orientation::Horizontal, 24.0, 64.0, 2.0);
+    dock_icon_size.set_value(panel_cfg.dock_icon_size as f64);
+    dock_icon_size.set_draw_value(true);
+    dock_icon_size.set_value_pos(gtk::PositionType::Right);
+    dock_icon_size.set_hexpand(true);
+    dock_icon_size.set_width_request(180);
+    dock_icon_size.set_format_value_func(|_, v| format!("{:.0} px", v));
+    dock_icon_size.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(&panel, "Размер иконок дока", &dock_icon_size);
+
     let dock_opacity = panel_slider(app, &panel, "Непрозрачность дока", "dock_opacity", 20.0, 100.0);
+
+    let taskbar_when_dock_hidden = gtk::Switch::new();
+    taskbar_when_dock_hidden.set_active(panel_cfg.taskbar_only_when_dock_hidden);
+    taskbar_when_dock_hidden.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    setting_row(
+        &panel,
+        "Открытые окна в панели только когда док скрыт",
+        &taskbar_when_dock_hidden,
+    );
 
     panel.append(&gtk::Separator::new(Orientation::Horizontal));
     panel.append(&plume::label("Меню приложений", "ps-card-title"));
@@ -1450,7 +1837,12 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     app.panel_memory.replace(Some(panel_memory));
     app.panel_scale.replace(Some(panel_scale));
     app.panel_opacity.replace(Some(panel_opacity));
+    app.dock_enabled.replace(Some(dock_enabled));
+    app.dock_position.replace(Some(dock_position));
+    app.dock_autohide.replace(Some(dock_autohide));
+    app.dock_icon_size.replace(Some(dock_icon_size));
     app.dock_opacity.replace(Some(dock_opacity));
+    app.taskbar_when_dock_hidden.replace(Some(taskbar_when_dock_hidden));
     app.launcher_scale.replace(Some(launcher_scale));
     app.launcher_opacity.replace(Some(launcher_opacity));
     app.popup_mode_switch.replace(Some(popup_mode_switch));
@@ -1494,14 +1886,27 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             let wall = app.cur_wall.borrow().clone().unwrap_or_default();
             let logo = current_panel_logo(&app);
             let mut body = format!(
-                "name={name}\nmode={}\naccent={}\nwallpaper={wall}\nlogo={logo}\n",
+                "name={name}\nmode={}\naccent={}\ntint={}\nwallpaper={wall}\nlogo={logo}\n",
                 app.mode.borrow(),
-                app.accent.borrow()
+                app.accent.borrow(),
+                app.tint.borrow(),
             );
             if logo == "custom"
                 && let Some(path) = valid_custom_logo_path(app.panel_logo_file.borrow().as_deref())
             {
                 body.push_str(&format!("logo_file={}\n", path.to_string_lossy()));
+            }
+            let panel_ini = plume::panel::PanelConfig::load().to_ini();
+            body.push_str("\n[panel]\n");
+            body.push_str(&panel_ini);
+            if let Ok(win_ini) = fs::read_to_string(config_dir().join("windows.ini"))
+                && !win_ini.trim().is_empty()
+            {
+                body.push_str("\n[windows]\n");
+                body.push_str(&win_ini);
+                if !win_ini.ends_with('\n') {
+                    body.push('\n');
+                }
             }
             if let Err(err) = super::model::write_private_file(&fpath, &body) {
                 show_error(&app, &err.to_string());

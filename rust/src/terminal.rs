@@ -235,6 +235,22 @@ fn apply_scheme(prefs: &mut Prefs) {
     if prefs.scheme == SCHEME_CUSTOM {
         return;
     }
+    if prefs.scheme == SCHEME_SYSTEM {
+        let t = ui::theme();
+        if t.mode == "purple" {
+            prefs.foreground = gdk::RGBA::parse("#faf5ff").unwrap();
+            prefs.background = gdk::RGBA::parse("#2a1847").unwrap();
+            prefs.cursor = gdk::RGBA::parse("#c084fc").unwrap();
+            return;
+        }
+        if t.mode == "custom" {
+            let tokens = crate::palette::custom_tokens(&t.tint);
+            prefs.foreground = gdk::RGBA::parse(&tokens["fg"]).unwrap();
+            prefs.background = gdk::RGBA::parse(&tokens["base"]).unwrap();
+            prefs.cursor = gdk::RGBA::parse(&t.accent).unwrap();
+            return;
+        }
+    }
     let idx = if prefs.scheme == SCHEME_SYSTEM {
         if ui::theme().light {
             SCHEME_LIGHT
@@ -544,9 +560,7 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
     // Intercept paste-clipboard to confirm multiline pastes.
     let term_paste = terminal.downgrade();
     terminal.connect_local("paste-clipboard", false, move |_| {
-        let Some(term_paste) = term_paste.upgrade() else {
-            return None;
-        };
+        let term_paste = term_paste.upgrade()?;
         let confirm = unsafe {
             term_paste
                 .data::<bool>("confirm-paste")
@@ -1307,12 +1321,8 @@ pub fn connect_exit(terminal: &gtk::Widget, callback: impl Fn(i32) + 'static) {
 pub fn connect_title(terminal: &gtk::Widget, callback: impl Fn(&str) + 'static) {
     let term = terminal.downgrade();
     terminal.connect_local("termprop-changed::xterm.title", false, move |values| {
-        let Some(term) = term.upgrade() else {
-            return None;
-        };
-        if term.root().is_none() {
-            return None;
-        }
+        let term = term.upgrade()?;
+        term.root()?;
         let prop = values
             .get(1)
             .and_then(|v| v.get::<String>().ok())
@@ -1352,7 +1362,7 @@ pub fn spawn(
             let widget: gtk::Widget = unsafe { from_glib_none(terminal) };
             if widget.root().is_some() {
                 let result = if error.is_null() {
-                    Ok(pid as i32)
+                    Ok(pid)
                 } else {
                     let msg = unsafe { CStr::from_ptr((*error).message) }
                         .to_string_lossy()

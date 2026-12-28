@@ -15,6 +15,7 @@ const PROTECTED_COMMS: &[&str] = &[
     "plume-services",
     "plume-desktop",
     "plume-dock",
+    "plume-panel",
     "waybar",
     "mako",
     "Xwayland",

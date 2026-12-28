@@ -19,7 +19,7 @@ impl TileKind {
             Self::Wifi => "Wi-Fi",
             Self::Bluetooth => "Bluetooth",
             Self::Quiet => "Не беспокоить",
-            Self::Dark => "Тёмная тема",
+            Self::Dark => "Тема",
         }
     }
 
@@ -102,6 +102,43 @@ fn parse_status(kind: TileKind, output: Option<&str>, is_light: bool) -> TileVie
     }
 }
 
+fn theme_tile_view(mode: &str) -> TileView {
+    match mode {
+        "light" => TileView {
+            available: true,
+            active: false,
+            icon: "weather-clear-symbolic",
+            hint: "Светлая",
+        },
+        "purple" => TileView {
+            available: true,
+            active: true,
+            icon: "color-select-symbolic",
+            hint: "Фиолетовая",
+        },
+        "custom" => TileView {
+            available: true,
+            active: true,
+            icon: "applications-graphics-symbolic",
+            hint: "Своя",
+        },
+        _ => TileView {
+            available: true,
+            active: true,
+            icon: "weather-clear-night-symbolic",
+            hint: "Тёмная",
+        },
+    }
+}
+
+fn next_theme_mode(current: &str) -> &'static str {
+    match current {
+        "light" => "dark",
+        "dark" => "purple",
+        _ => "light",
+    }
+}
+
 struct Tile {
     kind: TileKind,
     button: gtk::Button,
@@ -133,7 +170,7 @@ impl Tile {
 
     fn refresh(self: &Rc<Self>) {
         let Some(argv) = self.kind.query_argv() else {
-            self.apply(parse_status(self.kind, Some(""), plume::is_light_theme()));
+            self.apply(theme_tile_view(&plume::theme_mode()));
             return;
         };
         let weak = Rc::downgrade(self);
@@ -148,14 +185,16 @@ impl Tile {
         let active = self.active.get();
         let action = if active { "off" } else { "on" };
         if self.kind == TileKind::Dark {
-            let prev_mode = if active { c"dark" } else { c"light" };
-            let next_mode = if active { c"light" } else { c"dark" };
-            if plume::set_pref(c"theme.ini", c"mode", next_mode).is_err() {
+            let prev = plume::theme_mode();
+            let next = next_theme_mode(&prev);
+            let prev_c = std::ffi::CString::new(prev.as_str()).unwrap_or_else(|_| c"dark".into());
+            let next_c = std::ffi::CString::new(next).unwrap_or_else(|_| c"light".into());
+            if plume::set_pref(c"theme.ini", c"mode", &next_c).is_err() {
                 self.error.set_visible(true);
                 return;
             }
-            if plume::sync_wallpaper_for_mode(active).is_err() {
-                let _ = plume::set_pref(c"theme.ini", c"mode", prev_mode);
+            if plume::sync_wallpaper_for_mode(next == "light").is_err() {
+                let _ = plume::set_pref(c"theme.ini", c"mode", &prev_c);
                 self.error.set_visible(true);
                 return;
             }
@@ -172,7 +211,7 @@ impl Tile {
                     }
                 });
             } else {
-                let _ = plume::set_pref(c"theme.ini", c"mode", prev_mode);
+                let _ = plume::set_pref(c"theme.ini", c"mode", &prev_c);
                 self.error.set_visible(true);
                 self.refresh();
             }
@@ -327,6 +366,25 @@ fn activate(app: &gtk::Application) {
         c"Системный монитор",
         c"plume-monitor",
     );
+    let dock_btn = gtk::Button::with_label("Док");
+    dock_btn.set_tooltip_text(Some("Показать или скрыть док"));
+    let sync_dock_btn = |btn: &gtk::Button, enabled: bool| {
+        if enabled {
+            btn.add_css_class("selected");
+        } else {
+            btn.remove_css_class("selected");
+        }
+    };
+    sync_dock_btn(&dock_btn, plume::panel::PanelConfig::load().dock_enabled);
+    dock_btn.connect_clicked(move |btn| {
+        let mut cfg = plume::panel::PanelConfig::load();
+        cfg.dock_enabled = !cfg.dock_enabled;
+        if cfg.save().is_ok() {
+            sync_dock_btn(btn, cfg.dock_enabled);
+            plume::start(c"plume-apply-theme", Some(c"--panel"));
+        }
+    });
+    links.append(&dock_btn);
     let spacer = gtk::Box::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     links.append(&spacer);
@@ -379,5 +437,11 @@ mod tests {
         assert!(dark.available && dark.active);
         let light = parse_status(TileKind::Dark, Some(""), true);
         assert!(light.available && !light.active);
+        assert_eq!(theme_tile_view("purple").hint, "Фиолетовая");
+        assert_eq!(theme_tile_view("custom").hint, "Своя");
+        assert_eq!(next_theme_mode("light"), "dark");
+        assert_eq!(next_theme_mode("dark"), "purple");
+        assert_eq!(next_theme_mode("purple"), "light");
+        assert_eq!(next_theme_mode("custom"), "light");
     }
 }

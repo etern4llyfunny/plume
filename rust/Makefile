@@ -5,6 +5,7 @@ WF_DECOR = $(shell pkg-config --cflags --libs wayfire pangocairo cairo pixman-1 
 BINS = target/release/plume-screenshot-ui target/release/plume-monitor \
        target/release/plume-calendar target/release/plume-power \
        target/release/plume-launcher target/release/plume-dock \
+       target/release/plume-panel \
        target/release/plume-autostart target/release/plume-clip \
        target/release/plume-desktop target/release/plume-image \
        target/release/plume-text target/release/plume-audio \

@@ -164,6 +164,7 @@ fn main() -> ExitCode {
         "plume-apply-theme",
         "plume-pinned",
         "plume-desktop",
+        "plume-panel",
         "plume-launcher",
         "plume-dock",
         "plume-power",
@@ -206,7 +207,6 @@ fn main() -> ExitCode {
     let _cleanup = RtCleanup(rt_dir.clone());
 
     for sub in [
-        "waybar",
         "wayfire",
         "mako",
         "share/themes/Plume/gtk-3.0",
@@ -289,15 +289,6 @@ fn main() -> ExitCode {
         && env::var("WLR_NO_HARDWARE_CURSORS").ok().filter(|s| !s.is_empty()).is_none()
     {
         unsafe { env::set_var("WLR_NO_HARDWARE_CURSORS", "1") };
-    }
-
-    if fs::copy(
-        root.join("config/waybar/config.jsonc"),
-        rt_dir.join("waybar/config.jsonc"),
-    )
-    .is_err()
-    {
-        return ExitCode::from(1);
     }
 
     unsafe {

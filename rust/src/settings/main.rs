@@ -199,7 +199,7 @@ const PAGES: &[PageDef] = &[
         keywords: "версия ядро дистрибутив обновления pacman plume",
         new_group: false,
         build: |app| system::build_system_page(app).upcast(),
-        refresh: None,
+        refresh: Some(system::refresh_system_info),
     },
 ];
 
@@ -219,9 +219,15 @@ pub struct SettingsApp {
     // Внешний вид
     pub mode: RefCell<String>,
     pub accent: RefCell<String>,
+    pub tint: RefCell<String>,
     pub cur_wall: RefCell<Option<String>>,
     pub btn_dark: RefCell<Option<gtk::ToggleButton>>,
     pub btn_light: RefCell<Option<gtk::ToggleButton>>,
+    pub btn_purple: RefCell<Option<gtk::ToggleButton>>,
+    pub btn_custom: RefCell<Option<gtk::ToggleButton>>,
+    pub tint_row: RefCell<Option<gtk::Box>>,
+    pub tint_btn: RefCell<Option<gtk::Button>>,
+    pub tint_css: RefCell<Option<gtk::CssProvider>>,
     pub swatch_btns: RefCell<[Option<gtk::Button>; 6]>,
     pub custom_swatch: RefCell<Option<gtk::Button>>,
     pub apply_panel: RefCell<Option<gtk::Button>>,
@@ -238,7 +244,12 @@ pub struct SettingsApp {
     pub panel_scale: RefCell<Option<gtk::Scale>>,
     pub panel_opacity: RefCell<Option<gtk::Scale>>,
     pub panel_memory: RefCell<Option<gtk::Switch>>,
+    pub dock_enabled: RefCell<Option<gtk::Switch>>,
+    pub dock_position: RefCell<Option<gtk::DropDown>>,
+    pub dock_autohide: RefCell<Option<gtk::Switch>>,
+    pub dock_icon_size: RefCell<Option<gtk::Scale>>,
     pub dock_opacity: RefCell<Option<gtk::Scale>>,
+    pub taskbar_when_dock_hidden: RefCell<Option<gtk::Switch>>,
     pub launcher_scale: RefCell<Option<gtk::Scale>>,
     pub launcher_opacity: RefCell<Option<gtk::Scale>>,
     pub popup_mode_switch: RefCell<Option<gtk::Switch>>,
@@ -345,6 +356,9 @@ pub struct SettingsApp {
 
     // Система
     pub about_logo: RefCell<Option<gtk::Image>>,
+    pub system_kernel_label: RefCell<Option<gtk::Label>>,
+    pub system_compositor_label: RefCell<Option<gtk::Label>>,
+    pub system_components_label: RefCell<Option<gtk::Label>>,
     pub system_updates_label: RefCell<Option<gtk::Label>>,
     pub system_updates_list: RefCell<Option<gtk::Box>>,
     pub system_updates_button: RefCell<Option<gtk::Button>>,
@@ -379,9 +393,15 @@ impl SettingsApp {
             row_keywords: RefCell::new(HashMap::new()),
             mode: RefCell::new("dark".to_owned()),
             accent: RefCell::new("#2f7fe6".to_owned()),
+            tint: RefCell::new("#6d28d9".to_owned()),
             cur_wall: RefCell::new(None),
             btn_dark: RefCell::new(None),
             btn_light: RefCell::new(None),
+            btn_purple: RefCell::new(None),
+            btn_custom: RefCell::new(None),
+            tint_row: RefCell::new(None),
+            tint_btn: RefCell::new(None),
+            tint_css: RefCell::new(None),
             swatch_btns: RefCell::new([const { None }; 6]),
             custom_swatch: RefCell::new(None),
             apply_panel: RefCell::new(None),
@@ -398,7 +418,12 @@ impl SettingsApp {
             panel_scale: RefCell::new(None),
             panel_opacity: RefCell::new(None),
             panel_memory: RefCell::new(None),
+            dock_enabled: RefCell::new(None),
+            dock_position: RefCell::new(None),
+            dock_autohide: RefCell::new(None),
+            dock_icon_size: RefCell::new(None),
             dock_opacity: RefCell::new(None),
+            taskbar_when_dock_hidden: RefCell::new(None),
             launcher_scale: RefCell::new(None),
             launcher_opacity: RefCell::new(None),
             popup_mode_switch: RefCell::new(None),
@@ -477,6 +502,9 @@ impl SettingsApp {
             privacy_status_label: RefCell::new(None),
             privacy_loading: Cell::new(false),
             about_logo: RefCell::new(None),
+            system_kernel_label: RefCell::new(None),
+            system_compositor_label: RefCell::new(None),
+            system_components_label: RefCell::new(None),
             system_updates_label: RefCell::new(None),
             system_updates_list: RefCell::new(None),
             system_updates_button: RefCell::new(None),
@@ -586,9 +614,10 @@ impl SettingsApp {
             );
         }
 
-        let (mode, accent) = load_theme_state();
+        let (mode, accent, tint) = load_theme_state();
         self.mode.replace(mode);
         self.accent.replace(accent);
+        self.tint.replace(tint);
 
         let win = gtk::ApplicationWindow::builder()
             .application(app)
@@ -720,16 +749,21 @@ impl SettingsApp {
             let Some(state) = state_weak.upgrade() else {
                 return;
             };
-            let was_light = state.mode.borrow().as_str() == "light";
+            let was_mode = state.mode.borrow().clone();
             let was_accent = state.accent.borrow().clone();
-            let (mode, accent) = load_theme_state();
-            let now_light = mode == "light";
+            let was_tint = state.tint.borrow().clone();
+            let (mode, accent, tint) = load_theme_state();
+            let now_mode = mode.clone();
             let now_accent = accent.clone();
+            let now_tint = tint.clone();
             state.mode.replace(mode);
             state.accent.replace(accent);
+            state.tint.replace(tint);
             appearance::apply_window_css(&state);
             if state.wall_pic.borrow().is_some()
-                && (was_light != now_light || !was_accent.eq_ignore_ascii_case(&now_accent))
+                && (was_mode != now_mode
+                    || !was_accent.eq_ignore_ascii_case(&now_accent)
+                    || !was_tint.eq_ignore_ascii_case(&now_tint))
             {
                 appearance::update_wall_preview(&state);
             }
@@ -798,7 +832,7 @@ impl SettingsApp {
                     Vec::new()
                 } else {
                     trimmed
-                        .split(|c| c == ' ' || c == '\t')
+                        .split([' ', '\t'])
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .collect()
@@ -955,7 +989,7 @@ fn main() -> glib::ExitCode {
         .build();
     app.add_main_option(
         "page",
-        glib::Char::try_from(b'p').unwrap(),
+        glib::Char::from(b'p'),
         glib::OptionFlags::NONE,
         glib::OptionArg::String,
         "Открыть раздел настроек",

@@ -327,12 +327,25 @@ button.ps-btn-primary:disabled, button.pt-primary:disabled, .plume-surface butto
   background: @plume_card;
 }
 .clip-card button.clip-item:hover { background: @plume_hover; }
+.clip-card button.clip-item.pinned { border-color: alpha(@plume_highlight, 0.35); background: @plume_selection; }
+.clip-card button.clip-pin { color: @plume_muted; }
+.clip-card button.clip-pin.pinned { color: @plume_highlight; }
 .clip-card .clip-text-icon { color: @plume_muted; }
 .clip-card .clip-entry image { margin-right: 8px; color: @plume_muted; }
 popover.plume-dmenu > contents, popover.dock-menu > contents {
   min-width: 224px;
   padding: 4px;
   border-radius: 12px;
+}
+popover.plume-dmenu.launcher-ctx > contents {
+  min-width: 0;
+  padding: 4px;
+  border-radius: 10px;
+}
+popover.plume-dmenu.launcher-ctx button.plume-action {
+  min-height: 24px;
+  padding: 4px 10px;
+  font-size: 0.92em;
 }
 .plume-dmenu separator { margin: 4px 8px; }
 

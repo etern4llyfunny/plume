@@ -1372,7 +1372,7 @@ impl Output {
                 desktop,
                 move |_| {
                     pop.popdown();
-                    desktop.trash_entries(&[trash_entry.clone()]);
+                    desktop.trash_entries(std::slice::from_ref(&trash_entry));
                 }
             ));
             menu.append(&trash_btn);
@@ -1978,7 +1978,8 @@ impl Desktop {
             .iter()
             .map(|o| o.metrics(margins))
             .collect();
-        let mut raw_items: Vec<(String, gio::File, String, gio::Icon, bool, bool, bool, bool)> = vec![
+        type RawDesktopItem = (String, gio::File, String, gio::Icon, bool, bool, bool, bool);
+        let mut raw_items: Vec<RawDesktopItem> = vec![
             (
                 "builtin:home".to_owned(),
                 gio::File::for_path(glib::home_dir()),

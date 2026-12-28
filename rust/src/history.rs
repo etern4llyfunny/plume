@@ -20,6 +20,13 @@ const MAX_HISTORY: u64 = (MAX_CLIPS * (MAX_TEXT * 2 + 256)) as u64;
 pub struct ClipItem {
     pub is_image: bool,
     pub data: String,
+    pub pinned: bool,
+}
+
+impl ClipItem {
+    fn same_content(&self, other: &Self) -> bool {
+        self.is_image == other.is_image && self.data == other.data
+    }
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -104,6 +111,7 @@ pub fn read() -> Vec<ClipItem> {
     for i in 0..count {
         let group = format!("Item{i}");
         let is_image = file.boolean(&group, "image").unwrap_or(false);
+        let pinned = file.boolean(&group, "pinned").unwrap_or(false);
         let Ok(value) = file.string(&group, "data") else {
             continue;
         };
@@ -121,8 +129,10 @@ pub fn read() -> Vec<ClipItem> {
         items.push(ClipItem {
             is_image,
             data: value,
+            pinned,
         });
     }
+    items.sort_by_key(|it| !it.pinned);
     items
 }
 
@@ -133,6 +143,9 @@ fn save(dir: &Path, items: &[ClipItem]) -> bool {
         let group = format!("Item{i}");
         file.set_boolean(&group, "image", item.is_image);
         file.set_string(&group, "data", &item.data);
+        if item.pinned {
+            file.set_boolean(&group, "pinned", true);
+        }
     }
     let text = file.to_data();
     let path = dir.join("clipboard.ini");
@@ -148,6 +161,29 @@ fn remove_image(dir: &Path, item: &ClipItem) {
     }
 }
 
+pub fn toggle_pin(target: &ClipItem) -> bool {
+    let Some(dir) = cache_dir() else {
+        return false;
+    };
+    let Some(_lock) = lock_cache(&dir) else {
+        return false;
+    };
+    let mut items = read();
+    let mut changed = false;
+    for entry in &mut items {
+        if entry.same_content(target) {
+            entry.pinned = !entry.pinned;
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    items.sort_by_key(|it| !it.pinned);
+    save(&dir, &items)
+}
+
 pub fn remove(item: Option<&ClipItem>) -> bool {
     let Some(dir) = cache_dir() else {
         return false;
@@ -159,7 +195,11 @@ pub fn remove(item: Option<&ClipItem>) -> bool {
     let mut removed = Vec::new();
     let mut kept = Vec::with_capacity(items.len());
     for entry in items.drain(..) {
-        if item.is_none_or(|target| target == &entry) {
+        let should_remove = match item {
+            Some(target) => entry.same_content(target),
+            None => !entry.pinned,
+        };
+        if should_remove {
             removed.push(entry);
         } else {
             kept.push(entry);
@@ -272,11 +312,13 @@ pub fn store(image: bool) -> bool {
         String::from_utf8(data.clone()).unwrap()
     };
 
-    let incoming = ClipItem {
+    let mut incoming = ClipItem {
         is_image: image,
         data: value,
+        pinned: false,
     };
-    if let Some(pos) = items.iter().position(|entry| entry == &incoming) {
+    if let Some(pos) = items.iter().position(|entry| entry.same_content(&incoming)) {
+        incoming.pinned = items[pos].pinned;
         if pos == 0 {
             return true;
         }
@@ -288,16 +330,25 @@ pub fn store(image: bool) -> bool {
         return false;
     }
 
-    items.insert(0, incoming);
+    let insert_pos = if incoming.pinned {
+        0
+    } else {
+        items.iter().position(|it| !it.pinned).unwrap_or(items.len())
+    };
+    items.insert(insert_pos, incoming);
     let evicted = if items.len() > MAX_CLIPS {
-        Some(items.remove(MAX_CLIPS))
+        let victim = items
+            .iter()
+            .rposition(|it| !it.pinned)
+            .unwrap_or(MAX_CLIPS);
+        Some(items.remove(victim))
     } else {
         None
     };
 
     let saved = save(&dir, &items);
     if !saved && created {
-        remove_image(&dir, &items[0]);
+        remove_image(&dir, &items[insert_pos]);
     }
     if let Some(evicted) = evicted
         && saved

@@ -230,7 +230,7 @@ pub fn save_and_apply_color(app: &SettingsApp) {
     let status_weak = status.downgrade();
     let temp = temperature.to_string();
     glib::spawn_future_local(async move {
-        let _ = gio::spawn_blocking(|| plume::stop_gammastep()).await;
+        let _ = gio::spawn_blocking(plume::stop_gammastep).await;
         let Some(status) = status_weak.upgrade() else {
             return;
         };

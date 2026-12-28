@@ -716,7 +716,9 @@ fn format_output_scale(scale: f64) -> String {
     }
 }
 
-fn parse_randr_outputs(raw: &str) -> Option<Vec<(String, Vec<(String, String)>)>> {
+type RandrOutput = (String, Vec<(String, String)>);
+
+fn parse_randr_outputs(raw: &str) -> Option<Vec<RandrOutput>> {
     const TRANSFORMS: &[&str] = &[
         "normal",
         "90",
@@ -935,10 +937,10 @@ pub fn configure_wayfire(
     let mut config = if initial {
         let mut cfg = template.clone();
         let decorator = env::var("PLUME_DECORATOR").unwrap_or_else(|_| "plumedecor".to_owned());
-        if decorator == "decoration" || decorator == "gtkdecor" {
-            if let Some(plugins) = cfg.get("core", "plugins").map(str::to_owned) {
-                cfg.set("core", "plugins", plugins.replace("plumedecor", &decorator));
-            }
+        if (decorator == "decoration" || decorator == "gtkdecor")
+            && let Some(plugins) = cfg.get("core", "plugins").map(str::to_owned)
+        {
+            cfg.set("core", "plugins", plugins.replace("plumedecor", &decorator));
         }
         if decorator == "decoration" {
             cfg.set("core", "preferred_decoration_mode", "client");
@@ -974,11 +976,45 @@ pub fn configure_wayfire(
             config.set("plumedecor", &k, v);
         }
     }
+    if initial || update_windows {
+        let grid_prefs = preferences("grid.ini");
+        let grid_type = match grid_prefs.get("type").map(String::as_str) {
+            Some("none") => "none",
+            _ => "crossfade",
+        };
+        config.set("grid", "type", grid_type);
+    }
 
     if !initial {
         sync_outputs_from_randr(&mut config);
     }
 
+    let overrides = crate::keybindings::load_overrides();
+    for def in crate::keybindings::SHORTCUTS {
+        if let Some(binding) = overrides.get(def.id) {
+            config.set(def.section, def.key, binding);
+        }
+    }
+
+    let _ = write_changed(&path, &config.serialize())?;
+    Ok(())
+}
+
+/// Apply `~/.config/plume/keybindings.ini` (and defaults for removed entries) to live `wayfire.ini`.
+pub fn apply_keybindings_live(rt: &Path) -> io::Result<()> {
+    let path = rt.join("wayfire/wayfire.ini");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut config = IniDoc::parse(&fs::read_to_string(&path)?);
+    let overrides = crate::keybindings::load_overrides();
+    for def in crate::keybindings::SHORTCUTS {
+        let binding = overrides
+            .get(def.id)
+            .map(String::as_str)
+            .unwrap_or(def.default_binding);
+        config.set(def.section, def.key, binding);
+    }
     let _ = write_changed(&path, &config.serialize())?;
     Ok(())
 }

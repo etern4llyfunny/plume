@@ -284,7 +284,7 @@ impl Displays {
             let mut resolutions: Vec<Mode> = Vec::new();
             let sizes = gtk::StringList::new(&[]);
             let mut selected = 0u32;
-            for chunk in raw_modes.chunks_exact(3) {
+            for chunk in raw_modes.as_chunks::<3>().0 {
                 let mode = Mode {
                     width: chunk[0],
                     height: chunk[1],

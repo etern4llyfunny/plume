@@ -663,7 +663,7 @@ mod tests {
         // row 0: 5, 3, 1
         // row 1: 6, 4, 2
         let rotated = rotate_rgba_cw(&src, 2, 3, 8);
-        let ids: Vec<u8> = rotated.chunks_exact(4).map(|px| px[0]).collect();
+        let ids: Vec<u8> = rotated.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
         assert_eq!(ids, [5, 3, 1, 6, 4, 2]);
     }
 

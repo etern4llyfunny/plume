@@ -1,4 +1,4 @@
-//! Shared Waybar panel customization model, presets, validation, and INI persistence.
+//! Shared Plume panel & dock customization model, presets, CSS builder, validation, and INI persistence.
 
 use crate::runtime::{
     config_dir, normalize_panel_logo, valid_custom_logo_path, write_changed,
@@ -14,6 +14,15 @@ pub const CUSTOM_CSS_FILE: &str = "panel-custom.css";
 
 pub const PANEL_POSITIONS: &[&str] = &["top", "bottom", "left", "right"];
 pub const PANEL_POSITION_LABELS: &[&str] = &["Сверху", "Снизу", "Слева", "Справа"];
+
+pub const DOCK_POSITIONS: &[&str] = &["opposite", "top", "bottom", "left", "right"];
+pub const DOCK_POSITION_LABELS: &[&str] = &[
+    "Напротив панели",
+    "Сверху",
+    "Снизу",
+    "Слева",
+    "Справа",
+];
 
 pub const PANEL_STYLES: &[&str] = &["flat", "floating", "islands", "capsule"];
 pub const PANEL_STYLE_LABELS: &[&str] = &["Сплошная", "Парящая", "Острова", "Капсула"];
@@ -79,6 +88,7 @@ pub const ALL_MODULES: &[ModuleMeta] = &[
     ModuleMeta { id: "workspaces", label: "Рабочие столы", short: "1 2 3" },
     ModuleMeta { id: "taskbar", label: "Открытые окна", short: "Окна" },
     ModuleMeta { id: "clock", label: "Часы и дата", short: "14:30" },
+    ModuleMeta { id: "mpris", label: "Плеер (MPRIS)", short: "♫ Трек" },
     ModuleMeta { id: "memory", label: "ОЗУ", short: "ОЗУ 42%" },
     ModuleMeta { id: "cpu", label: "ЦП", short: "ЦП 12%" },
     ModuleMeta { id: "temperature", label: "Температура", short: "48°C" },
@@ -129,7 +139,12 @@ pub struct PanelConfig {
     pub logo_file: Option<PathBuf>,
     pub scale: i64,
     pub opacity: i64,
+    pub dock_enabled: bool,
+    pub dock_position: String,
+    pub dock_autohide: bool,
+    pub dock_icon_size: i64,
     pub dock_opacity: i64,
+    pub taskbar_only_when_dock_hidden: bool,
     pub show_memory: bool,
     pub launcher_scale: i64,
     pub launcher_opacity: i64,
@@ -199,7 +214,12 @@ impl Default for PanelConfig {
             logo_file: None,
             scale: 100,
             opacity: 100,
+            dock_enabled: true,
+            dock_position: "opposite".into(),
+            dock_autohide: false,
+            dock_icon_size: 32,
             dock_opacity: 100,
+            taskbar_only_when_dock_hidden: false,
             show_memory: true,
             launcher_scale: 100,
             launcher_opacity: 100,
@@ -363,24 +383,30 @@ pub fn parse_panel_ini(text: &str) -> PanelConfig {
 impl PanelConfig {
     pub fn from_map(map: &HashMap<String, String>) -> Self {
         let get = |k: &str| map.get(k).map(String::as_str);
-        let mut cfg = Self::default();
-
-        cfg.position = sanitize_choice(get("position"), PANEL_POSITIONS, "top");
-        cfg.logo = normalize_panel_logo(get("logo")).to_owned();
-        cfg.logo_file = valid_custom_logo_path(get("logo_file"));
-        cfg.scale = sanitize_percent_strict(get("scale"), 75, 150);
-        cfg.opacity = sanitize_percent_strict(get("opacity"), 20, 100);
-        cfg.dock_opacity = sanitize_percent_strict(get("dock_opacity"), 20, 100);
-        cfg.show_memory = get("show_memory") != Some("false");
-        cfg.launcher_scale = sanitize_percent_strict(get("launcher_scale"), 75, 150);
-        cfg.launcher_opacity = sanitize_percent_strict(get("launcher_opacity"), 20, 100);
-        cfg.popup_mode = if get("popup_mode") == Some("individual") {
-            "individual".into()
-        } else {
-            "global".into()
+        let mut cfg = Self {
+            position: sanitize_choice(get("position"), PANEL_POSITIONS, "top"),
+            logo: normalize_panel_logo(get("logo")).to_owned(),
+            logo_file: valid_custom_logo_path(get("logo_file")),
+            scale: sanitize_percent_strict(get("scale"), 75, 150),
+            opacity: sanitize_percent_strict(get("opacity"), 20, 100),
+            dock_enabled: get("dock_enabled") != Some("false"),
+            dock_position: sanitize_choice(get("dock_position"), DOCK_POSITIONS, "opposite"),
+            dock_autohide: get("dock_autohide") == Some("true"),
+            dock_icon_size: sanitize_int(get("dock_icon_size"), 32, 24, 64),
+            dock_opacity: sanitize_percent_strict(get("dock_opacity"), 20, 100),
+            taskbar_only_when_dock_hidden: get("taskbar_only_when_dock_hidden") == Some("true"),
+            show_memory: get("show_memory") != Some("false"),
+            launcher_scale: sanitize_percent_strict(get("launcher_scale"), 75, 150),
+            launcher_opacity: sanitize_percent_strict(get("launcher_opacity"), 20, 100),
+            popup_mode: if get("popup_mode") == Some("individual") {
+                "individual".into()
+            } else {
+                "global".into()
+            },
+            popup_scale: sanitize_percent_strict(get("popup_scale"), 75, 150),
+            popup_opacity: sanitize_percent_strict(get("popup_opacity"), 20, 100),
+            ..Self::default()
         };
-        cfg.popup_scale = sanitize_percent_strict(get("popup_scale"), 75, 150);
-        cfg.popup_opacity = sanitize_percent_strict(get("popup_opacity"), 20, 100);
         for (i, id) in ["net", "audio", "control", "power"].iter().enumerate() {
             cfg.popup_scales[i] = sanitize_int(get(&format!("{id}_scale")), cfg.popup_scale, 75, 150);
             cfg.popup_opacities[i] =
@@ -552,14 +578,21 @@ impl PanelConfig {
 
     pub fn to_ini(&self) -> String {
         let mut out = format!(
-            "position={}\nlogo={}\nscale={}\nopacity={}\ndock_opacity={}\n\
+            "position={}\nlogo={}\nscale={}\nopacity={}\n\
+             dock_enabled={}\ndock_position={}\ndock_autohide={}\ndock_icon_size={}\ndock_opacity={}\n\
+             taskbar_only_when_dock_hidden={}\n\
              show_memory={}\nlauncher_scale={}\nlauncher_opacity={}\n\
              popup_mode={}\npopup_scale={}\npopup_opacity={}\n",
             self.position,
             self.logo,
             self.scale.clamp(75, 150),
             self.opacity.clamp(20, 100),
+            if self.dock_enabled { "true" } else { "false" },
+            self.dock_position,
+            if self.dock_autohide { "true" } else { "false" },
+            self.dock_icon_size.clamp(24, 64),
             self.dock_opacity.clamp(20, 100),
+            if self.taskbar_only_when_dock_hidden { "true" } else { "false" },
             if self.show_memory { "true" } else { "false" },
             self.launcher_scale.clamp(75, 150),
             self.launcher_opacity.clamp(20, 100),
@@ -713,7 +746,12 @@ pub fn apply_preset(cfg: &mut PanelConfig, id: &str) {
     let position = cfg.position.clone();
     let logo = cfg.logo.clone();
     let logo_file = cfg.logo_file.clone();
+    let dock_enabled = cfg.dock_enabled;
+    let dock_position = cfg.dock_position.clone();
+    let dock_autohide = cfg.dock_autohide;
+    let dock_icon_size = cfg.dock_icon_size;
     let dock_opacity = cfg.dock_opacity;
+    let taskbar_only_when_dock_hidden = cfg.taskbar_only_when_dock_hidden;
     let launcher_scale = cfg.launcher_scale;
     let launcher_opacity = cfg.launcher_opacity;
     let popup_mode = cfg.popup_mode.clone();
@@ -726,7 +764,12 @@ pub fn apply_preset(cfg: &mut PanelConfig, id: &str) {
     cfg.position = position;
     cfg.logo = logo;
     cfg.logo_file = logo_file;
+    cfg.dock_enabled = dock_enabled;
+    cfg.dock_position = dock_position;
+    cfg.dock_autohide = dock_autohide;
+    cfg.dock_icon_size = dock_icon_size;
     cfg.dock_opacity = dock_opacity;
+    cfg.taskbar_only_when_dock_hidden = taskbar_only_when_dock_hidden;
     cfg.launcher_scale = launcher_scale;
     cfg.launcher_opacity = launcher_opacity;
     cfg.popup_mode = popup_mode;
@@ -866,6 +909,346 @@ pub fn separator_glyph(style: &str) -> &'static str {
     }
 }
 
+/// Resolve the effective screen edge occupied by the dock.
+pub fn dock_edge_for(panel_pos: &str, dock_pos: &str) -> &'static str {
+    match dock_pos {
+        "top" => "top",
+        "bottom" => "bottom",
+        "left" => "left",
+        "right" => "right",
+        _ => match panel_pos {
+            "left" => "right",
+            "right" => "left",
+            "bottom" => "top",
+            _ => "bottom",
+        },
+    }
+}
+
+pub fn dock_state_path() -> Option<PathBuf> {
+    std::env::var_os("PLUME_RUNTIME")
+        .filter(|s| !s.is_empty())
+        .map(|rt| PathBuf::from(rt).join("dock-state"))
+}
+
+pub fn write_dock_state(visible: bool) {
+    if let Some(path) = dock_state_path() {
+        let state = if visible { "visible\n" } else { "hidden\n" };
+        let _ = write_changed(&path, state);
+    }
+}
+
+pub fn load_dock_hidden(cfg: &PanelConfig) -> bool {
+    if !cfg.dock_enabled {
+        return true;
+    }
+    let Some(path) = dock_state_path() else {
+        return false;
+    };
+    match fs::read_to_string(path) {
+        Ok(text) => text.trim() == "hidden",
+        Err(_) => false,
+    }
+}
+
+/// Truncate a string by Unicode scalar values (never splits UTF-8 / Cyrillic bytes).
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub fn hex_with_alpha(hex: &str, opacity_pct: i64) -> String {
+    if !valid_hex(hex) {
+        return "#16181c".to_owned();
+    }
+    let alpha_byte = ((255.0 * (opacity_pct.clamp(0, 100) as f64) / 100.0).round() as i64).clamp(0, 255);
+    if alpha_byte >= 255 {
+        return hex.to_owned();
+    }
+    let br = u8::from_str_radix(&hex[1..3], 16).unwrap_or(22);
+    let bg = u8::from_str_radix(&hex[3..5], 16).unwrap_or(24);
+    let bb = u8::from_str_radix(&hex[5..7], 16).unwrap_or(28);
+    format!("rgba({br}, {bg}, {bb}, {:.3})", (alpha_byte as f64) / 255.0)
+}
+
+pub fn parse_gtk_palette(css: &str) -> HashMap<String, String> {
+    let mut colors = HashMap::new();
+    for line in css.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("@define-color plume_") else {
+            continue;
+        };
+        let Some((name, val_part)) = rest.split_once(' ') else {
+            continue;
+        };
+        let val = val_part.trim().trim_end_matches(';');
+        if valid_hex(val) {
+            colors.insert(name.to_owned(), val.to_owned());
+        }
+    }
+    colors
+}
+
+pub fn load_panel_palette() -> HashMap<String, String> {
+    let theme = crate::runtime::preferences("theme.ini");
+    let mode = match theme.get("mode").map(String::as_str) {
+        Some("light") => "light",
+        Some("purple") => "purple",
+        Some("custom") => "custom",
+        _ => "dark",
+    };
+    let tint = theme
+        .get("tint")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| valid_hex(s))
+        .unwrap_or_else(|| "#6d28d9".to_owned());
+    let accent = theme
+        .get("accent")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| valid_hex(s))
+        .unwrap_or_else(|| "#2f7fe6".to_owned());
+    let mut p = if mode == "custom" {
+        crate::palette::custom_tokens(&tint)
+    } else {
+        let css = fs::read_to_string(crate::root_dir().join(format!("config/gtk/{mode}.css")))
+            .unwrap_or_default();
+        parse_gtk_palette(&css)
+    };
+    let large = crate::runtime::preferences("accessibility.ini")
+        .get("large_text")
+        .is_some_and(|v| v == "true");
+    let effective_mode = if mode == "custom" && crate::palette::is_light_tint(&tint) {
+        "light"
+    } else {
+        mode
+    };
+    p.insert("mode".into(), effective_mode.into());
+    p.insert("accent".into(), accent);
+    p.insert("family".into(), crate::ui_font());
+    p.insert("pixels".into(), if large { "18" } else { "14" }.into());
+    p
+}
+
+/// Build the GTK4 CSS shared between `plume-panel` and the live preview in `plume-settings`.
+pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: bool) -> String {
+    let pick = |ov: &str, key: &str, fallback: &str| -> String {
+        if !ov.is_empty() {
+            ov.to_owned()
+        } else {
+            p.get(key).cloned().unwrap_or_else(|| fallback.to_owned())
+        }
+    };
+    let mode = p.get("mode").map(String::as_str).unwrap_or("dark");
+    let base_hex = pick(&cfg.bg_color, "base", "#16181c");
+    let border_hex = pick(&cfg.border_color, "border", "#383c43");
+    let hover_hex = pick(&cfg.hover_color, "hover", "#33373e");
+    let fg_hex = pick(&cfg.fg_color, "fg", "#f1f2f4");
+    let muted_hex = p.get("muted").map(String::as_str).unwrap_or("#adb3bd");
+    let accent_hex = pick(&cfg.accent_color, "accent", "#2f7fe6");
+    let danger_hex = p.get("danger").map(String::as_str).unwrap_or("#ff9397");
+    let module_bg_hex = if cfg.module_bg.is_empty() {
+        base_hex.clone()
+    } else {
+        cfg.module_bg.clone()
+    };
+    let warning_hex = if mode == "light" { "#925400" } else { "#f1bf6a" };
+
+    let base_color = hex_with_alpha(&base_hex, cfg.opacity);
+    let module_bg_color = hex_with_alpha(&module_bg_hex, cfg.opacity);
+
+    let scale_f = cfg.scale.clamp(75, 150) as f64 / 100.0;
+    let sc = |v: i64| -> i64 { ((v as f64) * scale_f).round().max(0.0) as i64 };
+    let font_fam = if cfg.font_family.is_empty() {
+        p.get("family").map(String::as_str).unwrap_or("Adwaita Sans")
+    } else {
+        cfg.font_family.as_str()
+    };
+    let base_px = p
+        .get("pixels")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(14);
+    let font_px = if cfg.font_size > 0 {
+        sc(cfg.font_size.clamp(10, 22)).max(9)
+    } else {
+        sc(base_px).max(9)
+    };
+    let mod_pad = if compact {
+        sc((cfg.module_padding / 2).max(2)).max(2)
+    } else {
+        sc(cfg.module_padding).max(2)
+    };
+    let mod_rad = sc(cfg.module_radius);
+    let bar_rad = if cfg.style == "capsule" && cfg.radius == 0 {
+        sc(20)
+    } else {
+        sc(cfg.radius)
+    };
+    let bw = cfg.border_width.clamp(0, 4);
+    let vertical = matches!(cfg.position.as_str(), "left" | "right");
+    let min_bar_h = ((40 + cfg.height_extra) as f64 * scale_f).round().max(24.0) as i64;
+    let min_bar_w = ((48 + cfg.height_extra) as f64 * scale_f).round().max(32.0) as i64;
+    let weight_rule = if cfg.font_weight > 0 {
+        format!("font-weight: {};", cfg.font_weight)
+    } else {
+        String::new()
+    };
+    let border_expr = if bw > 0 {
+        format!("{bw}px solid {border_hex}")
+    } else {
+        "none".to_owned()
+    };
+    let bar_chrome = match cfg.style.as_str() {
+        "islands" => "background: transparent; border: none; border-radius: 0;".to_owned(),
+        "floating" | "capsule" => {
+            format!("background: {base_color}; border: {border_expr}; border-radius: {bar_rad}px;")
+        }
+        _ => {
+            let side = match cfg.position.as_str() {
+                "bottom" => "border-top",
+                "left" => "border-right",
+                "right" => "border-left",
+                _ => "border-bottom",
+            };
+            let bdr = if bw > 0 {
+                format!("{side}: {border_expr};")
+            } else {
+                "border: none;".to_owned()
+            };
+            format!("background: {base_color}; {bdr} border-radius: {bar_rad}px;")
+        }
+    };
+    let ws_active_css = match cfg.ws_active.as_str() {
+        "pill" => format!(
+            ".plume-panel-ws.active {{ background: {accent_hex}; color: #ffffff; }}"
+        ),
+        "outline" => format!(
+            ".plume-panel-ws.active {{ background: alpha({accent_hex}, 0.16); border: 1px solid {accent_hex}; color: {fg_hex}; }}"
+        ),
+        _ => {
+            let (sz, pos) = match cfg.position.as_str() {
+                "bottom" => ("16px 3px", "center top"),
+                "left" => ("3px 16px", "right center"),
+                "right" => ("3px 16px", "left center"),
+                _ => ("16px 3px", "center bottom"),
+            };
+            format!(
+                ".plume-panel-ws.active {{ \
+                 background-image: image(@pp_highlight); \
+                 background-repeat: no-repeat; \
+                 background-size: {sz}; \
+                 background-position: {pos}; \
+                 color: {fg_hex}; font-weight: 600; }}"
+            )
+        }
+    };
+    let island_css = if cfg.style == "islands" {
+        format!(
+            ".plume-panel-mod, .plume-panel-ws, .plume-panel-task, .plume-panel-tray-item {{ \
+             background: {module_bg_color}; border: {border_expr}; border-radius: {mod_rad}px; }}"
+        )
+    } else {
+        String::new()
+    };
+    let mem_custom_css = if !cfg.memory_color.is_empty() {
+        format!(
+            ".plume-panel-memory:not(.warning):not(.critical) {{ color: {}; }}",
+            cfg.memory_color
+        )
+    } else {
+        String::new()
+    };
+    let dim_rule = if vertical {
+        format!("min-width: {min_bar_w}px; padding: {}px 0;", sc(4).max(2))
+    } else {
+        format!("min-height: {min_bar_h}px; padding: 0 {}px;", sc(4).max(2))
+    };
+    let mod_geom = if vertical {
+        format!("min-width: {}px; min-height: {}px; padding: {}px 0; margin: 0 {}px;", sc(36).max(24), sc(26).max(20), sc(2).max(1), sc(4).max(2))
+    } else {
+        format!("min-height: {}px; padding: 0 {mod_pad}px; margin: {}px 0;", sc(26).max(20), sc(4).max(2))
+    };
+    let clock_pad = if vertical {
+        format!("padding: {}px 0;", sc(2).max(1))
+    } else {
+        format!("padding: 0 {}px;", mod_pad + 2)
+    };
+    let ws_min = if vertical {
+        format!("min-width: {}px; min-height: {}px;", sc(34).max(24), sc(24).max(18))
+    } else {
+        format!("min-width: {}px; min-height: {}px;", sc(28).max(20), sc(26).max(20))
+    };
+
+    format!(
+        "@define-color pp_base {base_hex};\n\
+         @define-color pp_fg {fg_hex};\n\
+         @define-color pp_muted {muted_hex};\n\
+         @define-color pp_accent {accent_hex};\n\
+         @define-color pp_highlight mix({accent_hex}, {fg_hex}, 0.34);\n\
+         @define-color pp_hover {hover_hex};\n\
+         @define-color pp_border {border_hex};\n\
+         @define-color pp_warning {warning_hex};\n\
+         @define-color pp_danger {danger_hex};\n\
+         window.plume-panel-win {{ background: transparent; box-shadow: none; }}\n\
+         .plume-panel-bar {{\n\
+           font-family: \"{font_fam}\", \"Symbols Nerd Font\", sans-serif;\n\
+           font-size: {font_px}px;\n\
+           {weight_rule}\n\
+           color: {fg_hex};\n\
+           {bar_chrome}\n\
+           {dim_rule}\n\
+         }}\n\
+         .plume-panel-mod, .plume-panel-ws, .plume-panel-task, .plume-panel-tray-item {{\n\
+           background: transparent;\n\
+           color: {fg_hex};\n\
+           border: 1px solid transparent;\n\
+           border-radius: {mod_rad}px;\n\
+           box-shadow: none;\n\
+           font-feature-settings: \"tnum\";\n\
+           {mod_geom}\n\
+         }}\n\
+         .plume-panel-ws {{ color: {muted_hex}; font-weight: 500; padding: 0; {ws_min} }}\n\
+         .plume-panel-task {{ color: {muted_hex}; padding: 0 {}px; }}\n\
+         .plume-panel-task.active {{ color: {fg_hex}; background: alpha({accent_hex}, 0.22); }}\n\
+         .plume-panel-task.minimized {{ opacity: 0.65; }}\n\
+         .plume-panel-clock {{ font-weight: 500; {clock_pad} }}\n\
+         .plume-panel-memory, .plume-panel-kbd {{ font-size: 0.93em; font-weight: 500; }}\n\
+         .plume-panel-kbd.caps {{ color: @pp_highlight; }}\n\
+         .plume-panel-sep {{ color: alpha({muted_hex}, 0.55); padding: 0 2px; }}\n\
+         .plume-panel-icon {{ font-family: \"Symbols Nerd Font\", sans-serif; font-size: 1.12em; }}\n\
+         .plume-panel-memory.warning, .plume-panel-cpu.warning, .plume-panel-temp.critical, .plume-panel-battery.warning {{ color: {warning_hex}; }}\n\
+         .plume-panel-memory.critical, .plume-panel-cpu.critical, .plume-panel-battery.critical:not(.charging) {{ background: alpha({danger_hex}, 0.14); color: {danger_hex}; }}\n\
+         .plume-panel-audio.muted, .plume-panel-network.disconnected {{ color: {muted_hex}; }}\n\
+         .plume-panel-tray-item {{ padding: 0 4px; }}\n\
+         .plume-panel-tray-item.passive {{ opacity: 0.65; }}\n\
+         .plume-panel-tray-item.needs-attention {{ color: @pp_warning; }}\n\
+         .plume-panel-mpris {{ border-radius: {mod_rad}px; }}\n\
+         .plume-panel-mpris-btn {{ padding: 0 4px; min-width: {}px; font-family: \"Symbols Nerd Font\", sans-serif; }}\n\
+         .plume-panel-mpris-title {{ padding: 0 {}px; font-size: 0.93em; }}\n\
+         {island_css}\n\
+         {ws_active_css}\n\
+         {mem_custom_css}\n\
+         .plume-panel-mod:hover, .plume-panel-ws:hover, .plume-panel-task:hover, .plume-panel-tray-item:hover {{\n\
+           color: {fg_hex};\n\
+           background-color: {hover_hex};\n\
+         }}\n\
+         .plume-panel-power:hover {{\n\
+           background: alpha({danger_hex}, 0.18);\n\
+           color: {danger_hex};\n\
+         }}\n",
+        sc(6).max(3),
+        sc(22).max(18),
+        sc(6).max(3),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,5 +1324,40 @@ mod tests {
 
         let explicit_off = parse_panel_ini("modules_left=launcher,taskbar\ntaskbar_style=off\n");
         assert_eq!(explicit_off.taskbar_mode(), "off");
+    }
+
+    #[test]
+    fn dock_settings_edge_and_unicode_truncation() {
+        let ini = "position=left\ndock_enabled=false\ndock_position=top\ndock_autohide=true\ndock_icon_size=99\ndock_opacity=75\ntaskbar_only_when_dock_hidden=true\n";
+        let cfg = parse_panel_ini(ini);
+        assert!(!cfg.dock_enabled);
+        assert_eq!(cfg.dock_position, "top");
+        assert!(cfg.dock_autohide);
+        assert_eq!(cfg.dock_icon_size, 64);
+        assert_eq!(cfg.dock_opacity, 75);
+        assert!(cfg.taskbar_only_when_dock_hidden);
+
+        let rt = parse_panel_ini(&cfg.to_ini());
+        assert!(!rt.dock_enabled);
+        assert_eq!(rt.dock_position, "top");
+        assert!(rt.dock_autohide);
+        assert_eq!(rt.dock_icon_size, 64);
+        assert!(rt.taskbar_only_when_dock_hidden);
+
+        assert_eq!(dock_edge_for("top", "opposite"), "bottom");
+        assert_eq!(dock_edge_for("bottom", "opposite"), "top");
+        assert_eq!(dock_edge_for("left", "opposite"), "right");
+        assert_eq!(dock_edge_for("right", "opposite"), "left");
+        assert_eq!(dock_edge_for("top", "left"), "left");
+
+        // Must never split UTF-8 Cyrillic characters!
+        assert_eq!(truncate_chars("Привет мир", 20), "Привет мир");
+        assert_eq!(truncate_chars("Файловый менеджер Plume", 10), "Файловый …");
+        assert_eq!(truncate_chars("Привет", 6), "Привет");
+        assert_eq!(truncate_chars("Привет!", 6), "Приве…");
+
+        let css = build_panel_css(&cfg, &HashMap::new(), false);
+        assert!(css.contains(".plume-panel-bar"));
+        assert!(css.contains(".plume-panel-ws.active"));
     }
 }

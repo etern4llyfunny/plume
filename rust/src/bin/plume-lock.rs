@@ -26,9 +26,17 @@ fn main() -> ExitCode {
     }
 
     let theme = preferences("theme.ini");
-    if theme.get("mode").is_some_and(|m| m == "light") {
-        mode = "light";
+    match theme.get("mode").map(String::as_str) {
+        Some("light") => mode = "light",
+        Some("purple") => mode = "purple",
+        Some("custom") => mode = "custom",
+        _ => {}
     }
+    let tint = theme
+        .get("tint")
+        .filter(|s| plume::valid_color(s))
+        .map(String::as_str)
+        .unwrap_or("#6d28d9");
     if let Some(raw) = theme.get("accent")
         && let Some(hex) = raw.strip_prefix('#')
         && hex.len() == 6
@@ -45,6 +53,8 @@ fn main() -> ExitCode {
         let assets = root.join("assets");
         let chosen = if mode == "light" {
             assets.join("flight-light.png")
+        } else if mode == "purple" && assets.join("flight-purple.png").is_file() {
+            assets.join("flight-purple.png")
         } else if accent.eq_ignore_ascii_case("22b573")
             && assets.join("flight-emerald.png").is_file()
         {
@@ -55,27 +65,34 @@ fn main() -> ExitCode {
         wall = chosen.to_string_lossy().into_owned();
     }
 
-    let (bg, inside, inside_clear, inside_wrong, text, layout_bg, layout_border) = if mode == "light" {
-        (
-            "edeff2",
-            "f6f7f9e6",
-            "e3e7ede6",
-            "f8d8d5e6",
-            "21242a",
-            "f6f7f9e6",
-            "d9dde3",
-        )
-    } else {
-        (
-            "16181c",
-            "1c1e22e6",
-            "26292ee6",
-            "2a1b1ee6",
-            "f1f2f4",
-            "1c1e22e6",
-            "383c43",
-        )
-    };
+    let (bg_s, inside_s, inside_clear_s, inside_wrong_s, text_s, layout_bg_s, layout_border_s): (String, String, String, String, String, String, String) =
+        match mode {
+            "light" => (
+                "edeff2".into(), "f6f7f9e6".into(), "e3e7ede6".into(), "f8d8d5e6".into(),
+                "21242a".into(), "f6f7f9e6".into(), "d9dde3".into(),
+            ),
+            "purple" => (
+                "2a1847".into(), "351e59e6".into(), "42266ee6".into(), "4b1d45e6".into(),
+                "faf5ff".into(), "351e59e6".into(), "6941a8".into(),
+            ),
+            "custom" => {
+                let t = plume::palette::custom_tokens(tint);
+                let s = |k: &str| t[k].trim_start_matches('#').to_owned();
+                let wrong = if plume::palette::is_light_tint(tint) { "f8d8d5e6" } else { "4b1d35e6" };
+                (
+                    s("base"), format!("{}e6", s("bg")), format!("{}e6", s("card")),
+                    wrong.into(), s("fg"), format!("{}e6", s("bg")), s("border"),
+                )
+            }
+            _ => (
+                "16181c".into(), "1c1e22e6".into(), "26292ee6".into(), "2a1b1ee6".into(),
+                "f1f2f4".into(), "1c1e22e6".into(), "383c43".into(),
+            ),
+        };
+    let (bg, inside, inside_clear, inside_wrong, text, layout_bg, layout_border) = (
+        bg_s.as_str(), inside_s.as_str(), inside_clear_s.as_str(), inside_wrong_s.as_str(),
+        text_s.as_str(), layout_bg_s.as_str(), layout_border_s.as_str(),
+    );
 
     let base_args: Vec<&str> = vec![
         "-f",

@@ -228,11 +228,12 @@ fn attach_shortcut_controllers(
         gesture.set_state(gtk::EventSequenceState::Claimed);
         let pop = gtk::Popover::new();
         pop.add_css_class("plume-dmenu");
+        pop.add_css_class("launcher-ctx");
         pop.set_parent(&anchor);
         pop.set_has_arrow(false);
         pop.set_position(gtk::PositionType::Bottom);
         pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        let add_btn = plume::action(c"list-add-symbolic", c"Добавить на рабочий стол");
+        let add_btn = plume::action(c"list-add-symbolic", c"На рабочий стол");
         let info_action = info_copy.clone();
         let launcher_action = launcher_weak.clone();
         add_btn.connect_clicked(glib::clone!(

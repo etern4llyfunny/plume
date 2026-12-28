@@ -76,7 +76,8 @@ class NestedSession(unittest.TestCase):
         os.environ["WAYFIRE_SOCKET"] = str(ipc)
         cls.env.update(WAYLAND_DISPLAY=wayland.name, WAYFIRE_SOCKET=str(ipc),
                        GDK_BACKEND="wayland", G_DEBUG="fatal-warnings")
-        wait_for(lambda: {"waybar", "plume-dock", "plume-desktop"} <= views().keys(),
+        wait_for(lambda: {"plume-dock", "plume-desktop"} <= views().keys()
+                 and ("plume-panel" in views() or "waybar" in views()),
                  "the desktop, dock and panel")
 
     @classmethod
@@ -192,23 +193,37 @@ class NestedSession(unittest.TestCase):
         wait_for(lambda: settings not in views(), "settings dismissal")
 
     def test_panel_and_workspace_switching(self):
-        panel = self.rt / "waybar/config.jsonc"
-        config = json.loads(panel.read_text())
-        self.assertIn("memory", config["modules-right"])
+        panel_name = "plume-panel" if "plume-panel" in views() else "waybar"
         for index in ("3", "1"):
             self.run_tool("plume-ws", "set", index)
             wait_for(lambda: self.run_tool("plume-ws", "current") == index, "workspace " + index)
-        old_id = views()["waybar"]
-        (self.home / ".config/plume/panel.ini").write_text("position=left\nshow_memory=false\n")
-        self.run_tool("plume-apply-theme", "--panel")
-        wait_for(lambda: views().get("waybar") not in (None, old_id), "Waybar restart")
-        config = json.loads(panel.read_text())
-        self.assertNotIn("memory", config["modules-right"])
-        self.assertEqual(config["position"], "left")
+        if panel_name == "plume-panel":
+            def panel_geom():
+                return next((v["geometry"] for v in call("window-rules/list-views")
+                             if v.get("mapped") and v.get("app-id") == "plume-panel"), None)
+
+            before = wait_for(panel_geom, "plume-panel geometry")
+            self.assertGreater(before["width"], before["height"])
+            (self.home / ".config/plume/panel.ini").write_text("position=left\nshow_memory=false\n")
+            self.run_tool("plume-apply-theme", "--panel")
+            wait_for(lambda: (g := panel_geom()) is not None and g["height"] > g["width"],
+                     "plume-panel vertical orientation")
+        else:
+            panel = self.rt / "waybar/config.jsonc"
+            config = json.loads(panel.read_text())
+            self.assertIn("memory", config["modules-right"])
+            old_id = views()["waybar"]
+            (self.home / ".config/plume/panel.ini").write_text("position=left\nshow_memory=false\n")
+            self.run_tool("plume-apply-theme", "--panel")
+            wait_for(lambda: views().get("waybar") not in (None, old_id), "Waybar restart")
+            config = json.loads(panel.read_text())
+            self.assertNotIn("memory", config["modules-right"])
+            self.assertEqual(config["position"], "left")
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds required")
     def test_panel_recovers_after_termination(self):
-        old_id = wait_for(lambda: views().get("waybar"), "the original panel")
+        panel_name = "plume-panel" if "plume-panel" in views() else "waybar"
+        old_id = wait_for(lambda: views().get(panel_name), "the original panel")
         children = Path(f"/proc/{self.supervisor}/task/{self.supervisor}/children")
         for child in children.read_text().split():
             proc = Path("/proc") / child
@@ -217,7 +232,7 @@ class NestedSession(unittest.TestCase):
             except ProcessLookupError:
                 continue
             try:
-                if (proc / "comm").read_text().strip() != "waybar":
+                if (proc / "comm").read_text().strip() != panel_name:
                     continue
                 self.assertEqual(os.getpgid(int(child)), self.session.pid)
                 self.assertIn(os.fsencode(f"PLUME_RUNTIME={self.rt}"),
@@ -229,8 +244,8 @@ class NestedSession(unittest.TestCase):
             finally:
                 os.close(fd)
         else:
-            self.fail("Waybar is not owned by this test session")
-        wait_for(lambda: views().get("waybar") not in (None, old_id), "automatic panel recovery")
+            self.fail(f"{panel_name} is not owned by this test session")
+        wait_for(lambda: views().get(panel_name) not in (None, old_id), "automatic panel recovery")
         self.assertIn("plume-dock", views())
         self.assertIn("plume-desktop", views())
 

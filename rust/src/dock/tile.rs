@@ -50,13 +50,14 @@ fn icon(theme: &gtk::IconTheme, id: &str) -> gtk::Image {
 pub struct Tile {
     pub button: gtk::Button,
     pub item: Item,
+    image: gtk::Image,
     dot: gtk::Box,
 }
 
 impl Tile {
-    pub fn new(dock: &Rc<Dock>, item: Item) -> Self {
+    pub fn new(dock: &Rc<Dock>, item: Item, icon_size: i32) -> Self {
         let image = icon(&dock.theme, &item.icon);
-        image.set_pixel_size(32);
+        image.set_pixel_size(icon_size.clamp(24, 64));
         let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         dot.add_css_class("plume-dock-dot");
         let overlay = gtk::Overlay::new();
@@ -89,7 +90,11 @@ impl Tile {
             }
         ));
         button.add_controller(right);
-        Self { button, dot, item }
+        Self { button, image, dot, item }
+    }
+
+    pub fn set_icon_size(&self, size: i32) {
+        self.image.set_pixel_size(size.clamp(24, 64));
     }
 
     pub fn paint(&self, edge: Edge) {

@@ -102,54 +102,246 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     app.workspace_status_label.replace(Some(status));
     app.workspace_buttons.replace(buttons);
 
-    const BINDINGS: &[(&str, &str, Option<&str>)] = &[
-        ("Меню приложений", "Super + D", None),
-        ("Быстрые настройки", "Super + A", None),
-        ("Календарь и уведомления", "Super + N", None),
-        ("История буфера обмена", "Super + V", None),
-        ("Настройки", "Super + I", None),
-        ("Файлы", "Super + E", Some("Ctrl + Alt + E")),
-        ("Терминал", "Super + Enter", None),
-        ("Системный монитор", "Ctrl + Shift + Esc", None),
-        ("Меню снимка экрана", "Print", None),
-        ("Снимок области", "Shift + Print", None),
-        ("Обзор окон", "Super + Tab", None),
-        ("Окна на всех столах", "Super + Shift + Tab", None),
-        ("Обзор рабочих столов", "Super + W", None),
-        ("Выбрать рабочий стол", "Super + 1…5", None),
-        ("Перенести окно на стол", "Super + Shift + 1…5", None),
-        ("Соседний рабочий стол", "Ctrl + Super + ← / →", None),
-        ("Показать рабочий стол", "Super + Shift + D", None),
-        ("Переключиться между окнами", "Alt + Tab", None),
-        ("Закрыть окно", "Super + Q", Some("Alt + F4")),
-        ("Прижать окно к краю", "Super + ← / →", None),
-        ("Развернуть или вернуть", "Super + ↑ / ↓", Some("Super + M")),
-        ("На весь экран", "Super + F", None),
-        ("Свернуть в док", "Super + H", None),
-        ("Переместить окно", "Super + левая кнопка мыши", None),
-        ("Изменить размер окна", "Super + правая кнопка мыши", None),
-        ("Заблокировать экран", "Super + L", None),
-    ];
-    let shortcuts = gtk::Box::new(Orientation::Vertical, 4);
+    let shortcuts = gtk::Box::new(Orientation::Vertical, 6);
     shortcuts.add_css_class("ps-card");
+    let sc_head = gtk::Box::new(Orientation::Horizontal, 8);
     let title = plume::label("Сочетания клавиш", "ps-card-title");
-    title.set_margin_bottom(8);
-    shortcuts.append(&title);
-    for (action_text, primary, alt) in BINDINGS {
+    title.set_hexpand(true);
+    sc_head.append(&title);
+    let btn_reset_all = gtk::Button::with_label("Сбросить все");
+    btn_reset_all.add_css_class("ps-btn");
+    btn_reset_all.add_css_class("ps-btn-sm");
+    sc_head.append(&btn_reset_all);
+    shortcuts.append(&sc_head);
+    let sc_status = plume::label(
+        "Нажмите на сочетание и введите новую комбинацию. Esc — отмена.",
+        "ps-muted",
+    );
+    sc_status.set_wrap(true);
+    shortcuts.append(&sc_status);
+
+    let overrides = std::rc::Rc::new(std::cell::RefCell::new(plume::keybindings::load_overrides()));
+    let capturing: std::rc::Rc<std::cell::RefCell<Option<&'static str>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    type ShortcutRow = (&'static plume::keybindings::ShortcutDef, gtk::Button, gtk::Button);
+    let sc_buttons: std::rc::Rc<std::cell::RefCell<Vec<ShortcutRow>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+    let refresh_shortcuts = {
+        let overrides = overrides.clone();
+        let capturing = capturing.clone();
+        let sc_buttons = sc_buttons.clone();
+        std::rc::Rc::new(move || {
+            let map = overrides.borrow();
+            let active_id = *capturing.borrow();
+            for (def, btn, reset_btn) in sc_buttons.borrow().iter() {
+                if active_id == Some(def.id) {
+                    btn.set_label("Нажмите клавиши…");
+                    btn.add_css_class("ps-btn-primary");
+                } else {
+                    let eff = plume::keybindings::effective_binding(def, &map);
+                    btn.set_label(&plume::keybindings::format_binding(&eff));
+                    btn.remove_css_class("ps-btn-primary");
+                }
+                let is_custom = map.get(def.id).is_some_and(|v| v != def.default_binding);
+                reset_btn.set_sensitive(is_custom);
+            }
+        })
+    };
+
+    let apply_shortcuts = {
+        let overrides = overrides.clone();
+        let sc_status = sc_status.clone();
+        std::rc::Rc::new(move |changed_id: Option<&str>| {
+            let map = overrides.borrow();
+            if let Err(err) = plume::keybindings::save_overrides(&map) {
+                sc_status.set_text(&format!("Не удалось сохранить: {err}"));
+                return;
+            }
+            if let Some(cid) = changed_id
+                && let Some(def) = plume::keybindings::SHORTCUTS.iter().find(|d| d.id == cid)
+            {
+                let cur = plume::keybindings::effective_binding(def, &map);
+                if let Some(conflict) = plume::keybindings::SHORTCUTS.iter().find(|other| {
+                    other.id != def.id && plume::keybindings::effective_binding(other, &map) == cur
+                }) {
+                    sc_status.set_text(&format!(
+                        "Сохранено, но совпадает с «{}»",
+                        conflict.label
+                    ));
+                } else if std::env::var_os("PLUME_RUNTIME").is_some() {
+                    let _ = plume::start(c"plume-apply-theme", Some(c"--keybindings"));
+                    sc_status.set_text("Сочетание применено в текущем сеансе");
+                } else {
+                    sc_status.set_text("Сохранено. Применится при входе в Plume.");
+                }
+            } else if std::env::var_os("PLUME_RUNTIME").is_some() {
+                let _ = plume::start(c"plume-apply-theme", Some(c"--keybindings"));
+                sc_status.set_text("Все сочетания сброшены и применены");
+            } else {
+                sc_status.set_text("Все сочетания сброшены");
+            }
+        })
+    };
+
+    for def in plume::keybindings::SHORTCUTS {
         let row = gtk::Box::new(Orientation::Horizontal, 8);
         row.add_css_class("ps-shortcut");
-        let action = plume::label(action_text, "");
+        let action = plume::label(def.label, "");
         action.set_wrap(true);
         action.set_hexpand(true);
         row.append(&action);
-        row.append(&shortcut_label(primary));
-        if let Some(alt) = alt {
-            row.append(&plume::label("или", "ps-muted"));
-            row.append(&shortcut_label(alt));
-        }
+
+        let bind_btn = gtk::Button::new();
+        bind_btn.add_css_class("ps-btn");
+        bind_btn.add_css_class("ps-btn-sm");
+        let reset_btn = plume::icon_button(c"edit-undo-symbolic", c"Вернуть стандартное сочетание");
+        reset_btn.add_css_class("ps-btn");
+        reset_btn.add_css_class("ps-btn-sm");
+
+        let cap_c = capturing.clone();
+        let ref_c = refresh_shortcuts.clone();
+        let st_c = sc_status.clone();
+        bind_btn.connect_clicked(move |b| {
+            let next = if *cap_c.borrow() == Some(def.id) {
+                None
+            } else {
+                Some(def.id)
+            };
+            cap_c.replace(next);
+            ref_c();
+            if next.is_some() {
+                b.grab_focus();
+                st_c.set_text(&format!(
+                    "Введите сочетание для «{}». Esc — отмена.",
+                    def.label
+                ));
+            } else {
+                st_c.set_text("Выбор сочетания отменён");
+            }
+        });
+
+        let key_ctl = gtk::EventControllerKey::new();
+        let cap_k = capturing.clone();
+        let ov_k = overrides.clone();
+        let ref_k = refresh_shortcuts.clone();
+        let app_k = apply_shortcuts.clone();
+        let st_k = sc_status.clone();
+        key_ctl.connect_key_pressed(move |_, keyval, _, mods| {
+            if *cap_k.borrow() != Some(def.id) {
+                return glib::Propagation::Proceed;
+            }
+            if keyval == gtk::gdk::Key::Escape {
+                cap_k.replace(None);
+                ref_k();
+                st_k.set_text("Выбор сочетания отменён");
+                return glib::Propagation::Stop;
+            }
+            let Some(name) = keyval.name() else {
+                return glib::Propagation::Stop;
+            };
+            let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let alt = mods.contains(gtk::gdk::ModifierType::ALT_MASK);
+            let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            let super_k = mods.contains(gtk::gdk::ModifierType::SUPER_MASK)
+                || mods.contains(gtk::gdk::ModifierType::META_MASK);
+            if let Some(binding) =
+                plume::keybindings::gdk_key_to_wayfire(name.as_str(), ctrl, alt, shift, super_k)
+            {
+                {
+                    let mut map = ov_k.borrow_mut();
+                    if binding == def.default_binding {
+                        map.remove(def.id);
+                    } else {
+                        map.insert(def.id.to_owned(), binding);
+                    }
+                }
+                cap_k.replace(None);
+                ref_k();
+                app_k(Some(def.id));
+            }
+            glib::Propagation::Stop
+        });
+        bind_btn.add_controller(key_ctl);
+
+        let ov_r = overrides.clone();
+        let cap_r = capturing.clone();
+        let ref_r = refresh_shortcuts.clone();
+        let app_r = apply_shortcuts.clone();
+        reset_btn.connect_clicked(move |_| {
+            cap_r.replace(None);
+            ov_r.borrow_mut().remove(def.id);
+            ref_r();
+            app_r(Some(def.id));
+        });
+
+        row.append(&bind_btn);
+        row.append(&reset_btn);
+        shortcuts.append(&row);
+        sc_buttons.borrow_mut().push((def, bind_btn, reset_btn));
+    }
+
+    for (action_text, mouse_hint) in [
+        ("Переместить окно", "Super + левая кнопка мыши"),
+        ("Изменить размер окна", "Super + правая кнопка мыши"),
+    ] {
+        let row = gtk::Box::new(Orientation::Horizontal, 8);
+        row.add_css_class("ps-shortcut");
+        let action = plume::label(action_text, "");
+        action.set_hexpand(true);
+        row.append(&action);
+        row.append(&shortcut_label(mouse_hint));
         shortcuts.append(&row);
     }
+
+    let ov_all = overrides.clone();
+    let cap_all = capturing.clone();
+    let ref_all = refresh_shortcuts.clone();
+    let app_all = apply_shortcuts.clone();
+    btn_reset_all.connect_clicked(move |_| {
+        cap_all.replace(None);
+        ov_all.borrow_mut().clear();
+        ref_all();
+        app_all(None);
+    });
+    refresh_shortcuts();
     container.append(&shortcuts);
+
+    let grid_card = gtk::Box::new(Orientation::Vertical, 8);
+    grid_card.add_css_class("ps-card");
+    grid_card.append(&make_field_header(
+        "Тайлинг окон",
+        Some("Поведение сетки при привязке окон к половинам и четвертям экрана"),
+    ));
+    let grid_prefs = plume::runtime::preferences("grid.ini");
+    let grid_types = ["crossfade", "none"];
+    let grid_labels = ["Плавное затухание (crossfade)", "Без анимации (none)"];
+    let grid_dd = gtk::DropDown::from_strings(&grid_labels);
+    let cur_type = grid_prefs.get("type").map(String::as_str).unwrap_or("crossfade");
+    grid_dd.set_selected(if cur_type == "none" { 1 } else { 0 });
+    let grid_status = plume::label("", "ps-muted");
+    grid_status.set_visible(false);
+    grid_dd.connect_selected_notify(glib::clone!(
+        #[weak]
+        grid_status,
+        move |dd| {
+            let val = grid_types.get(dd.selected() as usize).copied().unwrap_or("crossfade");
+            let body = format!("type={val}\n");
+            if write_private_file(&config_dir().join("grid.ini"), &body).is_ok() {
+                if std::env::var_os("PLUME_RUNTIME").is_some() {
+                    let _ = plume::start(c"plume-apply-theme", Some(c"--windows"));
+                    grid_status.set_text("Анимация сетки применена");
+                } else {
+                    grid_status.set_text("Сохранено");
+                }
+                grid_status.set_visible(true);
+            }
+        }
+    ));
+    setting_row(&grid_card, "Анимация сетки", &grid_dd);
+    grid_card.append(&grid_status);
+    container.append(&grid_card);
+
     scroll
 }
 
@@ -211,6 +403,108 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     buttons.append(&restore);
     actions.append(&buttons);
     container.append(&actions);
+
+    let style_card = gtk::Box::new(Orientation::Vertical, 8);
+    style_card.add_css_class("ps-card");
+    style_card.append(&make_field_header(
+        "Оформление баннеров",
+        Some("Позиция, прозрачность, скругление и время показа уведомлений mako"),
+    ));
+    let n_prefs = plume::runtime::preferences("notifications.ini");
+    let anchors = ["top-right", "top-left", "bottom-right", "bottom-left", "top-center"];
+    let anchor_labels = ["Справа сверху", "Слева сверху", "Справа снизу", "Слева снизу", "По центру сверху"];
+    let anchor_dd = gtk::DropDown::from_strings(&anchor_labels);
+    let cur_anchor = n_prefs.get("anchor").map(String::as_str).unwrap_or("top-right");
+    anchor_dd.set_selected(
+        anchors.iter().position(|a| *a == cur_anchor).unwrap_or(0) as u32,
+    );
+
+    let opacity_sc = gtk::Scale::with_range(Orientation::Horizontal, 50.0, 100.0, 5.0);
+    opacity_sc.set_size_request(208, -1);
+    opacity_sc.set_draw_value(true);
+    opacity_sc.set_value_pos(gtk::PositionType::Right);
+    opacity_sc.set_format_value_func(|_, v| format!("{:.0}%", v));
+    opacity_sc.set_value(
+        n_prefs
+            .get("opacity")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(100.0)
+            .clamp(50.0, 100.0),
+    );
+
+    let radius_sc = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 20.0, 1.0);
+    radius_sc.set_size_request(208, -1);
+    radius_sc.set_draw_value(true);
+    radius_sc.set_value_pos(gtk::PositionType::Right);
+    radius_sc.set_format_value_func(|_, v| format!("{:.0} px", v));
+    radius_sc.set_value(
+        n_prefs
+            .get("radius")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(12.0)
+            .clamp(0.0, 20.0),
+    );
+
+    let timeout_sc = gtk::Scale::with_range(Orientation::Horizontal, 2.0, 15.0, 1.0);
+    timeout_sc.set_size_request(208, -1);
+    timeout_sc.set_draw_value(true);
+    timeout_sc.set_value_pos(gtk::PositionType::Right);
+    timeout_sc.set_format_value_func(|_, v| format!("{:.0} с", v));
+    timeout_sc.set_value(
+        n_prefs
+            .get("timeout_secs")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(5.0)
+            .clamp(2.0, 15.0),
+    );
+
+    let n_status = plume::label("", "ps-muted");
+    n_status.set_visible(false);
+    let save_notif = {
+        let anchor_dd = anchor_dd.clone();
+        let opacity_sc = opacity_sc.clone();
+        let radius_sc = radius_sc.clone();
+        let timeout_sc = timeout_sc.clone();
+        let n_status = n_status.clone();
+        Rc::new(move || {
+            let anchor = anchors
+                .get(anchor_dd.selected() as usize)
+                .copied()
+                .unwrap_or("top-right");
+            let opacity = (opacity_sc.value().round() as i64).clamp(50, 100);
+            let radius = (radius_sc.value().round() as i64).clamp(0, 20);
+            let timeout = (timeout_sc.value().round() as i64).clamp(2, 15);
+            let body = format!(
+                "anchor={anchor}\nopacity={opacity}\nradius={radius}\ntimeout_secs={timeout}\n"
+            );
+            if write_private_file(&config_dir().join("notifications.ini"), &body).is_ok() {
+                if std::env::var_os("PLUME_RUNTIME").is_some() {
+                    let _ = plume::start(c"plume-apply-theme", None);
+                    n_status.set_text("Оформление баннеров применено");
+                } else {
+                    n_status.set_text("Сохранено");
+                }
+                n_status.set_visible(true);
+            }
+        })
+    };
+
+    let s1 = save_notif.clone();
+    anchor_dd.connect_selected_notify(move |_| s1());
+    let s2 = save_notif.clone();
+    opacity_sc.connect_value_changed(move |_| s2());
+    let s3 = save_notif.clone();
+    radius_sc.connect_value_changed(move |_| s3());
+    let s4 = save_notif;
+    timeout_sc.connect_value_changed(move |_| s4());
+
+    setting_row(&style_card, "Позиция на экране", &anchor_dd);
+    setting_row(&style_card, "Непрозрачность", &opacity_sc);
+    setting_row(&style_card, "Скругление углов", &radius_sc);
+    setting_row(&style_card, "Время показа", &timeout_sc);
+    style_card.append(&n_status);
+    container.append(&style_card);
+
     scroll
 }
 

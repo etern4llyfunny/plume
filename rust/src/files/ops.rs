@@ -1128,7 +1128,7 @@ pub fn show_open_with(app: &Rc<FileApp>) {
                 {
                     let _ = info.set_as_default_for_type(ctype);
                 }
-                if let Err(error) = info.launch(&[file.clone()], gio::AppLaunchContext::NONE)
+                if let Err(error) = info.launch(std::slice::from_ref(&file), gio::AppLaunchContext::NONE)
                     && let Some(app) = app_weak.upgrade()
                 {
                     app.show_message(error.message());

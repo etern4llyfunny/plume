@@ -96,6 +96,15 @@ impl ClipState {
         self.rebuild();
     }
 
+    fn toggle_pin(self: &Rc<Self>, target: &ClipItem) {
+        if !history::toggle_pin(target) {
+            self.set_status("Не удалось обновить историю");
+            return;
+        }
+        self.items.replace(history::read());
+        self.rebuild();
+    }
+
     fn rebuild(self: &Rc<Self>) {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
@@ -122,6 +131,9 @@ impl ClipState {
             }
             let button = gtk::Button::new();
             button.add_css_class("clip-item");
+            if item.pinned {
+                button.add_css_class("pinned");
+            }
             button.set_hexpand(true);
             let row = gtk::Box::new(Orientation::Horizontal, 12);
             if item.is_image {
@@ -159,8 +171,29 @@ impl ClipState {
                 }
             });
 
-            let line = gtk::Box::new(Orientation::Horizontal, 8);
+            let line = gtk::Box::new(Orientation::Horizontal, 4);
             line.append(&button);
+            let pin = plume::icon_button(
+                c"view-pin-symbolic",
+                if item.pinned {
+                    c"Открепить запись"
+                } else {
+                    c"Закрепить запись"
+                },
+            );
+            pin.add_css_class("clip-pin");
+            if item.pinned {
+                pin.add_css_class("pinned");
+            }
+            let state_pin = Rc::downgrade(self);
+            let item_for_pin = item.clone();
+            pin.connect_clicked(move |_| {
+                if let Some(state) = state_pin.upgrade() {
+                    state.toggle_pin(&item_for_pin);
+                }
+            });
+            pin.set_valign(gtk::Align::Center);
+            line.append(&pin);
             let forget = plume::icon_button(c"window-close-symbolic", c"Удалить запись");
             let state = Rc::downgrade(self);
             let item_for_remove = item.clone();
@@ -267,7 +300,11 @@ fn activate(app: &gtk::Application) {
                 state.confirm.set(true);
                 button.set_label("Удалить всё");
                 button.add_css_class("destructive");
-                state.set_status("Все записи истории будут удалены");
+                state.set_status(if state.items.borrow().iter().any(|it| it.pinned) {
+                    "Незакреплённые записи будут удалены"
+                } else {
+                    "Все записи истории будут удалены"
+                });
             }
         }
     ));
@@ -333,7 +370,7 @@ mod tests {
     fn preview_limits_long_text_without_breaking_utf8_or_search() {
         let data = "я".repeat(256);
         assert_eq!(single_line_preview(&data), data);
-        let item = ClipItem { is_image: false, data: format!("{data} Конец") };
+        let item = ClipItem { is_image: false, data: format!("{data} Конец"), pinned: false };
         assert_eq!(single_line_preview(&item.data), format!("{data}…"));
         assert!(matches_query(&item, Some("конец")));
     }
@@ -349,10 +386,12 @@ mod tests {
         let text = ClipItem {
             is_image: false,
             data: "Привет Мир".into(),
+            pinned: false,
         };
         let image = ClipItem {
             is_image: true,
             data: "/tmp/clip.png".into(),
+            pinned: false,
         };
         assert!(matches_query(&text, None));
         assert!(matches_query(&text, Some("мир")));

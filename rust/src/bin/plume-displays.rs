@@ -303,8 +303,8 @@ fn snapshot(devices: &BTreeMap<String, Value>) -> Result<Value, String> {
     Ok(Value::Object(profile))
 }
 
-fn profile_matches_by_id<'a>(
-    profiles: &'a Value,
+fn profile_matches_by_id(
+    profiles: &Value,
     devices: &BTreeMap<String, Value>,
 ) -> Option<Value> {
     let mut current_ids: BTreeMap<(String, String, String), String> = BTreeMap::new();
@@ -460,7 +460,7 @@ fn layout_args(profile: &Value, devices: &BTreeMap<String, Value>) -> Result<Vec
                 else {
                     return Ok(Vec::new());
                 };
-                let selected = if available.is_empty() || available.contains(&(w, h, mhz)) {
+                if available.is_empty() || available.contains(&(w, h, mhz)) {
                     Some((w, h, mhz))
                 } else {
                     available
@@ -468,8 +468,7 @@ fn layout_args(profile: &Value, devices: &BTreeMap<String, Value>) -> Result<Vec
                         .copied()
                         .filter(|&(aw, ah, amhz)| aw == w && ah == h && (amhz - mhz).abs() <= 500)
                         .min_by_key(|&(_, _, amhz)| (amhz - mhz).abs())
-                };
-                selected
+                }
             }
             Some(_) => return Ok(Vec::new()),
         };

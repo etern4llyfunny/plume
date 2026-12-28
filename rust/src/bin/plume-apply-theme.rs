@@ -33,19 +33,26 @@ fn valid_hex_color(s: &str) -> bool {
         && b[1..].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn load_theme() -> (String, String) {
+fn load_theme() -> (String, String, String) {
     let values = preferences("theme.ini");
-    let mode = if values.get("mode").map(String::as_str) == Some("light") {
-        "light".to_owned()
-    } else {
-        "dark".to_owned()
-    };
+    let mode = match values.get("mode").map(String::as_str) {
+        Some("light") => "light",
+        Some("purple") => "purple",
+        Some("custom") => "custom",
+        _ => "dark",
+    }
+    .to_owned();
     let accent = values
         .get("accent")
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| valid_hex_color(s))
         .unwrap_or_else(|| "#2f7fe6".to_owned());
-    (mode, accent)
+    let tint = values
+        .get("tint")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| valid_hex_color(s))
+        .unwrap_or_else(|| "#6d28d9".to_owned());
+    (mode, accent, tint)
 }
 
 struct PanelCfg {
@@ -176,16 +183,22 @@ fn parse_gtk_palette(css: &str) -> HashMap<String, String> {
     colors
 }
 
-fn build_palette(mode: &str, accent: &str) -> HashMap<String, String> {
-    let css = fs::read_to_string(root_dir().join(format!("config/gtk/{mode}.css")))
-        .unwrap_or_default();
-    let mut p = parse_gtk_palette(&css);
+fn build_palette(mode: &str, accent: &str, tint: &str) -> HashMap<String, String> {
+    let mut p = if mode == "custom" {
+        plume::palette::custom_tokens(tint)
+    } else {
+        let css = fs::read_to_string(root_dir().join(format!("config/gtk/{mode}.css")))
+            .unwrap_or_default();
+        parse_gtk_palette(&css)
+    };
     let large = preferences("accessibility.ini")
         .get("large_text")
         .is_some_and(|v| v == "true");
     let gtk = "resource:///org/gtk/libgtk/theme";
-    let variant = if mode == "dark" { "-dark" } else { "" };
-    p.insert("mode".into(), mode.into());
+    let is_light = mode == "light" || (mode == "custom" && plume::palette::is_light_tint(tint));
+    let base_mode = if is_light { "light" } else { "dark" };
+    let variant = if is_light { "" } else { "-dark" };
+    p.insert("mode".into(), base_mode.into());
     p.insert("accent".into(), accent.into());
     p.insert("on_accent".into(), selection_text(accent).into());
     p.insert("family".into(), interface_font());
@@ -197,7 +210,7 @@ fn build_palette(mode: &str, accent: &str) -> HashMap<String, String> {
     );
     p.insert(
         "gtk4_base".into(),
-        format!("{gtk}/Default/Default-{mode}.css"),
+        format!("{gtk}/Default/Default-{base_mode}.css"),
     );
     p
 }
@@ -1050,21 +1063,61 @@ entry:focus-within {{
     let _ = write_changed(&tdir.join("gtk-4.0/gtk.css"), &gtk4);
 }
 
+fn mako_hex_alpha(hex: &str, opacity_pct: i64) -> String {
+    let alpha = ((255.0 * opacity_pct.clamp(50, 100) as f64) / 100.0).round() as u8;
+    if alpha == 255 {
+        hex.to_owned()
+    } else {
+        format!("{hex}{alpha:02x}")
+    }
+}
+
 fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
     let dir = rt.join("mako");
     let _ = fs::create_dir_all(&dir);
     let cfg = fs::read_to_string(root_dir().join("config/mako/config")).unwrap_or_default();
+    let prefs = preferences("notifications.ini");
+    let anchor = prefs
+        .get("anchor")
+        .map(String::as_str)
+        .filter(|v| matches!(*v, "top-right" | "top-left" | "bottom-right" | "bottom-left" | "top-center"))
+        .unwrap_or("top-right");
+    let opacity = prefs
+        .get("opacity")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(100)
+        .clamp(50, 100);
+    let radius = prefs
+        .get("radius")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(12)
+        .clamp(0, 20);
+    let timeout_ms = prefs
+        .get("timeout_secs")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(5)
+        .clamp(2, 15)
+        * 1000;
+    let bg_val = mako_hex_alpha(p["bg"].as_str(), opacity);
+    let radius_val = radius.to_string();
+    let timeout_val = timeout_ms.to_string();
     let font_val = format!("{} {}", p["family"], p["size"]);
     let fields = [
         ("font=", font_val.as_str()),
-        ("background-color=", p["bg"].as_str()),
+        ("background-color=", bg_val.as_str()),
         ("text-color=", p["fg"].as_str()),
         ("border-color=", p["border"].as_str()),
+        ("border-radius=", radius_val.as_str()),
+        ("default-timeout=", timeout_val.as_str()),
     ];
-    let mut out = String::with_capacity(cfg.len() + 64);
+    let mut out = String::with_capacity(cfg.len() + 96);
+    let mut has_anchor = false;
     for line in cfg.split_inclusive('\n') {
         let stripped = line.trim_end_matches('\n');
-        if let Some((prefix, val)) = fields.iter().find(|(pre, _)| stripped.starts_with(pre)) {
+        if stripped.starts_with("anchor=") {
+            out.push_str(&format!("anchor={anchor}\n"));
+            has_anchor = true;
+        } else if let Some((prefix, val)) = fields.iter().find(|(pre, _)| stripped.starts_with(pre)) {
             out.push_str(prefix);
             out.push_str(val);
             if line.ends_with('\n') {
@@ -1072,6 +1125,13 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
             }
         } else {
             out.push_str(line);
+        }
+    }
+    if !has_anchor {
+        if let Some(pos) = out.find("\n[") {
+            out.insert_str(pos, &format!("\nanchor={anchor}"));
+        } else {
+            out.push_str(&format!("\nanchor={anchor}\n"));
         }
     }
     write_changed(&dir.join("config"), &out).unwrap_or(false)
@@ -1107,28 +1167,34 @@ fn write_logo(rt: &Path, mode: &str, panel: &PanelCfg) -> (PathBuf, bool) {
 }
 
 fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: bool) {
-    let (mode, accent) = load_theme();
+    let (mode, accent, tint) = load_theme();
     let mut panel = load_panel();
-    let p = build_palette(&mode, &accent);
+    let p = build_palette(&mode, &accent, &tint);
     let pixels: i64 = p["pixels"].parse().unwrap_or(14);
     panel.compact = compact_panel(&panel, pixels);
 
-    let (logo_path, logo_changed) = write_logo(rt, &mode, &panel);
-    let css_changed = write_waybar_css(rt, &p, &panel);
-    let config_changed = write_waybar_config(rt, &panel, &logo_path);
-    if !no_reload && (config_changed || css_changed || logo_changed) {
-        request(if config_changed { "panel" } else { "theme" }, Vec::new());
+    let legacy_waybar = rt.join("waybar/config.jsonc").is_file();
+    if legacy_waybar {
+        let (logo_path, logo_changed) = write_logo(rt, &mode, &panel);
+        let css_changed = write_waybar_css(rt, &p, &panel);
+        let config_changed = write_waybar_config(rt, &panel, &logo_path);
+        if !no_reload && (config_changed || css_changed || logo_changed) {
+            request(if config_changed { "panel" } else { "theme" }, Vec::new());
+        }
+    } else if !no_reload {
+        request("panel", Vec::new());
     }
     if panel_only {
         return;
     }
 
+    let is_light = mode == "light" || (mode == "custom" && plume::palette::is_light_tint(&tint));
     let mut gset = Command::new("gsettings");
     gset.args([
         "set",
         "org.gnome.desktop.interface",
         "color-scheme",
-        if mode == "light" {
+        if is_light {
             "prefer-light"
         } else {
             "prefer-dark"
@@ -1158,6 +1224,7 @@ fn main() -> ExitCode {
     let no_reload = args.iter().any(|a| a == "--no-reload");
     let input_only = args.iter().any(|a| a == "--input");
     let windows_only = args.iter().any(|a| a == "--windows");
+    let keybindings_only = args.iter().any(|a| a == "--keybindings");
     let panel_only = args.iter().any(|a| a == "--panel");
     let typography = args.iter().any(|a| a == "--typography");
 
@@ -1175,6 +1242,8 @@ fn main() -> ExitCode {
     }
     if input_only {
         let _ = configure_wayfire(&rt, None, true, false);
+    } else if keybindings_only {
+        let _ = plume::runtime::apply_keybindings_live(&rt);
     } else if windows_only {
         let _ = configure_wayfire(&rt, None, false, true);
     } else {
@@ -1190,10 +1259,11 @@ mod tests {
 
     #[test]
     fn taskbar_format_supports_icons_titles_and_both() {
-        let mut cfg = PanelConfig::default();
-        cfg.taskbar_max_len = 16;
-
-        cfg.taskbar_style = "icons".into();
+        let mut cfg = PanelConfig {
+            taskbar_max_len: 16,
+            taskbar_style: "icons".into(),
+            ..PanelConfig::default()
+        };
         assert_eq!(taskbar_format(&cfg), "{icon}");
 
         cfg.taskbar_style = "titles".into();

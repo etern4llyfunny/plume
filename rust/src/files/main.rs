@@ -117,11 +117,11 @@ impl FileTab {
         let selection = self.selection.selection();
         let loc = self.location.borrow();
         let mut out = Vec::with_capacity(selection.size() as usize);
-        if let Some((mut it, first)) = gtk::BitsetIter::init_first(&selection) {
+        if let Some((it, first)) = gtk::BitsetIter::init_first(&selection) {
             if let Some(info) = self.sorted.item(first).and_downcast::<gio::FileInfo>() {
                 out.push(loc.child(info.name()));
             }
-            while let Some(pos) = it.next() {
+            for pos in it {
                 if let Some(info) = self.sorted.item(pos).and_downcast::<gio::FileInfo>() {
                     out.push(loc.child(info.name()));
                 }
@@ -1919,7 +1919,7 @@ impl FileApp {
             .window
             .borrow()
             .as_ref()
-            .and_then(|w| GtkWindowExt::focus(w))
+            .and_then(GtkWindowExt::focus)
             .is_some_and(|w| w.is::<gtk::Editable>());
         if key == gdk::Key::BackSpace
             && !state.contains(gdk::ModifierType::CONTROL_MASK)

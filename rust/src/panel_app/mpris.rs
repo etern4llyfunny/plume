@@ -1,0 +1,276 @@
+//! Pure Rust MPRIS2 client for `plume-panel` (`org.mpris.MediaPlayer2.*`).
+
+#![allow(deprecated)]
+
+use gtk::{gio, glib, prelude::*};
+use std::{cell::RefCell, rc::Rc};
+
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaState {
+    pub bus_name: String,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+}
+
+impl MediaState {
+    pub fn display_text(&self) -> String {
+        if !self.artist.is_empty() && !self.title.is_empty() {
+            format!("{} — {}", self.artist, self.title)
+        } else if !self.title.is_empty() {
+            self.title.clone()
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    conn: Option<gio::DBusConnection>,
+    players: Vec<String>,
+    state: Option<MediaState>,
+    on_change: Vec<Box<dyn Fn()>>,
+    subs: Vec<gio::SignalSubscriptionId>,
+}
+
+pub struct MprisClient {
+    inner: RefCell<Inner>,
+}
+
+impl MprisClient {
+    pub fn new() -> Rc<Self> {
+        let client = Rc::new(Self {
+            inner: RefCell::new(Inner::default()),
+        });
+        if let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+            client.inner.borrow_mut().conn = Some(conn.clone());
+            client.subscribe(&conn);
+            client.discover(&conn);
+        }
+        client
+    }
+
+    pub fn on_change(&self, cb: impl Fn() + 'static) {
+        self.inner.borrow_mut().on_change.push(Box::new(cb));
+    }
+
+    pub fn state(&self) -> Option<MediaState> {
+        self.inner.borrow().state.clone()
+    }
+
+    fn notify(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(c) = weak.upgrade() else { return };
+            let cbs = std::mem::take(&mut c.inner.borrow_mut().on_change);
+            for cb in &cbs {
+                cb();
+            }
+            let mut inner = c.inner.borrow_mut();
+            let extra = std::mem::take(&mut inner.on_change);
+            inner.on_change = cbs;
+            inner.on_change.extend(extra);
+        });
+    }
+
+    fn subscribe(self: &Rc<Self>, conn: &gio::DBusConnection) {
+        let w1 = Rc::downgrade(self);
+        let s1 = conn.signal_subscribe(
+            Some("org.freedesktop.DBus"),
+            Some("org.freedesktop.DBus"),
+            Some("NameOwnerChanged"),
+            Some("/org/freedesktop/DBus"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |conn, _, _, _, _, params| {
+                let Some(client) = w1.upgrade() else { return };
+                let name = params.child_value(0).get::<String>().unwrap_or_default();
+                if !name.starts_with(MPRIS_PREFIX) {
+                    return;
+                }
+                let new_owner = params.child_value(2).get::<String>().unwrap_or_default();
+                let removed_active = {
+                    let mut inner = client.inner.borrow_mut();
+                    if new_owner.is_empty() {
+                        inner.players.retain(|p| p != &name);
+                        if inner.state.as_ref().is_some_and(|s| s.bus_name == name) {
+                            inner.state = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        if !inner.players.contains(&name) {
+                            inner.players.push(name.clone());
+                        }
+                        false
+                    }
+                };
+                if removed_active {
+                    client.notify();
+                }
+                client.refresh_all(conn);
+            },
+        );
+        let w2 = Rc::downgrade(self);
+        let s2 = conn.signal_subscribe(
+            None,
+            Some("org.freedesktop.DBus.Properties"),
+            Some("PropertiesChanged"),
+            Some(MPRIS_PATH),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |conn, _, _, _, _, params| {
+                let Some(client) = w2.upgrade() else { return };
+                let iface = params.child_value(0).get::<String>().unwrap_or_default();
+                if iface == PLAYER_IFACE {
+                    client.refresh_all(conn);
+                }
+            },
+        );
+        let mut inner = self.inner.borrow_mut();
+        inner.subs.push(s1);
+        inner.subs.push(s2);
+    }
+
+    fn discover(self: &Rc<Self>, conn: &gio::DBusConnection) {
+        let weak = Rc::downgrade(self);
+        let conn_cb = conn.clone();
+        conn.call(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            2000,
+            gio::Cancellable::NONE,
+            move |res| {
+                let Some(client) = weak.upgrade() else { return };
+                let Ok(val) = res else { return };
+                if let Some(names) = val.child_value(0).get::<Vec<String>>() {
+                    let players: Vec<String> = names
+                        .into_iter()
+                        .filter(|n| n.starts_with(MPRIS_PREFIX))
+                        .collect();
+                    client.inner.borrow_mut().players = players;
+                    client.refresh_all(&conn_cb);
+                }
+            },
+        );
+    }
+
+    fn refresh_all(self: &Rc<Self>, conn: &gio::DBusConnection) {
+        let players = self.inner.borrow().players.clone();
+        if players.is_empty() {
+            if self.inner.borrow_mut().state.take().is_some() {
+                self.notify();
+            }
+            return;
+        }
+        for bus in players {
+            let weak = Rc::downgrade(self);
+            let bus_cb = bus.clone();
+            conn.call(
+                Some(&bus),
+                MPRIS_PATH,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                Some(&(PLAYER_IFACE,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                1500,
+                gio::Cancellable::NONE,
+                move |res| {
+                    let Some(client) = weak.upgrade() else { return };
+                    let Ok(val) = res else { return };
+                    let dict = val.child_value(0);
+                    let mut st = MediaState {
+                        bus_name: bus_cb.clone(),
+                        ..MediaState::default()
+                    };
+                    for i in 0..dict.n_children() {
+                        let kv = dict.child_value(i);
+                        let key = kv.child_value(0).get::<String>().unwrap_or_default();
+                        let v = kv.child_value(1).as_variant().unwrap_or_else(|| kv.child_value(1));
+                        match key.as_str() {
+                            "PlaybackStatus" => {
+                                st.playing = v.get::<String>().as_deref() == Some("Playing");
+                            }
+                            "Metadata" => {
+                                for j in 0..v.n_children() {
+                                    let mv = v.child_value(j);
+                                    let mk = mv.child_value(0).get::<String>().unwrap_or_default();
+                                    let inner = mv.child_value(1).as_variant().unwrap_or_else(|| mv.child_value(1));
+                                    if mk == "xesam:title" {
+                                        st.title = inner.get::<String>().unwrap_or_default();
+                                    } else if mk == "xesam:artist"
+                                        && let Some(list) = inner.get::<Vec<String>>()
+                                    {
+                                        st.artist = list.join(", ");
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let changed = {
+                        let mut inner = client.inner.borrow_mut();
+                        let should_replace = match &inner.state {
+                            None => true,
+                            Some(cur) if cur.bus_name == st.bus_name => true,
+                            Some(cur) => st.playing && !cur.playing,
+                        };
+                        if should_replace && inner.state.as_ref() != Some(&st) {
+                            inner.state = Some(st);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        client.notify();
+                    }
+                },
+            );
+        }
+    }
+
+    pub fn command(&self, method: &str) {
+        let (conn, bus) = {
+            let inner = self.inner.borrow();
+            (inner.conn.clone(), inner.state.as_ref().map(|s| s.bus_name.clone()))
+        };
+        if let (Some(conn), Some(bus)) = (conn, bus) {
+            conn.call(
+                Some(&bus),
+                MPRIS_PATH,
+                PLAYER_IFACE,
+                method,
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                1500,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+        }
+    }
+}
+
+impl Drop for MprisClient {
+    fn drop(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(conn) = inner.conn.take() {
+            for id in inner.subs.drain(..) {
+                conn.signal_unsubscribe(id);
+            }
+        }
+    }
+}

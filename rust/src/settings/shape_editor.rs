@@ -176,7 +176,7 @@ impl ShapeMask {
                     prev = curr;
                 }
                 hits.sort_by(f64::total_cmp);
-                for pair in hits.chunks_exact(2) {
+                for pair in hits.as_chunks::<2>().0 {
                     let lx = pair[0].max(x0 as f64);
                     let rx = pair[1].min(x1 as f64 + 1.0);
                     if rx <= lx {
@@ -425,7 +425,7 @@ impl EditorState {
                     let a = mask.data[py * mask.width + px] as u16;
                     let (r, g, b) = if is_hdr {
                         (hdr_r, hdr_g, hdr_b)
-                    } else if py >= 56 && py < 60 {
+                    } else if (56..60).contains(&py) {
                         (ac_r, ac_g, ac_b)
                     } else {
                         (bg_r, bg_g, bg_b)

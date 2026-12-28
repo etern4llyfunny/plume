@@ -308,9 +308,7 @@ impl Bluetooth {
                     "interface-proxy-properties-changed",
                     false,
                     move |values| {
-                        let Some(proxy) = values.get(2).and_then(|v| v.get::<gio::DBusProxy>().ok()) else {
-                            return None;
-                        };
+                        let proxy = values.get(2).and_then(|v| v.get::<gio::DBusProxy>().ok())?;
                         let iface = proxy.interface_name();
                         if iface != DEVICE && iface != ADAPTER {
                             return None;

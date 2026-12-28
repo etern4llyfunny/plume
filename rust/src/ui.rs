@@ -27,6 +27,8 @@ const GTK_LIST_TAB_ITEM: c_int = 1;
 
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub mode: String,
+    pub tint: String,
     pub light: bool,
     pub accent: String,
 }
@@ -98,6 +100,7 @@ pub fn set_pref_str(file: &str, key: &str, value: &str) -> Result<(), glib::Erro
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .ok();
     if let Some(ref f) = lock_file {
@@ -136,10 +139,26 @@ pub fn valid_color(hex: &str) -> bool {
 }
 
 pub fn theme() -> Theme {
-    let mode = pref_str("theme.ini", "mode", "dark");
+    let raw_mode = pref_str("theme.ini", "mode", "dark");
+    let raw_tint = pref_str("theme.ini", "tint", "#6d28d9");
+    let tint = if valid_color(&raw_tint) {
+        raw_tint.to_ascii_lowercase()
+    } else {
+        "#6d28d9".to_owned()
+    };
+    let mode = match raw_mode.as_str() {
+        "light" => "light",
+        "purple" => "purple",
+        "custom" => "custom",
+        _ => "dark",
+    }
+    .to_owned();
+    let light = mode == "light" || (mode == "custom" && crate::palette::is_light_tint(&tint));
     let accent = pref_str("theme.ini", "accent", "");
     Theme {
-        light: mode == "light",
+        light,
+        mode,
+        tint,
         accent: if valid_color(&accent) {
             accent
         } else {
@@ -200,10 +219,16 @@ pub fn ui_font() -> String {
 
 const EMERALD_ACCENT: &str = "#22b573";
 
-pub fn default_wallpaper_for(light: bool, accent: &str) -> PathBuf {
+pub fn default_wallpaper_for_mode(mode: &str, accent: &str) -> PathBuf {
     let assets = root_dir().join("assets");
-    if light {
+    if mode == "light" {
         return assets.join("flight-light.png");
+    }
+    if mode == "purple" {
+        let purple = assets.join("flight-purple.png");
+        if purple.is_file() {
+            return purple;
+        }
     }
     if accent.eq_ignore_ascii_case(EMERALD_ACCENT) {
         let emerald = assets.join("flight-emerald.png");
@@ -214,25 +239,34 @@ pub fn default_wallpaper_for(light: bool, accent: &str) -> PathBuf {
     assets.join("flight-dark.png")
 }
 
+pub fn default_wallpaper_for(light: bool, accent: &str) -> PathBuf {
+    default_wallpaper_for_mode(if light { "light" } else { "dark" }, accent)
+}
+
 pub fn default_wallpaper(light: bool) -> PathBuf {
     let t = theme();
     if light {
-        default_wallpaper_for(true, &t.accent)
+        default_wallpaper_for_mode("light", &t.accent)
     } else {
-        default_wallpaper_for(false, &t.accent)
+        default_wallpaper_for_mode(&t.mode, &t.accent)
     }
 }
 
 pub fn theme_wallpaper() -> PathBuf {
     let t = theme();
-    default_wallpaper_for(t.light, &t.accent)
+    default_wallpaper_for_mode(&t.mode, &t.accent)
 }
 
 pub fn is_builtin_flight_wallpaper(path: &str) -> bool {
     let assets = root_dir().join("assets");
-    ["flight-dark.png", "flight-light.png", "flight-emerald.png"]
-        .iter()
-        .any(|name| assets.join(name) == Path::new(path))
+    [
+        "flight-dark.png",
+        "flight-light.png",
+        "flight-emerald.png",
+        "flight-purple.png",
+    ]
+    .iter()
+    .any(|name| assets.join(name) == Path::new(path))
 }
 
 /// When switching between dark and light mode, update built-in wallpaper pairs
@@ -435,14 +469,21 @@ pub fn panel_edge() -> PanelEdge {
 
 fn refresh_palette(provider: &gtk::CssProvider) {
     let t = theme();
-    let path = root_dir()
-        .join("config/gtk")
-        .join(if t.light { "light.css" } else { "dark.css" });
-    let base = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            glib::g_warning!("plume", "{err}");
-            return;
+    let base = if t.mode == "custom" {
+        crate::palette::custom_palette_css(&t.tint)
+    } else {
+        let css_name = match t.mode.as_str() {
+            "light" => "light.css",
+            "purple" => "purple.css",
+            _ => "dark.css",
+        };
+        let path = root_dir().join("config/gtk").join(css_name);
+        match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) => {
+                glib::g_warning!("plume", "{err}");
+                return;
+            }
         }
     };
     let swatch = gdk::RGBA::parse(&t.accent).unwrap_or(gdk::RGBA::BLACK);

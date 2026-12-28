@@ -3,7 +3,7 @@ use super::{
     widgets::{clear_box, make_info_row, make_section_title, settings_page},
 };
 use gtk::{Align, Orientation, PolicyType, gdk, gio, glib, pango, prelude::*};
-use std::{fs, path::Path, rc::Rc, time::Duration};
+use std::{collections::HashSet, env, fs, path::Path, rc::Rc, time::Duration};
 
 fn read_os_pretty_name() -> String {
     glib::os_info("PRETTY_NAME")
@@ -17,6 +17,152 @@ fn read_kernel_release() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "неизвестно".to_owned())
+}
+
+fn running_process_names() -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                names.insert(trimmed.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn session_protocol() -> &'static str {
+    if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        "Wayland"
+    } else if env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        "X11"
+    } else {
+        ""
+    }
+}
+
+fn detect_compositor(procs: &HashSet<String>, protocol: &str) -> (bool, String) {
+    let is_wayfire = env::var_os("WAYFIRE_SOCKET").is_some_and(|v| !v.is_empty())
+        || procs.contains("wayfire");
+    let name = if is_wayfire {
+        "Wayfire".to_owned()
+    } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+        || procs.contains("Hyprland")
+    {
+        "Hyprland".to_owned()
+    } else if env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) || procs.contains("sway") {
+        "Sway".to_owned()
+    } else {
+        env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Неизвестно".to_owned())
+    };
+    let text = if protocol.is_empty() {
+        name
+    } else {
+        format!("{name} ({protocol})")
+    };
+    (is_wayfire, text)
+}
+
+fn format_wayfire_compositor(version_out: &str, protocol: &str) -> Option<String> {
+    let line = version_out.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let first = line.split_whitespace().next().unwrap_or("");
+    let version = first.split('-').next().unwrap_or("").trim();
+    let wlroots = line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("wlroots-"))
+        .filter(|v| !v.is_empty());
+    let mut details = Vec::new();
+    if let Some(wlr) = wlroots {
+        details.push(format!("wlroots {wlr}"));
+    }
+    if !protocol.is_empty() {
+        details.push(protocol.to_owned());
+    }
+    let title = if version.is_empty() {
+        "Wayfire".to_owned()
+    } else {
+        format!("Wayfire {version}")
+    };
+    if details.is_empty() {
+        Some(title)
+    } else {
+        Some(format!("{title} ({})", details.join(" · ")))
+    }
+}
+
+fn detect_components(procs: &HashSet<String>, gtk_version: &str) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if procs.contains("plume-panel") {
+        parts.push("plume-panel");
+    } else if procs.contains("waybar") {
+        parts.push("Waybar");
+    }
+    if procs.contains("mako") {
+        parts.push("Mako");
+    } else if procs.contains("dunst") {
+        parts.push("dunst");
+    } else if procs.contains("swaync") {
+        parts.push("SwayNC");
+    }
+    parts.push(gtk_version);
+    parts.join(" · ")
+}
+
+fn repo_display() -> &'static str {
+    let raw = env!("CARGO_PKG_REPOSITORY");
+    raw.strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw)
+}
+
+pub fn refresh_system_info(app: &Rc<SettingsApp>) {
+    if let Some(lbl) = app.system_kernel_label.borrow().as_ref() {
+        lbl.set_text(&read_kernel_release());
+    }
+    let procs = running_process_names();
+    let gtk_ver = format!(
+        "GTK {}.{}.{}",
+        gtk::major_version(),
+        gtk::minor_version(),
+        gtk::micro_version()
+    );
+    if let Some(lbl) = app.system_components_label.borrow().as_ref() {
+        lbl.set_text(&detect_components(&procs, &gtk_ver));
+    }
+    let protocol = session_protocol();
+    let (is_wayfire, comp_base) = detect_compositor(&procs, protocol);
+    let Some(comp_lbl) = app.system_compositor_label.borrow().clone() else {
+        return;
+    };
+    comp_lbl.set_text(&comp_base);
+    if is_wayfire {
+        let lbl_weak = comp_lbl.downgrade();
+        plume::query(&comp_lbl, &["wayfire", "--version"], move |out| {
+            if let (Some(lbl), Some(text)) = (lbl_weak.upgrade(), out)
+                && let Some(formatted) = format_wayfire_compositor(&text, protocol)
+            {
+                lbl.set_text(&formatted);
+            }
+        });
+    }
 }
 
 fn make_distro_logo() -> gtk::Widget {
@@ -179,7 +325,7 @@ fn build_about_box(app: &Rc<SettingsApp>) -> gtk::Box {
     let htxt = gtk::Box::new(Orientation::Vertical, 4);
     htxt.set_valign(Align::Center);
     htxt.append(&plume::label("Plume", "ps-hero-title"));
-    let ver = plume::label("Версия 0.1.0-beta1", "ps-muted");
+    let ver = plume::label(concat!("Версия ", env!("CARGO_PKG_VERSION")), "ps-muted");
     ver.set_wrap(true);
     htxt.append(&ver);
     hero.append(&htxt);
@@ -188,13 +334,22 @@ fn build_about_box(app: &Rc<SettingsApp>) -> gtk::Box {
     let card = gtk::Box::new(Orientation::Vertical, 12);
     card.add_css_class("ps-card");
     let os_name = read_os_pretty_name();
-    let kernel = read_kernel_release();
     card.append(&make_distro_row(&os_name));
-    card.append(&make_info_row("Ядро", &kernel));
-    card.append(&make_info_row("Композитор", "Wayfire (wlroots · Wayland)"));
-    card.append(&make_info_row("Компоненты", "Waybar · Mako · GTK4"));
-    card.append(&make_info_row("Репозиторий", "github.com/etern4llyfunny/plume"));
+    let kernel_row = make_info_row("Ядро", &read_kernel_release());
+    let comp_row = make_info_row("Композитор", "…");
+    let comps_row = make_info_row("Компоненты", "…");
+    app.system_kernel_label
+        .replace(kernel_row.last_child().and_downcast::<gtk::Label>());
+    app.system_compositor_label
+        .replace(comp_row.last_child().and_downcast::<gtk::Label>());
+    app.system_components_label
+        .replace(comps_row.last_child().and_downcast::<gtk::Label>());
+    card.append(&kernel_row);
+    card.append(&comp_row);
+    card.append(&comps_row);
+    card.append(&make_info_row("Репозиторий", repo_display()));
     container.append(&card);
+    refresh_system_info(app);
     container
 }
 
@@ -519,4 +674,38 @@ pub fn build_system_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     app.system_results.replace(Some(list_scroll));
     app.system_updates_list.replace(Some(list));
     scroll
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_components, format_wayfire_compositor};
+    use std::collections::HashSet;
+
+    #[test]
+    fn parses_wayfire_version_and_wlroots() {
+        let out = "0.11.0-d3990237 (Jul 31 2026) branch makepkg wlroots-0.20.2\n";
+        assert_eq!(
+            format_wayfire_compositor(out, "Wayland").as_deref(),
+            Some("Wayfire 0.11.0 (wlroots 0.20.2 · Wayland)")
+        );
+        assert_eq!(
+            format_wayfire_compositor("0.10.1\n", "Wayland").as_deref(),
+            Some("Wayfire 0.10.1 (Wayland)")
+        );
+        assert_eq!(format_wayfire_compositor("", "Wayland"), None);
+    }
+
+    #[test]
+    fn detects_running_components_dynamically() {
+        let procs: HashSet<String> = ["plume-panel", "mako"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            detect_components(&procs, "GTK 4.24.2"),
+            "plume-panel · Mako · GTK 4.24.2"
+        );
+        let legacy: HashSet<String> = ["waybar", "dunst"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            detect_components(&legacy, "GTK 4.24.2"),
+            "Waybar · dunst · GTK 4.24.2"
+        );
+    }
 }

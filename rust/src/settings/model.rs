@@ -58,6 +58,11 @@ pub struct BuiltinProfile {
     pub accent: &'static str,
     pub wallpaper: Option<&'static str>,
     pub logo: Option<&'static str>,
+    pub panel_preset: Option<&'static str>,
+    pub win_shape: Option<&'static str>,
+    pub win_radius: Option<i64>,
+    pub win_active_opacity: Option<i64>,
+    pub win_inactive_opacity: Option<i64>,
 }
 
 pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
@@ -67,6 +72,11 @@ pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
         accent: "#2f7fe6",
         wallpaper: None,
         logo: None,
+        panel_preset: None,
+        win_shape: None,
+        win_radius: None,
+        win_active_opacity: None,
+        win_inactive_opacity: None,
     },
     BuiltinProfile {
         name: "Plume Light",
@@ -74,6 +84,11 @@ pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
         accent: "#2f7fe6",
         wallpaper: None,
         logo: None,
+        panel_preset: None,
+        win_shape: None,
+        win_radius: None,
+        win_active_opacity: None,
+        win_inactive_opacity: None,
     },
     BuiltinProfile {
         name: "Midnight",
@@ -81,6 +96,11 @@ pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
         accent: "#5a8dee",
         wallpaper: None,
         logo: None,
+        panel_preset: None,
+        win_shape: None,
+        win_radius: None,
+        win_active_opacity: None,
+        win_inactive_opacity: None,
     },
     BuiltinProfile {
         name: "Emerald",
@@ -88,6 +108,23 @@ pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
         accent: "#22b573",
         wallpaper: None,
         logo: None,
+        panel_preset: None,
+        win_shape: None,
+        win_radius: None,
+        win_active_opacity: None,
+        win_inactive_opacity: None,
+    },
+    BuiltinProfile {
+        name: "Amethyst",
+        mode: "purple",
+        accent: "#8b5cf6",
+        wallpaper: Some("flight-purple.png"),
+        logo: None,
+        panel_preset: Some("floating"),
+        win_shape: Some("rounded"),
+        win_radius: Some(14),
+        win_active_opacity: Some(96),
+        win_inactive_opacity: Some(92),
     },
     BuiltinProfile {
         name: "Ouvert Linux",
@@ -95,6 +132,11 @@ pub const BUILTIN_PROFILES: &[BuiltinProfile] = &[
         accent: "#2e9ff0",
         wallpaper: Some("ouvert.png"),
         logo: Some("ouvert"),
+        panel_preset: None,
+        win_shape: None,
+        win_radius: None,
+        win_active_opacity: None,
+        win_inactive_opacity: None,
     },
 ];
 
@@ -134,6 +176,7 @@ pub const WALLPAPER_FILES: &[&str] = &[
     "flight-dark.png",
     "flight-light.png",
     "flight-emerald.png",
+    "flight-purple.png",
     "wallpaper.png",
     "wallpaper-light.png",
     "ouvert.png",
@@ -143,6 +186,7 @@ pub const WALLPAPER_TITLES: &[&str] = &[
     "Перо · ночь",
     "Перо · день",
     "Перо · изумруд",
+    "Перо · фиолетовый",
     "Классика · ночь",
     "Классика · день",
     "Ouvert Linux",
@@ -176,19 +220,16 @@ pub fn clamp_byte(v: f64) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
 }
 
-pub fn load_theme_state() -> (String, String) {
-    let mode = if plume::is_light_theme() {
-        "light".to_owned()
-    } else {
-        "dark".to_owned()
-    };
+pub fn load_theme_state() -> (String, String, String) {
+    let mode = plume::theme_mode();
     let raw_accent = plume::pref(c"theme.ini", c"accent", c"#2f7fe6");
     let accent = if plume::valid_color(&raw_accent) {
         raw_accent
     } else {
         "#2f7fe6".to_owned()
     };
-    (mode, accent)
+    let tint = plume::theme_tint();
+    (mode, accent, tint)
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -196,36 +237,59 @@ pub struct ProfileData {
     pub name: Option<String>,
     pub mode: Option<String>,
     pub accent: Option<String>,
+    pub tint: Option<String>,
     pub wallpaper: Option<String>,
     pub logo: Option<String>,
     pub logo_file: Option<String>,
+    pub panel_kv: Vec<(String, String)>,
+    pub windows_kv: Vec<(String, String)>,
 }
 
 pub fn parse_profile_ini(content: &str) -> ProfileData {
     let mut out = ProfileData::default();
-    for line in content.lines() {
-        if let Some(v) = line.strip_prefix("name=") {
-            if !v.is_empty() {
-                out.name = Some(v.to_owned());
+    let mut section = "";
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = match sec.trim() {
+                "panel" => "panel",
+                "windows" => "windows",
+                _ => "other",
+            };
+            continue;
+        }
+        let Some((k, v)) = raw.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match section {
+            "panel" => {
+                if !key.is_empty() {
+                    out.panel_kv.push((key.to_owned(), val.to_owned()));
+                }
             }
-        } else if let Some(v) = line.strip_prefix("mode=") {
-            if v == "light" || v == "dark" {
-                out.mode = Some(v.to_owned());
+            "windows" => {
+                if !key.is_empty() {
+                    out.windows_kv.push((key.to_owned(), val.to_owned()));
+                }
             }
-        } else if let Some(v) = line.strip_prefix("accent=") {
-            if is_valid_hex_color(v) {
-                out.accent = Some(v.to_owned());
-            }
-        } else if let Some(v) = line.strip_prefix("wallpaper=") {
-            out.wallpaper = Some(v.to_owned());
-        } else if let Some(v) = line.strip_prefix("logo=") {
-            if !v.is_empty() {
-                out.logo = Some(v.to_owned());
-            }
-        } else if let Some(v) = line.strip_prefix("logo_file=") {
-            if !v.is_empty() {
-                out.logo_file = Some(v.to_owned());
-            }
+            "" => match key {
+                "name" if !val.is_empty() => out.name = Some(val.to_owned()),
+                "mode" if matches!(val, "light" | "dark" | "purple" | "custom") => {
+                    out.mode = Some(val.to_owned());
+                }
+                "accent" if is_valid_hex_color(val) => out.accent = Some(val.to_owned()),
+                "tint" if is_valid_hex_color(val) => out.tint = Some(val.to_owned()),
+                "wallpaper" => out.wallpaper = Some(val.to_owned()),
+                "logo" if !val.is_empty() => out.logo = Some(val.to_owned()),
+                "logo_file" if !val.is_empty() => out.logo_file = Some(val.to_owned()),
+                _ => {}
+            },
+            _ => {}
         }
     }
     out
@@ -455,9 +519,24 @@ mod tests {
         assert_eq!(data.logo.as_deref(), Some("ouvert"));
         assert_eq!(data.logo_file.as_deref(), Some("/tmp/logo.png"));
 
-        let bad = parse_profile_ini("mode=neon\naccent=#12345z\n");
+        let purple = parse_profile_ini("mode=purple\naccent=#8b5cf6\n");
+        assert_eq!(purple.mode.as_deref(), Some("purple"));
+        assert_eq!(purple.accent.as_deref(), Some("#8b5cf6"));
+
+        let custom = parse_profile_ini(
+            "name=Forest\nmode=custom\ntint=#14532d\naccent=#22c55e\n\
+             [panel]\nstyle=floating\ndock_enabled=false\n\
+             [windows]\nshape=sharp\ncorner_radius=0\n",
+        );
+        assert_eq!(custom.mode.as_deref(), Some("custom"));
+        assert_eq!(custom.tint.as_deref(), Some("#14532d"));
+        assert_eq!(custom.panel_kv.len(), 2);
+        assert_eq!(custom.windows_kv.len(), 2);
+
+        let bad = parse_profile_ini("mode=neon\naccent=#12345z\ntint=bad\n");
         assert_eq!(bad.mode, None);
         assert_eq!(bad.accent, None);
+        assert_eq!(bad.tint, None);
     }
 
     #[test]

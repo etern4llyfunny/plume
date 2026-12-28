@@ -1,9 +1,10 @@
-//! The dock occupies the edge opposite Waybar.
+//! Dock layer-shell configuration and autohide edge trigger.
 
 use gtk::{Orientation, PolicyType, PositionType, gdk, gio, glib, prelude::*};
+use plume::panel::{PanelConfig, dock_edge_for, parse_panel_ini};
 use std::{
     env,
-    ffi::{c_char, c_uint},
+    ffi::{c_char, c_int, c_uint},
     path::Path,
 };
 
@@ -17,10 +18,20 @@ pub enum Edge {
     Bottom = 3,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub edge: Edge,
+    pub autohide: bool,
+    pub icon_size: i32,
+    pub opacity: u32,
+}
+
 unsafe extern "C" {
     fn gtk_layer_is_supported() -> glib::ffi::gboolean;
     fn gtk_layer_init_for_window(window: *mut gtk::ffi::GtkWindow);
     fn gtk_layer_auto_exclusive_zone_enable(window: *mut gtk::ffi::GtkWindow);
+    fn gtk_layer_set_exclusive_zone(window: *mut gtk::ffi::GtkWindow, exclusive_zone: c_int);
     fn gtk_layer_set_namespace(window: *mut gtk::ffi::GtkWindow, name: *const c_char);
     fn gtk_layer_set_layer(window: *mut gtk::ffi::GtkWindow, layer: c_uint);
     fn gtk_layer_set_keyboard_mode(window: *mut gtk::ffi::GtkWindow, mode: c_uint);
@@ -51,7 +62,50 @@ pub fn init(window: &gtk::ApplicationWindow) {
     window.connect_hide(WidgetExt::unrealize);
 }
 
+pub fn init_trigger(window: &gtk::ApplicationWindow) {
+    const TOP_LAYER: c_uint = 2;
+    const NO_KEYBOARD: c_uint = 0;
+    let win = window.upcast_ref::<gtk::Window>().as_ptr();
+    // SAFETY: the window is live on the GTK thread and hasn't been mapped yet.
+    unsafe {
+        if gtk_layer_is_supported() == 0 {
+            return;
+        }
+        gtk_layer_init_for_window(win);
+        gtk_layer_set_layer(win, TOP_LAYER);
+        gtk_layer_set_exclusive_zone(win, -1);
+        gtk_layer_set_namespace(win, c"plume-dock-trigger".as_ptr());
+        gtk_layer_set_keyboard_mode(win, NO_KEYBOARD);
+    }
+    // A hidden layer cannot reuse the old surface's frame clock on remap.
+    window.connect_hide(WidgetExt::unrealize);
+}
+
+pub fn set_exclusive_auto(window: &gtk::ApplicationWindow, auto: bool) {
+    let win = window.upcast_ref::<gtk::Window>().as_ptr();
+    // SAFETY: initialized on the GTK main thread.
+    unsafe {
+        if gtk_layer_is_supported() == 0 {
+            return;
+        }
+        if auto {
+            gtk_layer_auto_exclusive_zone_enable(win);
+        } else {
+            gtk_layer_set_exclusive_zone(win, 0);
+        }
+    }
+}
+
 impl Edge {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "top" => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+
     pub fn vertical(self) -> bool {
         matches!(self, Self::Left | Self::Right)
     }
@@ -111,36 +165,63 @@ impl Edge {
         scroll.set_propagate_natural_width(!vertical);
         scroll.set_propagate_natural_height(vertical);
     }
-}
 
-pub fn settings(text: &str) -> (Edge, u32) {
-    let mut edge = Edge::Bottom;
-    let mut opacity = 100;
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
+    pub fn apply_trigger(self, window: &gtk::ApplicationWindow, strip: &gtk::Box) {
+        let win = window.upcast_ref::<gtk::Window>().as_ptr();
+        let (l, r, t, b) = match self {
+            Self::Left => (true, false, true, true),
+            Self::Right => (false, true, true, true),
+            Self::Top => (true, true, true, false),
+            Self::Bottom => (true, true, false, true),
         };
-        let value = value.trim();
-        match key.trim() {
-            "position" => {
-                edge = match value {
-                    "left" => Edge::Right,
-                    "right" => Edge::Left,
-                    "bottom" => Edge::Top,
-                    _ => Edge::Bottom,
+        // SAFETY: initialized by `init_trigger` before this call.
+        unsafe {
+            if gtk_layer_is_supported() != 0 {
+                gtk_layer_set_anchor(win, Self::Left, l.into());
+                gtk_layer_set_anchor(win, Self::Right, r.into());
+                gtk_layer_set_anchor(win, Self::Top, t.into());
+                gtk_layer_set_anchor(win, Self::Bottom, b.into());
+                for edge in [Self::Left, Self::Right, Self::Top, Self::Bottom] {
+                    gtk_layer_set_margin(win, edge, 0);
                 }
             }
-            "dock_opacity" => {
-                opacity = if value.len() <= 9 && value.bytes().all(|b| b.is_ascii_digit()) {
-                    value.parse::<u32>().unwrap_or(100).clamp(20, 100)
-                } else {
-                    100
-                }
-            }
-            _ => {}
+        }
+        let display = WidgetExt::display(window);
+        let monitor = window
+            .surface()
+            .and_then(|surface| display.monitor_at_surface(&surface))
+            .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>());
+        let (width, height) = monitor.map_or((1024, 720), |monitor| {
+            let area = monitor.geometry();
+            (area.width(), area.height())
+        });
+        if self.vertical() {
+            strip.set_hexpand(false);
+            strip.set_vexpand(true);
+            strip.set_size_request(6, height.max(128));
+            window.set_default_size(6, height.max(128));
+        } else {
+            strip.set_hexpand(true);
+            strip.set_vexpand(false);
+            strip.set_size_request(width.max(128), 6);
+            window.set_default_size(width.max(128), 6);
         }
     }
-    (edge, opacity)
+}
+
+pub fn config_from_panel(cfg: &PanelConfig) -> DockConfig {
+    let edge = Edge::from_name(dock_edge_for(&cfg.position, &cfg.dock_position));
+    DockConfig {
+        enabled: cfg.dock_enabled,
+        edge,
+        autohide: cfg.dock_autohide,
+        icon_size: cfg.dock_icon_size.clamp(24, 64) as i32,
+        opacity: cfg.dock_opacity.clamp(20, 100) as u32,
+    }
+}
+
+pub fn settings(text: &str) -> DockConfig {
+    config_from_panel(&parse_panel_ini(text))
 }
 
 // On NVIDIA only the dock needs Cairo. Keep the session's original renderer
@@ -166,17 +247,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edge_is_opposite_panel_and_last_preference_wins() {
-        assert_eq!(settings(""), (Edge::Bottom, 100));
-        assert_eq!(
-            settings("position=left\nposition = right\ndock_opacity=73"),
-            (Edge::Left, 73)
-        );
-        assert_eq!(settings("position=bottom\ndock_opacity=9"), (Edge::Top, 20));
-        assert_eq!(
-            settings("position=left\ndock_opacity=-5"),
-            (Edge::Right, 100)
-        );
-        assert_eq!(settings("dock_opacity = 101"), (Edge::Bottom, 100));
+    fn edge_is_opposite_panel_or_explicit_and_options_clamp() {
+        let d = settings("");
+        assert_eq!((d.enabled, d.edge, d.autohide, d.icon_size, d.opacity), (true, Edge::Bottom, false, 32, 100));
+
+        let custom = settings("position=left\ndock_position=top\ndock_enabled=false\ndock_autohide=true\ndock_icon_size=99\ndock_opacity=73");
+        assert_eq!((custom.enabled, custom.edge, custom.autohide, custom.icon_size, custom.opacity), (false, Edge::Top, true, 64, 73));
+
+        let opp = settings("position=left\nposition = right\ndock_opacity=73");
+        assert_eq!((opp.edge, opp.opacity), (Edge::Left, 73));
+
+        assert_eq!(settings("position=bottom\ndock_opacity=9").opacity, 20);
+        assert_eq!(settings("position=left\ndock_opacity=-5").opacity, 100);
+        assert_eq!(settings("dock_opacity = 101").opacity, 100);
     }
 }
