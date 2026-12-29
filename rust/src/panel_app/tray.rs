@@ -58,6 +58,7 @@ pub struct TrayItem {
 struct Inner {
     conn: Option<gio::DBusConnection>,
     items: Vec<TrayItem>,
+    generation: u64,
     item_subs: HashMap<String, Vec<gio::SignalSubscriptionId>>,
     registered_ids: Vec<String>,
     watchers: Vec<String>,
@@ -249,7 +250,15 @@ impl TrayHost {
             .collect()
     }
 
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
     fn notify_rc(self: &Rc<Self>) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.generation = inner.generation.wrapping_add(1);
+        }
         let weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             let Some(host) = weak.upgrade() else {
@@ -812,21 +821,16 @@ pub fn item_image(item: &TrayItem, size: i32) -> gtk::Image {
     }
     if !item.icon_name.is_empty() {
         if !item.icon_theme_path.is_empty()
+            && Path::new(&item.icon_theme_path).is_dir()
             && let Some(display) = gdk::Display::default()
         {
-            let theme = gtk::IconTheme::new();
-            theme.set_display(Some(&display));
-            theme.add_search_path(&item.icon_theme_path);
+            let theme = gtk::IconTheme::for_display(&display);
+            let theme_path = Path::new(&item.icon_theme_path);
+            if !theme.search_path().iter().any(|p| p == theme_path) {
+                theme.add_search_path(theme_path);
+            }
             if theme.has_icon(&item.icon_name) {
-                let icon = theme.lookup_icon(
-                    &item.icon_name,
-                    &[],
-                    size,
-                    1,
-                    gtk::TextDirection::None,
-                    gtk::IconLookupFlags::empty(),
-                );
-                let img = gtk::Image::from_paintable(Some(&icon));
+                let img = gtk::Image::from_icon_name(&item.icon_name);
                 img.set_pixel_size(size);
                 return img;
             }

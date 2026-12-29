@@ -88,6 +88,7 @@ pub struct PanelWidgets {
     pub mpris_toggle: Option<gtk::Button>,
     pub mpris_label: Option<gtk::Label>,
     pub tray_box: Option<gtk::Box>,
+    pub tray_rendered: Cell<Option<(u64, i32)>>,
     pub vertical: bool,
     pub compact: bool,
 }
@@ -112,6 +113,7 @@ impl PanelWidgets {
             mpris_toggle: None,
             mpris_label: None,
             tray_box: None,
+            tray_rendered: Cell::new(None),
             vertical,
             compact,
         }
@@ -751,8 +753,12 @@ pub fn clock_needs_seconds(cfg: &PanelConfig) -> bool {
 }
 
 fn spawn_cmd(argv: &[&str]) {
-    if let Some((&prog, args)) = argv.split_first() {
-        let _ = std::process::Command::new(prog).args(args).spawn();
+    if argv.is_empty() {
+        return;
+    }
+    let os_args: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsStr::new).collect();
+    if let Err(err) = gio::Subprocess::newv(&os_args, gio::SubprocessFlags::NONE) {
+        glib::g_warning!("plume-panel", "Не удалось запустить {}: {err}", argv[0]);
     }
 }
 
@@ -1147,6 +1153,18 @@ pub fn build_module(
     }
 }
 
+pub fn update_clock(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
+    if let Some(ref lbl) = widgets.clock_label {
+        let cfg = shared.cfg.borrow();
+        let vertical = widgets.vertical;
+        let short = vertical || widgets.compact;
+        lbl.set_text(&format_clock_now(&cfg, short, vertical));
+        if let Some(btn) = lbl.parent().and_downcast::<gtk::Button>() {
+            btn.set_tooltip_text(Some(&format_clock_tooltip()));
+        }
+    }
+}
+
 pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
     let cfg = shared.cfg.borrow().clone();
     let vertical = widgets.vertical;
@@ -1464,56 +1482,60 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
 
     // System tray
     if let Some(ref bx) = widgets.tray_box {
-        while let Some(child) = bx.first_child() {
-            bx.remove(&child);
-        }
         let icon_px = (18.0 * scale_f).round().max(12.0) as i32;
-        let items = shared.tray.items();
-        bx.set_visible(!items.is_empty());
-        for item in items {
-            let btn = gtk::Button::new();
-            btn.add_css_class("plume-panel-tray-item");
-            btn.set_has_frame(false);
-            btn.set_can_focus(false);
-            if item.status == "Passive" {
-                btn.add_css_class("passive");
-            } else if item.status == "NeedsAttention" {
-                btn.add_css_class("needs-attention");
+        let tray_state = (shared.tray.generation(), icon_px);
+        if widgets.tray_rendered.get() != Some(tray_state) {
+            widgets.tray_rendered.set(Some(tray_state));
+            while let Some(child) = bx.first_child() {
+                bx.remove(&child);
             }
-            btn.set_child(Some(&item_image(&item, icon_px)));
-            let tip = if !item.tooltip.is_empty() {
-                &item.tooltip
-            } else {
-                &item.title
-            };
-            if !tip.is_empty() {
-                btn.set_tooltip_text(Some(tip));
-            }
-            let tray_c = shared.tray.clone();
-            let it_c = item.clone();
-            btn.connect_clicked(move |_| {
-                tray_c.activate(&it_c, 0, 0);
-            });
-            let mid = gtk::GestureClick::new();
-            mid.set_button(2);
-            let tray_m = shared.tray.clone();
-            let it_m = item.clone();
-            mid.connect_pressed(move |_, _, x, y| {
-                tray_m.secondary_activate(&it_m, x as i32, y as i32);
-            });
-            btn.add_controller(mid);
-            let right = gtk::GestureClick::new();
-            right.set_button(3);
-            let tray_r = shared.tray.clone();
-            let it_r = item.clone();
-            let btn_w = btn.downgrade();
-            right.connect_pressed(move |_, _, x, y| {
-                if let Some(b) = btn_w.upgrade() {
-                    tray_r.context_menu(&it_r, b.upcast_ref(), x as i32, y as i32);
+            let items = shared.tray.items();
+            bx.set_visible(!items.is_empty());
+            for item in items {
+                let btn = gtk::Button::new();
+                btn.add_css_class("plume-panel-tray-item");
+                btn.set_has_frame(false);
+                btn.set_can_focus(false);
+                if item.status == "Passive" {
+                    btn.add_css_class("passive");
+                } else if item.status == "NeedsAttention" {
+                    btn.add_css_class("needs-attention");
                 }
-            });
-            btn.add_controller(right);
-            bx.append(&btn);
+                btn.set_child(Some(&item_image(&item, icon_px)));
+                let tip = if !item.tooltip.is_empty() {
+                    &item.tooltip
+                } else {
+                    &item.title
+                };
+                if !tip.is_empty() {
+                    btn.set_tooltip_text(Some(tip));
+                }
+                let tray_c = shared.tray.clone();
+                let it_c = item.clone();
+                btn.connect_clicked(move |_| {
+                    tray_c.activate(&it_c, 0, 0);
+                });
+                let mid = gtk::GestureClick::new();
+                mid.set_button(2);
+                let tray_m = shared.tray.clone();
+                let it_m = item.clone();
+                mid.connect_pressed(move |_, _, x, y| {
+                    tray_m.secondary_activate(&it_m, x as i32, y as i32);
+                });
+                btn.add_controller(mid);
+                let right = gtk::GestureClick::new();
+                right.set_button(3);
+                let tray_r = shared.tray.clone();
+                let it_r = item.clone();
+                let btn_w = btn.downgrade();
+                right.connect_pressed(move |_, _, x, y| {
+                    if let Some(b) = btn_w.upgrade() {
+                        tray_r.context_menu(&it_r, b.upcast_ref(), x as i32, y as i32);
+                    }
+                });
+                btn.add_controller(right);
+                bx.append(&btn);
+            }
         }
     }
 }

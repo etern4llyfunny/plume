@@ -8,7 +8,7 @@ mod tray;
 
 use gtk::{Align, Orientation, gdk, gio, glib, prelude::*};
 use layer::Edge;
-use modules::{PanelWidgets, SharedData, build_module, clock_needs_seconds, init_time_locale, update_widgets};
+use modules::{PanelWidgets, SharedData, build_module, clock_needs_seconds, init_time_locale, update_clock, update_widgets};
 use plume::{
     json::Value,
     panel::{PanelConfig, build_panel_css, load_custom_css, load_dock_hidden, load_panel_palette},
@@ -319,7 +319,7 @@ impl PanelHost {
         let id = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
             if let Some(h) = weak.upgrade() {
                 h.clock_timer.replace(None);
-                h.update_all();
+                h.update_clock_all();
                 h.schedule_clock();
             }
         });
@@ -371,6 +371,13 @@ impl PanelHost {
             glib::ControlFlow::Continue
         });
         self._ipc_source.replace(Some(src));
+    }
+
+    fn update_clock_all(&self) {
+        let bars = self.bars.borrow();
+        for bar in bars.iter() {
+            update_clock(&self.shared, &bar.widgets.borrow());
+        }
     }
 
     fn update_all(&self) {

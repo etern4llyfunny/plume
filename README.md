@@ -1,7 +1,7 @@
 # Plume
 
 Рабочее окружение Wayland для [Ouvert Linux](https://github.com/etern4llyfunny/ouvert-linux).
-Актуальная версия **0.4.0** (`rust/`, тег `v0.4.0-rust`) использует **Wayfire**,
+Актуальная версия **0.4.1** (`rust/`, тег `v0.4.1-rust`) использует **Wayfire**,
 собственную панель **`plume-panel`** на Rust/GTK4, Mako и 28 компонентов на Rust/GTK4
 (плюс C++ плагин декоратора `plume-decor.cpp`). Подробности по Rust-сборке и тестам —
 в [rust/README.md](rust/README.md).

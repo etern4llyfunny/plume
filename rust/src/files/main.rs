@@ -1081,7 +1081,8 @@ impl FileApp {
     }
 
     fn on_path_activate(self: &Rc<Self>, entry: &gtk::Entry) {
-        let text = entry.text();
+        let raw = entry.text();
+        let text = raw.trim();
         let Some(active) = self.active.borrow().clone() else {
             return;
         };
@@ -1095,10 +1096,10 @@ impl FileApp {
             } else {
                 home
             }
-        } else if text.starts_with('/') || glib::Uri::peek_scheme(&text).is_some() {
-            gio::File::for_parse_name(&text)
+        } else if text.starts_with('/') || glib::Uri::peek_scheme(text).is_some() {
+            gio::File::for_parse_name(text)
         } else {
-            active.location.borrow().resolve_relative_path(text.as_str())
+            active.location.borrow().resolve_relative_path(text)
         };
         if file.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
             == gio::FileType::Regular
@@ -2085,16 +2086,49 @@ impl FileApp {
         path_stack.set_transition_type(gtk::StackTransitionType::None);
         path_stack.set_hexpand(true);
         path_stack.add_css_class("pf-path");
+        let crumb_row = gtk::Box::new(Orientation::Horizontal, 2);
+        crumb_row.set_hexpand(true);
         let breadcrumbs = gtk::Box::new(Orientation::Horizontal, 1);
         breadcrumbs.set_hexpand(true);
         breadcrumbs.add_css_class("pf-breadcrumbs");
         let crumb_scroll = gtk::ScrolledWindow::new();
+        crumb_scroll.set_hexpand(true);
         crumb_scroll.set_policy(PolicyType::External, PolicyType::Never);
         crumb_scroll.set_child(Some(&breadcrumbs));
+        crumb_scroll.set_tooltip_text(Some("Нажмите, чтобы ввести путь (Ctrl+L)"));
         crumb_scroll.hadjustment().connect_changed(|adj| {
             adj.set_value(adj.upper());
         });
-        path_stack.add_named(&crumb_scroll, Some("crumbs"));
+        let crumb_click = gtk::GestureClick::new();
+        crumb_click.set_button(1);
+        let scroll_for_pick = crumb_scroll.clone();
+        crumb_click.connect_released(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move |_, _, x, y| {
+                let hit_button = scroll_for_pick
+                    .pick(x, y, gtk::PickFlags::DEFAULT)
+                    .is_some_and(|w| {
+                        w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some()
+                    });
+                if !hit_button {
+                    app.show_path_entry();
+                }
+            }
+        ));
+        crumb_scroll.add_controller(crumb_click);
+        let edit_path_button = gtk::Button::from_icon_name("document-edit-symbolic");
+        edit_path_button.add_css_class("pf-crumb");
+        edit_path_button.set_tooltip_text(Some("Ввести путь (Ctrl+L)"));
+        edit_path_button.update_property(&[gtk::accessible::Property::Label("Ввести путь")]);
+        edit_path_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move |_| app.show_path_entry()
+        ));
+        crumb_row.append(&crumb_scroll);
+        crumb_row.append(&edit_path_button);
+        path_stack.add_named(&crumb_row, Some("crumbs"));
         let path_entry = gtk::Entry::new();
         path_entry.set_width_chars(6);
         path_entry.connect_activate(glib::clone!(
@@ -2102,6 +2136,20 @@ impl FileApp {
             self,
             move |entry| app.on_path_activate(entry)
         ));
+        let path_focus = gtk::EventControllerFocus::new();
+        let stack_for_focus = path_stack.clone();
+        path_focus.connect_leave(move |ctrl| {
+            let ctrl = ctrl.clone();
+            let stack = stack_for_focus.clone();
+            glib::idle_add_local_once(move || {
+                if !ctrl.contains_focus()
+                    && stack.visible_child_name().as_deref() == Some("entry")
+                {
+                    stack.set_visible_child_name("crumbs");
+                }
+            });
+        });
+        path_entry.add_controller(path_focus);
         path_stack.add_named(&path_entry, Some("entry"));
         toolbar.append(&path_stack);
 
