@@ -24,10 +24,10 @@ fn pictures_dir() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("Pictures"));
-    if from_xdg.is_dir() {
+    if from_xdg != home {
         from_xdg
     } else {
-        home
+        home.join("Pictures")
     }
 }
 

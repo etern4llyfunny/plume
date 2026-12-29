@@ -199,12 +199,17 @@ impl Tile {
                 return;
             }
             self.button.set_sensitive(false);
+            let prev_is_light = prev == "light";
             let weak = Rc::downgrade(self);
             if let Ok(proc) = gio::Subprocess::newv(
                 &[std::ffi::OsStr::new("plume-apply-theme")],
                 gio::SubprocessFlags::NONE,
             ) {
                 proc.wait_check_async(gio::Cancellable::NONE, move |res| {
+                    if res.is_err() {
+                        let _ = plume::set_pref(c"theme.ini", c"mode", &prev_c);
+                        let _ = plume::sync_wallpaper_for_mode(prev_is_light);
+                    }
                     if let Some(tile) = weak.upgrade() {
                         tile.error.set_visible(res.is_err());
                         tile.refresh();
@@ -212,6 +217,7 @@ impl Tile {
                 });
             } else {
                 let _ = plume::set_pref(c"theme.ini", c"mode", &prev_c);
+                let _ = plume::sync_wallpaper_for_mode(prev_is_light);
                 self.error.set_visible(true);
                 self.refresh();
             }

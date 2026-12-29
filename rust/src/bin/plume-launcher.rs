@@ -136,7 +136,7 @@ fn copy_shortcut_file_to_desktop(src: &Path) -> Result<PathBuf, String> {
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o755)
+        .mode(0o644)
         .open(&dest)
         .map_err(|e| e.to_string())?;
     out.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -154,6 +154,24 @@ fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
     let dir = glib::user_config_dir().join("plume");
     if fs::create_dir_all(&dir).is_err() {
         return;
+    }
+    let lock_path = dir.join(".desktop-drop.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .ok();
+    if let Some(ref f) = lock_file {
+        loop {
+            match rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
     }
     let path = dir.join("desktop-drop.ini");
     let mut content = fs::read_to_string(&path).unwrap_or_default();

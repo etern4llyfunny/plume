@@ -161,6 +161,133 @@ pub fn format_binding(raw: &str) -> String {
         .join("  или  ")
 }
 
+fn format_mods_and_key(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    super_k: bool,
+) -> Option<String> {
+    let mut mods = Vec::new();
+    if ctrl {
+        mods.push("<ctrl>");
+    }
+    if alt {
+        mods.push("<alt>");
+    }
+    if super_k {
+        mods.push("<super>");
+    }
+    if shift {
+        mods.push("<shift>");
+    }
+    if mods.is_empty() && key != "KEY_SYSRQ" && !key.starts_with("KEY_F") {
+        // Avoid stealing plain typing keys.
+        return None;
+    }
+    mods.push(key);
+    Some(mods.join(" "))
+}
+
+/// Map a Wayland/XKB hardware keycode (evdev + 8) to a Wayfire `KEY_*` name,
+/// independent of the active keyboard layout (e.g. Cyrillic).
+pub fn evdev_keycode_to_wayfire(
+    keycode: u32,
+    key_name: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    super_k: bool,
+) -> Option<String> {
+    if keycode >= 8 {
+        let evdev = keycode - 8;
+        let mapped = match evdev {
+            1 => Some("KEY_ESC"),
+            2 => Some("KEY_1"),
+            3 => Some("KEY_2"),
+            4 => Some("KEY_3"),
+            5 => Some("KEY_4"),
+            6 => Some("KEY_5"),
+            7 => Some("KEY_6"),
+            8 => Some("KEY_7"),
+            9 => Some("KEY_8"),
+            10 => Some("KEY_9"),
+            11 => Some("KEY_0"),
+            12 => Some("KEY_MINUS"),
+            13 => Some("KEY_EQUAL"),
+            14 => Some("KEY_BACKSPACE"),
+            15 => Some("KEY_TAB"),
+            16 => Some("KEY_Q"),
+            17 => Some("KEY_W"),
+            18 => Some("KEY_E"),
+            19 => Some("KEY_R"),
+            20 => Some("KEY_T"),
+            21 => Some("KEY_Y"),
+            22 => Some("KEY_U"),
+            23 => Some("KEY_I"),
+            24 => Some("KEY_O"),
+            25 => Some("KEY_P"),
+            26 => Some("KEY_LEFTBRACE"),
+            27 => Some("KEY_RIGHTBRACE"),
+            28 | 96 => Some("KEY_ENTER"),
+            30 => Some("KEY_A"),
+            31 => Some("KEY_S"),
+            32 => Some("KEY_D"),
+            33 => Some("KEY_F"),
+            34 => Some("KEY_G"),
+            35 => Some("KEY_H"),
+            36 => Some("KEY_J"),
+            37 => Some("KEY_K"),
+            38 => Some("KEY_L"),
+            39 => Some("KEY_SEMICOLON"),
+            40 => Some("KEY_APOSTROPHE"),
+            41 => Some("KEY_GRAVE"),
+            43 => Some("KEY_BACKSLASH"),
+            44 => Some("KEY_Z"),
+            45 => Some("KEY_X"),
+            46 => Some("KEY_C"),
+            47 => Some("KEY_V"),
+            48 => Some("KEY_B"),
+            49 => Some("KEY_N"),
+            50 => Some("KEY_M"),
+            51 => Some("KEY_COMMA"),
+            52 => Some("KEY_DOT"),
+            53 => Some("KEY_SLASH"),
+            57 => Some("KEY_SPACE"),
+            59 => Some("KEY_F1"),
+            60 => Some("KEY_F2"),
+            61 => Some("KEY_F3"),
+            62 => Some("KEY_F4"),
+            63 => Some("KEY_F5"),
+            64 => Some("KEY_F6"),
+            65 => Some("KEY_F7"),
+            66 => Some("KEY_F8"),
+            67 => Some("KEY_F9"),
+            68 => Some("KEY_F10"),
+            87 => Some("KEY_F11"),
+            88 => Some("KEY_F12"),
+            99 => Some("KEY_SYSRQ"),
+            102 => Some("KEY_HOME"),
+            103 => Some("KEY_UP"),
+            104 => Some("KEY_PAGEUP"),
+            105 => Some("KEY_LEFT"),
+            106 => Some("KEY_RIGHT"),
+            107 => Some("KEY_END"),
+            108 => Some("KEY_DOWN"),
+            109 => Some("KEY_PAGEDOWN"),
+            110 => Some("KEY_INSERT"),
+            111 => Some("KEY_DELETE"),
+            // Ignore bare modifiers.
+            29 | 42 | 54 | 56 | 58 | 69 | 97 | 100 | 125 | 126 => return None,
+            _ => None,
+        };
+        if let Some(key) = mapped {
+            return format_mods_and_key(key, ctrl, alt, shift, super_k);
+        }
+    }
+    key_name.and_then(|name| gdk_key_to_wayfire(name, ctrl, alt, shift, super_k))
+}
+
 /// Convert a GTK key event into Wayfire `<mod> KEY_NAME` syntax, ignoring bare modifiers.
 pub fn gdk_key_to_wayfire(key_name: &str, ctrl: bool, alt: bool, shift: bool, super_k: bool) -> Option<String> {
     let key = match key_name {
@@ -207,25 +334,7 @@ pub fn gdk_key_to_wayfire(key_name: &str, ctrl: bool, alt: bool, shift: bool, su
         _ => return None,
     };
 
-    let mut mods = Vec::new();
-    if ctrl {
-        mods.push("<ctrl>");
-    }
-    if alt {
-        mods.push("<alt>");
-    }
-    if super_k {
-        mods.push("<super>");
-    }
-    if shift {
-        mods.push("<shift>");
-    }
-    if mods.is_empty() && key != "KEY_SYSRQ" && !key.starts_with("KEY_F") {
-        // Avoid stealing plain typing keys.
-        return None;
-    }
-    mods.push(&key);
-    Some(mods.join(" "))
+    format_mods_and_key(&key, ctrl, alt, shift, super_k)
 }
 
 #[cfg(test)]

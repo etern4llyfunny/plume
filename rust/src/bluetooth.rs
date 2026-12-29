@@ -465,7 +465,10 @@ pub fn widget(compact: bool) -> gtk::Widget {
     });
     bt.connect_bus();
 
-    // SAFETY: keeps Bluetooth state alive for `root`'s lifetime.
+    // SAFETY: keeps Bluetooth state alive for `root`'s lifetime; steal on destroy to break cycle.
     unsafe { root.set_data("plume-bluetooth", bt) };
+    root.connect_destroy(|w| unsafe {
+        let _ = w.steal_data::<Rc<Bluetooth>>("plume-bluetooth");
+    });
     root.upcast()
 }

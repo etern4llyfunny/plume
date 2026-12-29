@@ -75,7 +75,7 @@ impl Action {
     fn run(
         self,
         window: &gtk::ApplicationWindow,
-        pending: Rc<Cell<bool>>,
+        pending: Rc<Cell<u64>>,
         status_label: &gtk::Label,
     ) {
         let argv: Vec<_> = self.command().iter().map(OsStr::new).collect();
@@ -83,26 +83,30 @@ impl Action {
             Ok(process) => process,
             Err(error) => return self.failed(error, Some(status_label)),
         };
-        pending.set(true);
+        let token = pending.get().wrapping_add(1).max(1);
+        pending.set(token);
         let hold = window.application().unwrap().hold();
         let pending_timeout = pending.clone();
-        let watchdog = if matches!(self, Self::Lock | Self::Suspend) {
-            Some(glib::timeout_add_seconds_local_once(5, move || {
-                pending_timeout.set(false);
-            }))
+        let wait_secs = if matches!(self, Self::Lock | Self::Suspend) {
+            5
         } else {
-            None
+            10
         };
+        let watchdog = glib::timeout_add_seconds_local_once(wait_secs, move || {
+            if pending_timeout.get() == token {
+                pending_timeout.set(0);
+            }
+        });
         let status_weak = status_label.downgrade();
         process.wait_check_async(gio::Cancellable::NONE, move |result| {
-            if let Some(id) = watchdog {
-                id.remove();
+            if pending.get() == token {
+                watchdog.remove();
+                pending.set(0);
             }
             if let Err(error) = result {
                 let lbl = status_weak.upgrade();
                 self.failed(error, lbl.as_ref());
             }
-            pending.set(false);
             drop(hold);
         });
         window.close();
@@ -169,8 +173,8 @@ impl Confirmation {
     }
 }
 
-fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
-    if pending.get() {
+fn activate(app: &gtk::Application, pending: &Rc<Cell<u64>>, daemon: bool) {
+    if pending.get() != 0 {
         return;
     }
     if let Some(window) = app.windows().first() {
@@ -215,7 +219,7 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
             #[strong]
             pending,
             move |button| {
-                if window.is_visible() && !pending.get() && confirmation.confirmed(action, button) {
+                if window.is_visible() && pending.get() == 0 && confirmation.confirmed(action, button) {
                     status_click.set_visible(false);
                     action.run(&window, pending.clone(), &status_click);
                 }
@@ -243,7 +247,7 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<bool>>, daemon: bool) {
 }
 
 fn main() -> glib::ExitCode {
-    let pending = Rc::new(Cell::new(false));
+    let pending = Rc::new(Cell::new(0u64));
     plume::run_popup(APP_ID, "plume-power", move |app, daemon| {
         activate(app, &pending, daemon);
     })

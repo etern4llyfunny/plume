@@ -7,6 +7,7 @@ use super::{
 };
 use gtk::{Align, Orientation, gdk, gio, glib, pango, prelude::*};
 use std::{
+    ffi::OsString,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -85,7 +86,7 @@ fn delete_recursive(file: &gio::File) -> Result<(), String> {
         .map_err(|e| e.message().to_owned())
 }
 
-fn run_archive_command(working_dir: &Path, args: &[String]) -> Result<(), String> {
+fn run_archive_command(working_dir: &Path, args: &[OsString]) -> Result<(), String> {
     let output = Command::new("bsdtar")
         .args(args)
         .current_dir(working_dir)
@@ -128,7 +129,7 @@ fn archive_files(files: &[gio::File], destination: &gio::File, name: Option<&str
         .ok_or_else(|| "Не удалось подобрать имя архива.".to_owned())?;
 
     for file in files {
-        if file.parent().as_ref() != Some(destination) {
+        if file.parent().is_none_or(|p| !p.equal(destination)) {
             return Err("Архив можно создать только из файлов одной локальной папки.".to_owned());
         }
     }
@@ -136,19 +137,21 @@ fn archive_files(files: &[gio::File], destination: &gio::File, name: Option<&str
     let temp_dir = create_temp_subdir(&directory)?;
     let staged_path = temp_dir.join(archive_name);
     let staged = gio::File::for_path(&staged_path);
-    let mut args = vec![
-        "-c".to_owned(),
-        "-a".to_owned(),
-        "-f".to_owned(),
-        staged_path.to_string_lossy().into_owned(),
-        "--".to_owned(),
+    let mut args: Vec<OsString> = vec![
+        OsString::from("-c"),
+        OsString::from("-a"),
+        OsString::from("-f"),
+        staged_path.as_os_str().to_os_string(),
+        OsString::from("--"),
     ];
     for file in files {
         let Some(base) = file.basename() else {
             continue;
         };
         // An unprefixed @name instructs bsdtar to read another archive.
-        args.push(format!("./{}", base.to_string_lossy()));
+        let mut entry = OsString::from("./");
+        entry.push(base.as_os_str());
+        args.push(entry);
     }
     let result = run_archive_command(&directory, &args).and_then(|()| {
         plume::sync_path(&staged_path).map_err(|e| e.message().to_owned())?;
@@ -190,16 +193,17 @@ fn extract_archives(files: &[gio::File], destination: &gio::File) -> Result<(), 
         let Some(folder_path) = folder.path() else {
             return Err("Не удалось подобрать имя папки для распаковки.".to_owned());
         };
-        let args = vec![
-            "-x".to_owned(),
-            "-k".to_owned(),
-            "-f".to_owned(),
-            source_path.to_string_lossy().into_owned(),
-            "-C".to_owned(),
-            folder_path.to_string_lossy().into_owned(),
+        let args: Vec<OsString> = vec![
+            OsString::from("-x"),
+            OsString::from("-k"),
+            OsString::from("--no-same-owner"),
+            OsString::from("-f"),
+            source_path.as_os_str().to_os_string(),
+            OsString::from("-C"),
+            folder_path.as_os_str().to_os_string(),
         ];
         if let Err(err) = run_archive_command(&directory, &args) {
-            let _ = std::fs::remove_dir(&folder_path);
+            let _ = std::fs::remove_dir_all(&folder_path);
             return Err(err);
         }
         let _ = plume::sync_dir(&folder_path);
@@ -298,12 +302,30 @@ fn run_job_worker(
                         "Исходное расположение файла неизвестно.",
                     ));
                 };
-                let orig_file = gio::File::for_path(orig);
+                let orig_path = PathBuf::from(orig);
+                let resolved_orig = if orig_path.is_absolute() {
+                    orig_path
+                } else {
+                    glib::home_dir().join(orig_path)
+                };
+                if let Some(parent_dir) = resolved_orig.parent() {
+                    let _ = std::fs::create_dir_all(parent_dir);
+                }
+                let orig_file = gio::File::for_path(&resolved_orig);
                 if let Some(orig_parent) = orig_file.parent() {
                     record(&orig_parent);
                 }
+                let restore_target = if name_available(&orig_file) {
+                    orig_file
+                } else if let Some(parent) = orig_file.parent()
+                    && let Some(alt) = unique_destination(&parent, &orig_file)
+                {
+                    alt
+                } else {
+                    orig_file
+                };
                 file.move_(
-                    &orig_file,
+                    &restore_target,
                     gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
                     gio::Cancellable::NONE,
                     None,
@@ -327,7 +349,7 @@ fn run_job_worker(
             }
             JobKind::Copy | JobKind::Move => {
                 {
-                    let mut st = progress.lock().unwrap();
+                    let mut st = progress.lock().unwrap_or_else(|e| e.into_inner());
                     st.item = index;
                     st.bytes = 0;
                     st.total = 0;
@@ -352,7 +374,7 @@ fn run_job_worker(
                 })?;
                 let prog = progress.clone();
                 plume::transfer_file(file, &target, kind == JobKind::Move, cancel, |bytes, total| {
-                    let mut st = prog.lock().unwrap();
+                    let mut st = prog.lock().unwrap_or_else(|e| e.into_inner());
                     st.bytes = bytes;
                     st.total = total;
                 })?;
@@ -409,7 +431,7 @@ pub fn start_job(
         let row_clone = row.clone();
         let timer = glib::timeout_add_local(Duration::from_millis(200), move || {
             let (bytes, total, index) = {
-                let st = progress_clone.lock().unwrap();
+                let st = progress_clone.lock().unwrap_or_else(|e| e.into_inner());
                 (st.bytes, st.total, st.item)
             };
             let title = files_clone
@@ -886,22 +908,29 @@ pub fn ask_name(app: &Rc<FileApp>, kind: JobKind) {
     entry.select_region(0, -1);
 }
 
-fn count_dir_size_recursive(dir: &gio::File, depth: u32) -> (u64, u32, u32) {
-    if depth > 16 {
+fn count_dir_size_recursive(
+    dir: &gio::File,
+    depth: u32,
+    cancel: &gio::Cancellable,
+) -> (u64, u32, u32) {
+    if depth > 16 || cancel.is_cancelled() {
         return (0, 0, 0);
     }
     let Ok(en) = dir.enumerate_children(
         "standard::name,standard::type,standard::size",
         gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-        gio::Cancellable::NONE,
+        Some(cancel),
     ) else {
         return (0, 0, 0);
     };
     let (mut total, mut files, mut dirs) = (0u64, 0u32, 0u32);
-    while let Ok(Some(ci)) = en.next_file(gio::Cancellable::NONE) {
+    while let Ok(Some(ci)) = en.next_file(Some(cancel)) {
+        if cancel.is_cancelled() {
+            break;
+        }
         if ci.file_type() == gio::FileType::Directory {
             dirs += 1;
-            let (st, sf, sd) = count_dir_size_recursive(&dir.child(ci.name()), depth + 1);
+            let (st, sf, sd) = count_dir_size_recursive(&dir.child(ci.name()), depth + 1, cancel);
             total = total.saturating_add(st);
             files += sf;
             dirs += sd;
@@ -913,7 +942,7 @@ fn count_dir_size_recursive(dir: &gio::File, depth: u32) -> (u64, u32, u32) {
     (total, files, dirs)
 }
 
-fn make_prop_row(key: &str, value: &str) -> gtk::Box {
+fn make_prop_row_with_label(key: &str, value: &str) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(Orientation::Horizontal, 8);
     let k = plume::label(key, "");
     k.set_size_request(110, -1);
@@ -925,7 +954,11 @@ fn make_prop_row(key: &str, value: &str) -> gtk::Box {
     v.set_hexpand(true);
     row.append(&k);
     row.append(&v);
-    row
+    (row, v)
+}
+
+fn make_prop_row(key: &str, value: &str) -> gtk::Box {
+    make_prop_row_with_label(key, value).0
 }
 
 pub fn show_properties(app: &Rc<FileApp>) {
@@ -974,9 +1007,12 @@ pub fn show_properties(app: &Rc<FileApp>) {
     let path = file.parse_name();
     let local_path = file.path();
     let is_dir = info.file_type() == gio::FileType::Directory;
-    let size_str = if is_dir {
-        let (total, fc, dc) = count_dir_size_recursive(file, 0);
-        format!("{} ({fc} файлов, {dc} папок)", glib::format_size(total))
+    let is_symlink = file.query_file_type(
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        gio::Cancellable::NONE,
+    ) == gio::FileType::SymbolicLink;
+    let initial_size_str = if is_dir {
+        "Вычисление…".to_owned()
     } else {
         glib::format_size(info.size().max(0) as u64).to_string()
     };
@@ -1014,8 +1050,36 @@ pub fn show_properties(app: &Rc<FileApp>) {
     head.append(&name_lbl);
     content.append(&head);
     content.append(&make_prop_row("Тип:", &type_desc));
-    content.append(&make_prop_row("Размер:", &size_str));
+    let (size_row, size_lbl) = make_prop_row_with_label("Размер:", &initial_size_str);
+    content.append(&size_row);
     content.append(&make_prop_row("Изменён:", &modified));
+
+    if is_dir {
+        let cancel = gio::Cancellable::new();
+        let cancel_close = cancel.clone();
+        win.connect_destroy(move |_| cancel_close.cancel());
+        let uri = file.uri().to_string();
+        let size_weak = size_lbl.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let cancel_bg = cancel.clone();
+            let res = gio::spawn_blocking(move || {
+                let f = gio::File::for_uri(&uri);
+                count_dir_size_recursive(&f, 0, &cancel_bg)
+            })
+            .await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Ok((total, fc, dc)) = res
+                && let Some(lbl) = size_weak.upgrade()
+            {
+                lbl.set_text(&format!(
+                    "{} ({fc} файлов, {dc} папок)",
+                    glib::format_size(total)
+                ));
+            }
+        });
+    }
 
     let perm_row = gtk::Box::new(Orientation::Horizontal, 8);
     let pk = plume::label("Права:", "");
@@ -1028,22 +1092,43 @@ pub fn show_properties(app: &Rc<FileApp>) {
     content.append(&make_prop_row("Путь:", &path));
 
     if !is_dir
+        && !is_symlink
         && let Some(local_path) = local_path
     {
         let exec_cb = gtk::CheckButton::with_label("Разрешить запуск как программы");
         exec_cb.set_active(umode & 0o111 != 0);
+        let reverting = std::rc::Rc::new(std::cell::Cell::new(false));
+        let app_weak = Rc::downgrade(app);
         exec_cb.connect_toggled(move |cb| {
-            let Ok(meta) = std::fs::metadata(&local_path) else {
+            if reverting.get() {
+                return;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&local_path) else {
                 return;
             };
+            if meta.file_type().is_symlink() {
+                return;
+            }
             let mut mode = meta.permissions().mode() & 0o7777;
-            if cb.is_active() {
+            let want_exec = cb.is_active();
+            if want_exec {
                 mode |= 0o111;
             } else {
                 mode &= !0o111;
             }
-            let _ = std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(mode));
-            pv.set_text(&format!("{} ({:04o})", format_unix_mode(mode), mode & 0o777));
+            match std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(mode)) {
+                Ok(()) => {
+                    pv.set_text(&format!("{} ({:04o})", format_unix_mode(mode), mode & 0o777));
+                }
+                Err(err) => {
+                    reverting.set(true);
+                    cb.set_active(!want_exec);
+                    reverting.set(false);
+                    if let Some(a) = app_weak.upgrade() {
+                        a.show_message(&format!("Не удалось изменить права: {err}"));
+                    }
+                }
+            }
         });
         content.append(&exec_cb);
     }

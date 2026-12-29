@@ -1042,7 +1042,10 @@ pub fn widget(wireless: bool, compact: bool) -> gtk::Widget {
     }
 
     net.do_refresh();
-    // SAFETY: keeps Network alive for `root`'s lifetime.
+    // SAFETY: keeps Network alive for `root`'s lifetime; steal on destroy to break cycle.
     unsafe { root.set_data("plume-network", net) };
+    root.connect_destroy(|w| unsafe {
+        let _ = w.steal_data::<Rc<Network>>("plume-network");
+    });
     root.upcast()
 }

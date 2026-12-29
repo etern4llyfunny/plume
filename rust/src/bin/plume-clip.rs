@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-use gtk::{Orientation, PolicyType, gio, glib, pango, prelude::*};
+use gtk::{Orientation, PolicyType, gdk, gio, glib, pango, prelude::*};
 use plume::history::{self, ClipItem};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     env,
     ffi::OsStr,
     rc::Rc,
@@ -46,6 +47,7 @@ struct ClipState {
     first: RefCell<Option<gtk::Button>>,
     confirm: Cell<bool>,
     items: RefCell<Vec<ClipItem>>,
+    thumbs: RefCell<HashMap<String, Option<gdk::Texture>>>,
 }
 
 impl ClipState {
@@ -137,7 +139,14 @@ impl ClipState {
             button.set_hexpand(true);
             let row = gtk::Box::new(Orientation::Horizontal, 12);
             if item.is_image {
-                let image = match plume::thumbnail_texture(&item.data, 64) {
+                let cached = {
+                    let mut cache = self.thumbs.borrow_mut();
+                    cache
+                        .entry(item.data.clone())
+                        .or_insert_with(|| plume::thumbnail_texture(&item.data, 64))
+                        .clone()
+                };
+                let image = match cached {
                     Some(texture) => gtk::Image::from_paintable(Some(&texture)),
                     None => gtk::Image::from_icon_name("image-x-generic-symbolic"),
                 };
@@ -288,6 +297,7 @@ fn activate(app: &gtk::Application) {
         first: RefCell::default(),
         confirm: Cell::new(false),
         items: RefCell::new(items),
+        thumbs: RefCell::new(HashMap::new()),
     });
 
     state.clear.connect_clicked(glib::clone!(

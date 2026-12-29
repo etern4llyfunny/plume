@@ -438,11 +438,8 @@ pub fn notification_list() -> gtk::Widget {
     // SAFETY: private key on `view` drops `Rc<Center>` when `view` is finalized;
     // release early on destroy so `view` can finish finalizing.
     unsafe { view.set_data("plume-center", center) };
-    let view_destroy = view.clone();
-    view.connect_destroy(move |_| {
-        unsafe {
-            let _ = view_destroy.steal_data::<Rc<Center>>("plume-center");
-        }
+    view.connect_destroy(|w| unsafe {
+        let _ = w.steal_data::<Rc<Center>>("plume-center");
     });
     view.upcast()
 }

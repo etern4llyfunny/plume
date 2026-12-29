@@ -565,13 +565,15 @@ class PlumeDecorationNode : public wf::scene::node_t,
     }
 
     void handle_pointer_leave() override {
-        if (hovered_btn != BTN_NONE) {
-            hovered_btn = BTN_NONE;
+        bool need_repaint = (hovered_btn != BTN_NONE || pressed_btn != BTN_NONE);
+        hovered_btn = BTN_NONE;
+        pressed_btn = BTN_NONE;
+        pointer_down = false;
+        action_Dispatched = false;
+        if (need_repaint) {
             invalidate_titlebar();
         }
-        if (!pointer_down) {
-            wf::get_core().set_cursor("default");
-        }
+        wf::get_core().set_cursor("default");
     }
 
     void handle_pointer_motion(wf::pointf_t position, uint32_t) override {
@@ -710,13 +712,37 @@ class PlumeDecorationNode : public wf::scene::node_t,
         }
     }
 
+    static std::string sanitize_title(std::string title) {
+        title.erase(std::remove(title.begin(), title.end(), '\0'), title.end());
+        constexpr size_t MAX_TITLE_BYTES = 512;
+        if (title.size() > MAX_TITLE_BYTES) {
+            size_t cut = MAX_TITLE_BYTES;
+            while (cut > 0 && (static_cast<unsigned char>(title[cut]) & 0xC0) == 0x80) {
+                --cut;
+            }
+            title.resize(cut);
+        }
+        return title;
+    }
+
     void render_titlebar_texture(float scale) {
-        scale = std::max(1.0f, scale);
-        int tex_w = std::max(1, (int)std::round(outer_size.width * scale));
-        int tex_h = std::max(1, (int)std::round(margins.top * scale));
+        scale = std::clamp(scale, 1.0f, 4.0f);
+        int tex_w = std::clamp((int)std::round(outer_size.width * scale), 1, 8192);
+        int tex_h = std::clamp((int)std::round(margins.top * scale), 1, 512);
 
         cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tex_w, tex_h);
+        if (!surface || cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+            if (surface) cairo_surface_destroy(surface);
+            tex_dirty = false;
+            return;
+        }
         cairo_t *cr = cairo_create(surface);
+        if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+            if (cr) cairo_destroy(cr);
+            cairo_surface_destroy(surface);
+            tex_dirty = false;
+            return;
+        }
         cairo_scale(cr, scale, scale);
 
         auto view = weak_view.lock();
@@ -756,7 +782,7 @@ class PlumeDecorationNode : public wf::scene::node_t,
         const double title_x = b + 12.0;
         const double title_max_w = std::max(0.0, buttons_left - title_x);
 
-        std::string title = view ? view->get_title() : "";
+        std::string title = view ? sanitize_title(view->get_title()) : "";
         if (!title.empty() && title_max_w > 16.0) {
             PangoLayout *layout = pango_cairo_create_layout(cr);
             std::string font_str = (std::string)opts->font;
@@ -980,7 +1006,9 @@ class PlumeWindowEffectNode : public wf::scene::transformer_base_node_t {
     }
 
     WindowShapeKind effective_shape(wayfire_toplevel_view view) const {
-        if (view->pending_fullscreen()) return SHAPE_SHARP;
+        if (view->pending_fullscreen() || view->pending_tiled_edges() == wf::TILED_EDGES_ALL) {
+            return SHAPE_SHARP;
+        }
         WindowShapeKind mode = parse_window_shape(opts->window_shape);
         if (mode == SHAPE_CUSTOM) {
             if (!is_settings_or_dialog(view) && fx->has_valid_mask()) {
@@ -988,8 +1016,7 @@ class PlumeWindowEffectNode : public wf::scene::transformer_base_node_t {
             }
             mode = SHAPE_ROUNDED;
         }
-        if (mode == SHAPE_ROUNDED &&
-            (view->pending_tiled_edges() == wf::TILED_EDGES_ALL || (int)opts->corner_radius <= 0)) {
+        if (mode == SHAPE_ROUNDED && (int)opts->corner_radius <= 0) {
             return SHAPE_SHARP;
         }
         return mode;
@@ -1356,10 +1383,15 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         if (view->pending_fullscreen()) return false;
         if (std::clamp((int)opts.active_opacity, 20, 100) < 100) return true;
         if (std::clamp((int)opts.inactive_opacity, 20, 100) < 100) return true;
+        if (view->pending_tiled_edges() == wf::TILED_EDGES_ALL) return false;
         WindowShapeKind mode = parse_window_shape(opts.window_shape);
-        if (mode == SHAPE_CUSTOM && fx.has_valid_mask()) return true;
-        if (mode == SHAPE_ROUNDED && (int)opts.corner_radius > 0 &&
-            view->pending_tiled_edges() != wf::TILED_EDGES_ALL) {
+        if (mode == SHAPE_CUSTOM) {
+            if (!is_settings_or_dialog(view) && fx.has_valid_mask()) {
+                return true;
+            }
+            mode = SHAPE_ROUNDED;
+        }
+        if (mode == SHAPE_ROUNDED && (int)opts.corner_radius > 0) {
             return true;
         }
         return false;

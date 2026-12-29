@@ -11,7 +11,7 @@ use super::{
     },
 };
 use gtk::{Align, Orientation, PolicyType, gio, glib, pango, prelude::*};
-use std::{fs, rc::Rc};
+use std::{cell::RefCell, fs, rc::Rc};
 
 pub fn refresh_workspaces(app: &Rc<SettingsApp>) {
     if app.workspace_pending.get() {
@@ -227,7 +227,7 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         let ref_k = refresh_shortcuts.clone();
         let app_k = apply_shortcuts.clone();
         let st_k = sc_status.clone();
-        key_ctl.connect_key_pressed(move |_, keyval, _, mods| {
+        key_ctl.connect_key_pressed(move |_, keyval, keycode, mods| {
             if *cap_k.borrow() != Some(def.id) {
                 return glib::Propagation::Proceed;
             }
@@ -237,17 +237,20 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                 st_k.set_text("Выбор сочетания отменён");
                 return glib::Propagation::Stop;
             }
-            let Some(name) = keyval.name() else {
-                return glib::Propagation::Stop;
-            };
+            let name = keyval.name();
             let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gtk::gdk::ModifierType::ALT_MASK);
             let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             let super_k = mods.contains(gtk::gdk::ModifierType::SUPER_MASK)
                 || mods.contains(gtk::gdk::ModifierType::META_MASK);
-            if let Some(binding) =
-                plume::keybindings::gdk_key_to_wayfire(name.as_str(), ctrl, alt, shift, super_k)
-            {
+            if let Some(binding) = plume::keybindings::evdev_keycode_to_wayfire(
+                keycode,
+                name.as_deref(),
+                ctrl,
+                alt,
+                shift,
+                super_k,
+            ) {
                 {
                     let mut map = ov_k.borrow_mut();
                     if binding == def.default_binding {
@@ -489,13 +492,37 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         })
     };
 
-    let s1 = save_notif.clone();
+    let notif_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let schedule_notif = {
+        let save_notif = save_notif.clone();
+        let notif_timer = notif_timer.clone();
+        Rc::new(move || {
+            if let Some(id) = notif_timer.borrow_mut().take() {
+                id.remove();
+            }
+            let timer_cb = notif_timer.clone();
+            let save_cb = save_notif.clone();
+            let id = glib::timeout_add_local_once(std::time::Duration::from_millis(160), move || {
+                timer_cb.borrow_mut().take();
+                save_cb();
+            });
+            notif_timer.replace(Some(id));
+        })
+    };
+    let timer_destroy = notif_timer.clone();
+    style_card.connect_destroy(move |_| {
+        if let Some(id) = timer_destroy.borrow_mut().take() {
+            id.remove();
+        }
+    });
+
+    let s1 = save_notif;
     anchor_dd.connect_selected_notify(move |_| s1());
-    let s2 = save_notif.clone();
+    let s2 = schedule_notif.clone();
     opacity_sc.connect_value_changed(move |_| s2());
-    let s3 = save_notif.clone();
+    let s3 = schedule_notif.clone();
     radius_sc.connect_value_changed(move |_| s3());
-    let s4 = save_notif;
+    let s4 = schedule_notif;
     timeout_sc.connect_value_changed(move |_| s4());
 
     setting_row(&style_card, "Позиция на экране", &anchor_dd);
@@ -1163,46 +1190,64 @@ fn save_and_apply_wellbeing(app: &Rc<SettingsApp>, interval_changed: bool) {
         return;
     }
     write_break_timer(interval);
-    let app_weak = Rc::downgrade(app);
-    glib::spawn_future_local(async move {
-        let ok = gio::spawn_blocking(move || {
-            let reload = run_command_success(&["systemctl", "--user", "daemon-reload"]);
-            if enabled {
-                reload
-                    && run_command_success(&[
-                        "systemctl",
-                        "--user",
-                        "enable",
-                        "--now",
-                        "plume-break-reminder.timer",
-                    ])
-                    && run_command_success(&[
-                        "systemctl",
-                        "--user",
-                        "restart",
-                        "plume-break-reminder.timer",
-                    ])
-            } else {
-                reload
-                    && run_command_success(&[
-                        "systemctl",
-                        "--user",
-                        "disable",
-                        "--now",
-                        "plume-break-reminder.timer",
-                    ])
-            }
-        })
-        .await
-        .unwrap_or(false);
-        if let Some(app) = app_weak.upgrade() {
-            if ok {
-                refresh_wellbeing_status(&app);
-            } else if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
-                lbl.set_text("Не удалось обновить таймер напоминаний");
-            }
+    thread_local! {
+        static WELLBEING_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static WELLBEING_PENDING: RefCell<Option<(std::rc::Weak<SettingsApp>, bool)>> =
+            const { RefCell::new(None) };
+    }
+    fn run_wellbeing_systemctl(app_weak: std::rc::Weak<SettingsApp>, enabled: bool) {
+        if WELLBEING_BUSY.with(std::cell::Cell::get) {
+            WELLBEING_PENDING.with(|p| p.replace(Some((app_weak, enabled))));
+            return;
         }
-    });
+        WELLBEING_BUSY.with(|b| b.set(true));
+        glib::spawn_future_local(async move {
+            let ok = gio::spawn_blocking(move || {
+                let reload = run_command_success(&["systemctl", "--user", "daemon-reload"]);
+                if enabled {
+                    reload
+                        && run_command_success(&[
+                            "systemctl",
+                            "--user",
+                            "enable",
+                            "--now",
+                            "plume-break-reminder.timer",
+                        ])
+                        && run_command_success(&[
+                            "systemctl",
+                            "--user",
+                            "restart",
+                            "plume-break-reminder.timer",
+                        ])
+                } else {
+                    reload
+                        && run_command_success(&[
+                            "systemctl",
+                            "--user",
+                            "disable",
+                            "--now",
+                            "plume-break-reminder.timer",
+                        ])
+                }
+            })
+            .await
+            .unwrap_or(false);
+            WELLBEING_BUSY.with(|b| b.set(false));
+            if let Some((next_app, next_enabled)) = WELLBEING_PENDING.with(|p| p.borrow_mut().take())
+            {
+                run_wellbeing_systemctl(next_app, next_enabled);
+                return;
+            }
+            if let Some(app) = app_weak.upgrade() {
+                if ok {
+                    refresh_wellbeing_status(&app);
+                } else if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
+                    lbl.set_text("Не удалось обновить таймер напоминаний");
+                }
+            }
+        });
+    }
+    run_wellbeing_systemctl(Rc::downgrade(app), enabled);
 }
 
 pub fn build_wellbeing_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {

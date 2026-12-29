@@ -903,9 +903,9 @@ pub fn open_panel_editor(
     tab3.append(&css_card);
     stack.add_named(&tab3_scroll, Some("tab-3"));
 
-    // Wire refresh closure for presets & reset.
+    // Wire refresh closure for presets & reset (weak ref avoids EditorState self-cycle).
     let refresh_fn: Rc<dyn Fn()> = Rc::new(glib::clone!(
-        #[strong]
+        #[weak]
         state,
         #[weak]
         dd_style,
@@ -1319,5 +1319,12 @@ pub fn open_panel_editor(
     footer.append(&btn_save);
     root.append(&footer);
 
+    dialog.connect_destroy(glib::clone!(
+        #[weak]
+        state,
+        move |_| {
+            state.refresh_controls.borrow_mut().take();
+        }
+    ));
     dialog.present();
 }

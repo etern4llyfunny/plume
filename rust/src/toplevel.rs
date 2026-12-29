@@ -454,14 +454,16 @@ impl Tracker {
                 ) != 0;
                 if is_wl {
                     let wl_seat = gdk_wayland_seat_get_wl_seat(seat.as_ptr());
-                    wl_proxy_marshal_flags(
-                        handle,
-                        ZWLR_HANDLE_ACTIVATE,
-                        ptr::null(),
-                        wl_proxy_get_version(handle),
-                        0,
-                        wl_seat,
-                    );
+                    if !wl_seat.is_null() {
+                        wl_proxy_marshal_flags(
+                            handle,
+                            ZWLR_HANDLE_ACTIVATE,
+                            ptr::null(),
+                            wl_proxy_get_version(handle),
+                            0,
+                            wl_seat,
+                        );
+                    }
                 }
             }
         });

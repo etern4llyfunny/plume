@@ -3,9 +3,10 @@
 use plume::runtime::{config_dir, preferences, root_dir};
 use std::{
     fs::{self, File},
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    time::{Duration, Instant},
 };
 
 fn main() -> ExitCode {
@@ -170,12 +171,19 @@ fn main() -> ExitCode {
         && PathBuf::from(&wall).is_file()
         && File::open(&wall).is_ok()
     {
+        let started = Instant::now();
         let status = Command::new("swaylock")
             .args(&base_args)
             .args(["-i", &wall, "-s", "fill"])
             .status();
-        if status.is_ok_and(|s| s.success()) {
-            return ExitCode::SUCCESS;
+        match status {
+            Ok(s) if s.success() => return ExitCode::SUCCESS,
+            // Only retry without `-i` when swaylock failed immediately (e.g. unreadable
+            // image format); never re-lock if it ran and was terminated later.
+            Ok(s) if s.signal().is_some() || started.elapsed() >= Duration::from_millis(1500) => {
+                return ExitCode::from(s.code().unwrap_or(1) as u8);
+            }
+            _ => {}
         }
     }
 

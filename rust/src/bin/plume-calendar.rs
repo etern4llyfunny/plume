@@ -101,11 +101,24 @@ fn activate(app: &gtk::Application) {
     let notices = plume::notification_list();
     let controls = notification_controls(&window);
 
-    let width = WidgetExt::display(&window)
-        .monitors()
-        .item(0)
-        .and_downcast::<gdk::Monitor>()
-        .map_or(0, |monitor| monitor.geometry().width());
+    let focused_width = plume::runtime::call("window-rules/get-focused-output", None)
+        .ok()
+        .and_then(|reply| {
+            reply
+                .get("info")
+                .and_then(|i| i.get("geometry"))
+                .and_then(|g| g.get("width"))
+                .and_then(plume::json::Value::as_f64)
+                .map(|w| w.round() as i32)
+        })
+        .filter(|&w| w > 0);
+    let width = focused_width.unwrap_or_else(|| {
+        WidgetExt::display(&window)
+            .monitors()
+            .item(0)
+            .and_downcast::<gdk::Monitor>()
+            .map_or(0, |monitor| monitor.geometry().width())
+    });
     if width < TWO_COLUMN_WIDTH {
         let stack = gtk::Stack::new();
         stack.add_titled(&date, Some("date"), "Календарь");

@@ -222,7 +222,7 @@ impl Sampler {
             .and_then(|text| Usage::memory(&text));
         let disk = rustix::fs::statvfs("/")
             .ok()
-            .and_then(|info| Usage::new(info.f_blocks, info.f_bfree, info.f_frsize));
+            .and_then(|info| Usage::new(info.f_blocks, info.f_bavail, info.f_frsize));
         let processes = fs::read_dir("/proc").ok().map(|entries| {
             let mut rows: Vec<_> = entries
                 .flatten()

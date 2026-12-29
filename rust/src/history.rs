@@ -329,6 +329,7 @@ pub fn store(image: bool) -> bool {
     if created && ui::atomic_write_0600(Path::new(&incoming.data), &data).is_err() {
         return false;
     }
+    let created_item = created.then(|| incoming.clone());
 
     let insert_pos = if incoming.pinned {
         0
@@ -340,15 +341,17 @@ pub fn store(image: bool) -> bool {
         let victim = items
             .iter()
             .rposition(|it| !it.pinned)
-            .unwrap_or(MAX_CLIPS);
+            .unwrap_or(items.len() - 1);
         Some(items.remove(victim))
     } else {
         None
     };
 
     let saved = save(&dir, &items);
-    if !saved && created {
-        remove_image(&dir, &items[insert_pos]);
+    if !saved
+        && let Some(ref item) = created_item
+    {
+        remove_image(&dir, item);
     }
     if let Some(evicted) = evicted
         && saved

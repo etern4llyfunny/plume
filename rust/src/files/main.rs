@@ -693,7 +693,39 @@ impl FileApp {
     }
 
     fn open_file(self: &Rc<Self>, tab: &Rc<FileTab>, file: &gio::File, in_new_tab: bool) {
-        let ftype = file.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE);
+        if file.is_native() {
+            let ftype =
+                file.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE);
+            self.open_file_typed(tab, file, ftype, in_new_tab);
+            return;
+        }
+        let app_weak = Rc::downgrade(self);
+        let tab_weak = Rc::downgrade(tab);
+        let file_clone = file.clone();
+        file.query_info_async(
+            "standard::type",
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+            gio::Cancellable::NONE,
+            move |res| {
+                let (Some(app), Some(tab)) = (app_weak.upgrade(), tab_weak.upgrade()) else {
+                    return;
+                };
+                let ftype = res
+                    .map(|info| info.file_type())
+                    .unwrap_or(gio::FileType::Unknown);
+                app.open_file_typed(&tab, &file_clone, ftype, in_new_tab);
+            },
+        );
+    }
+
+    fn open_file_typed(
+        self: &Rc<Self>,
+        tab: &Rc<FileTab>,
+        file: &gio::File,
+        ftype: gio::FileType,
+        in_new_tab: bool,
+    ) {
         if matches!(ftype, gio::FileType::Directory | gio::FileType::Mountable) {
             if in_new_tab {
                 self.create_tab(file);
@@ -1101,12 +1133,34 @@ impl FileApp {
         } else {
             active.location.borrow().resolve_relative_path(text)
         };
-        if file.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
-            == gio::FileType::Regular
-        {
-            self.open_file(&active, &file, false);
+        if file.is_native() {
+            if file.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+                == gio::FileType::Regular
+            {
+                self.open_file(&active, &file, false);
+            } else {
+                self.navigate(&active, &file, true);
+            }
         } else {
-            self.navigate(&active, &file, true);
+            let app_weak = Rc::downgrade(self);
+            let tab_weak = Rc::downgrade(&active);
+            let file_clone = file.clone();
+            file.query_info_async(
+                "standard::type",
+                gio::FileQueryInfoFlags::NONE,
+                glib::Priority::DEFAULT,
+                gio::Cancellable::NONE,
+                move |res| {
+                    let (Some(app), Some(tab)) = (app_weak.upgrade(), tab_weak.upgrade()) else {
+                        return;
+                    };
+                    if res.is_ok_and(|info| info.file_type() == gio::FileType::Regular) {
+                        app.open_file_typed(&tab, &file_clone, gio::FileType::Regular, false);
+                    } else {
+                        app.navigate(&tab, &file_clone, true);
+                    }
+                },
+            );
         }
         if let Some(stack) = self.path_stack.borrow().as_ref() {
             stack.set_visible_child_name("crumbs");
@@ -1524,7 +1578,7 @@ impl FileApp {
             updated.push_str(&uri);
             updated.push('\n');
         }
-        if let Err(err) = std::fs::write(&path, updated) {
+        if let Err(err) = plume::runtime::write_changed(&path, &updated) {
             self.show_message(&err.to_string());
         } else {
             self.build_sidebar();

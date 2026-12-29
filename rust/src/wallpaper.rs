@@ -265,9 +265,51 @@ pub fn poster_key_path() -> PathBuf {
         .join("wallpaper-poster.key")
 }
 
+fn poster_cache_key(src: &Path, cfg: &WallpaperConfig) -> String {
+    let (size, mtime) = fs::metadata(src)
+        .ok()
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            (m.len(), secs)
+        })
+        .unwrap_or((0, 0));
+    format!(
+        "{}|{size}|{mtime}|{:.2}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        src.display(),
+        cfg.start_offset_secs,
+        cfg.rotation,
+        cfg.flip_h as u8,
+        cfg.flip_v as u8,
+        cfg.brightness,
+        cfg.contrast,
+        cfg.saturation,
+        cfg.gamma,
+        cfg.hue,
+        cfg.grayscale as u8,
+        cfg.sepia as u8,
+        cfg.invert as u8,
+        cfg.blur,
+        cfg.vignette,
+    )
+}
+
+fn ffmpeg_input_arg(src: &Path) -> std::ffi::OsString {
+    if src.to_string_lossy().contains(':') {
+        let mut prefixed = std::ffi::OsString::from("file:");
+        prefixed.push(src.as_os_str());
+        prefixed
+    } else {
+        src.as_os_str().to_os_string()
+    }
+}
+
 pub fn poster_for_source(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
     let dest = poster_path();
-    let expected = format!("{}:{:.2}", src.display(), cfg.start_offset_secs);
+    let expected = poster_cache_key(src, cfg);
     if dest.is_file()
         && fs::read_to_string(poster_key_path()).ok().as_deref() == Some(expected.as_str())
     {
@@ -717,35 +759,19 @@ fn parse_ratio(raw: &str) -> f64 {
 }
 
 pub fn probe_media(path: &Path) -> Option<MediaInfo> {
-    let mut child = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait().ok()? {
-            Some(_) => break,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let out = child.wait_with_output().ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+    ])
+    .arg(ffmpeg_input_arg(path));
+    let out = crate::runtime::run_command_timeout(&mut cmd, Duration::from_secs(3), false).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -806,13 +832,18 @@ pub fn extract_poster(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
     if let Some(parent) = dest.parent() {
         let _ = crate::runtime::ensure_dir_0700(parent);
     }
-    let tmp = dest.with_extension("png.tmp");
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".wallpaper-poster-{}-{}.png",
+        std::process::id(),
+        glib::uuid_string_random()
+    ));
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-v", "error"]);
     if cfg.start_offset_secs > 0.05 {
         cmd.args(["-ss", &format!("{:.2}", cfg.start_offset_secs)]);
     }
-    cmd.arg("-i").arg(src);
+    cmd.arg("-i").arg(ffmpeg_input_arg(src));
     cmd.args(["-frames:v", "1"]);
     let vf = format!(
         "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease{}",
@@ -877,9 +908,26 @@ pub fn extract_poster(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let ok = cmd.status().is_ok_and(|s| s.success());
+    let ok = match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st.success(),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break false,
+                }
+            }
+        }
+        Err(_) => false,
+    };
     if ok && fs::rename(&tmp, &dest).is_ok() {
-        let key = format!("{}:{:.2}", src.display(), cfg.start_offset_secs);
+        let key = poster_cache_key(src, cfg);
         let _ = write_changed(&poster_key_path(), &key);
         Some(dest)
     } else {

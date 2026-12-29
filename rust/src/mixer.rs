@@ -404,7 +404,10 @@ pub fn widget(view: MixerView) -> gtk::Widget {
         }
     });
 
-    // SAFETY: keeps Mixer (and its Sound connection) alive for `root`'s lifetime.
+    // SAFETY: keeps Mixer (and its Sound connection) alive for `root`'s lifetime; steal on destroy to break cycle.
     unsafe { root.set_data("plume-mixer", mixer) };
+    root.connect_destroy(|w| unsafe {
+        let _ = w.steal_data::<Rc<Mixer>>("plume-mixer");
+    });
     root.upcast()
 }

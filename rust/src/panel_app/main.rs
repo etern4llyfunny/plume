@@ -27,42 +27,74 @@ use std::{
 #[allow(unsafe_code)]
 mod signals {
     use std::{
-        ffi::c_int,
-        sync::atomic::{AtomicBool, Ordering},
+        cell::RefCell,
+        ffi::{c_int, c_uint, c_void},
     };
 
     const SIGUSR1: c_int = 10;
     const SIGUSR2: c_int = 12;
 
-    static REFRESH_FLAG: AtomicBool = AtomicBool::new(false);
-    static RELOAD_FLAG: AtomicBool = AtomicBool::new(false);
+    type Callback = Box<dyn Fn()>;
+
+    thread_local! {
+        static ON_REFRESH: RefCell<Option<Callback>> = const { RefCell::new(None) };
+        static ON_RELOAD: RefCell<Option<Callback>> = const { RefCell::new(None) };
+    }
 
     unsafe extern "C" {
-        fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn g_unix_signal_add(
+            signum: c_int,
+            handler: unsafe extern "C" fn(*mut c_void) -> c_int,
+            user_data: *mut c_void,
+        ) -> c_uint;
+        fn g_source_remove(tag: c_uint) -> c_int;
     }
 
-    extern "C" fn on_usr1(_: c_int) {
-        REFRESH_FLAG.store(true, Ordering::Relaxed);
+    unsafe extern "C" fn on_usr1(_: *mut c_void) -> c_int {
+        ON_REFRESH.with(|cb| {
+            if let Some(f) = cb.borrow().as_ref() {
+                f();
+            }
+        });
+        1 // G_SOURCE_CONTINUE
     }
 
-    extern "C" fn on_usr2(_: c_int) {
-        RELOAD_FLAG.store(true, Ordering::Relaxed);
+    unsafe extern "C" fn on_usr2(_: *mut c_void) -> c_int {
+        ON_RELOAD.with(|cb| {
+            if let Some(f) = cb.borrow().as_ref() {
+                f();
+            }
+        });
+        1 // G_SOURCE_CONTINUE
     }
 
-    pub fn install() {
-        // SAFETY: async-signal-safe atomic store handlers registered at startup.
-        unsafe {
-            signal(SIGUSR1, on_usr1);
-            signal(SIGUSR2, on_usr2);
+    pub struct Guard {
+        usr1: c_uint,
+        usr2: c_uint,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.usr1 != 0 {
+                    g_source_remove(self.usr1);
+                }
+                if self.usr2 != 0 {
+                    g_source_remove(self.usr2);
+                }
+            }
+            ON_REFRESH.with(|cb| cb.borrow_mut().take());
+            ON_RELOAD.with(|cb| cb.borrow_mut().take());
         }
     }
 
-    pub fn take_refresh() -> bool {
-        REFRESH_FLAG.swap(false, Ordering::Relaxed)
-    }
-
-    pub fn take_reload() -> bool {
-        RELOAD_FLAG.swap(false, Ordering::Relaxed)
+    pub fn install(on_refresh: impl Fn() + 'static, on_reload: impl Fn() + 'static) -> Guard {
+        ON_REFRESH.with(|cb| *cb.borrow_mut() = Some(Box::new(on_refresh)));
+        ON_RELOAD.with(|cb| *cb.borrow_mut() = Some(Box::new(on_reload)));
+        // SAFETY: g_unix_signal_add dispatches callbacks on the GLib main thread.
+        let usr1 = unsafe { g_unix_signal_add(SIGUSR1, on_usr1, std::ptr::null_mut()) };
+        let usr2 = unsafe { g_unix_signal_add(SIGUSR2, on_usr2, std::ptr::null_mut()) };
+        Guard { usr1, usr2 }
     }
 }
 
@@ -80,7 +112,7 @@ struct PanelHost {
     bars: RefCell<Vec<BarWindow>>,
     clock_timer: RefCell<Option<glib::SourceId>>,
     _dock_monitor: RefCell<Option<gio::FileMonitor>>,
-    _ipc_source: RefCell<Option<glib::SourceId>>,
+    _signals: RefCell<Option<signals::Guard>>,
     ipc_dirty: Arc<AtomicBool>,
     stop_ipc: Arc<AtomicBool>,
 }
@@ -177,7 +209,7 @@ impl PanelHost {
             bars: RefCell::new(Vec::new()),
             clock_timer: RefCell::new(None),
             _dock_monitor: RefCell::new(None),
-            _ipc_source: RefCell::new(None),
+            _signals: RefCell::new(None),
             ipc_dirty: Arc::new(AtomicBool::new(false)),
             stop_ipc: Arc::new(AtomicBool::new(false)),
         });
@@ -204,7 +236,7 @@ impl PanelHost {
 
         host.shared.sample_fast();
         host.shared.sample_net_fallback();
-        host.shared.refresh_workspace_and_kbd();
+        host.shared.refresh_workspace_and_kbd_async();
         host.rebuild();
 
         // Watch config files for instant live reload.
@@ -268,7 +300,22 @@ impl PanelHost {
         });
         host.trigger_net_refresh();
 
-        // Signal handlers are already installed in `main()` before GTK activation.
+        // Register GLib UNIX signal sources (no 80ms polling) + Wayfire event thread.
+        let weak_r = Rc::downgrade(&host);
+        let weak_l = Rc::downgrade(&host);
+        let sig_guard = signals::install(
+            move || {
+                if let Some(h) = weak_r.upgrade() {
+                    h.shared.refresh_workspace_and_kbd_async();
+                }
+            },
+            move || {
+                if let Some(h) = weak_l.upgrade() {
+                    h.rebuild();
+                }
+            },
+        );
+        host._signals.replace(Some(sig_guard));
         host.spawn_wayfire_watcher();
         host
     }
@@ -327,8 +374,15 @@ impl PanelHost {
     }
 
     fn spawn_wayfire_watcher(self: &Rc<Self>) {
+        thread_local! {
+            static PANEL_SHARED_TARGET: RefCell<std::rc::Weak<SharedData>> =
+                const { RefCell::new(std::rc::Weak::new()) };
+        }
         let stop = self.stop_ipc.clone();
         let dirty = self.ipc_dirty.clone();
+        let ctx = glib::MainContext::default();
+        PANEL_SHARED_TARGET.with(|slot| *slot.borrow_mut() = Rc::downgrade(&self.shared));
+        // Dispatch directly onto the GTK main thread without a polling timer.
         let _ = std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let Ok(mut stream) = wayfire_socket() else {
@@ -351,26 +405,20 @@ impl PanelHost {
                     if receive_message(&mut stream).is_err() {
                         break;
                     }
-                    dirty.store(true, Ordering::Relaxed);
+                    if !dirty.swap(true, Ordering::AcqRel) {
+                        let dirty_cb = dirty.clone();
+                        ctx.invoke(move || {
+                            dirty_cb.store(false, Ordering::Release);
+                            if let Some(shared) =
+                                PANEL_SHARED_TARGET.with(|slot| slot.borrow().upgrade())
+                            {
+                                shared.refresh_workspace_and_kbd_async();
+                            }
+                        });
+                    }
                 }
             }
         });
-        let weak = Rc::downgrade(self);
-        let dirty_ui = self.ipc_dirty.clone();
-        let src = glib::timeout_add_local(Duration::from_millis(80), move || {
-            let Some(h) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if signals::take_reload() {
-                h.rebuild();
-            }
-            if dirty_ui.swap(false, Ordering::Relaxed) || signals::take_refresh() {
-                h.shared.refresh_workspace_and_kbd();
-                h.update_all();
-            }
-            glib::ControlFlow::Continue
-        });
-        self._ipc_source.replace(Some(src));
     }
 
     fn update_clock_all(&self) {
@@ -409,14 +457,12 @@ impl PanelHost {
             return;
         };
         let monitors = display.monitors();
-        let mut any_compact = false;
         let mut new_bars = Vec::new();
         for i in 0..monitors.n_items() {
             let Some(monitor) = monitors.item(i).and_downcast::<gdk::Monitor>() else {
                 continue;
             };
             let compact = is_compact(&cfg, &palette, &monitor);
-            any_compact |= compact;
 
             let window = gtk::ApplicationWindow::new(&self.app);
             window.add_css_class("plume-panel-win");
@@ -427,6 +473,9 @@ impl PanelHost {
             let bar = gtk::CenterBox::new();
             bar.add_css_class("plume-panel-bar");
             bar.add_css_class(cfg.position.as_str());
+            if compact {
+                bar.add_css_class("compact");
+            }
             bar.set_orientation(if vertical {
                 Orientation::Vertical
             } else {
@@ -476,7 +525,7 @@ impl PanelHost {
                 widgets: RefCell::new(widgets),
             });
         }
-        let css_text = build_panel_css(&cfg, &palette, any_compact);
+        let css_text = build_panel_css(&cfg, &palette, false);
         self.css.load_from_string(&css_text);
         self.custom_css.load_from_string(&load_custom_css());
         self.bars.replace(new_bars);
@@ -490,14 +539,11 @@ impl Drop for PanelHost {
         if let Some(id) = self.clock_timer.take() {
             id.remove();
         }
-        if let Some(id) = self._ipc_source.take() {
-            id.remove();
-        }
+        self._signals.take();
     }
 }
 
 fn main() -> glib::ExitCode {
-    signals::install();
     let app = gtk::Application::new(
         Some("org.ouvert.plume.panel"),
         gio::ApplicationFlags::empty(),

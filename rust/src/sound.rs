@@ -234,6 +234,8 @@ struct Inner {
     route: [Cell<Route>; 2],
     idle: RefCell<Option<glib::SourceId>>,
     timeout: RefCell<Option<glib::SourceId>>,
+    reconnect: RefCell<Option<glib::SourceId>>,
+    reconnect_backoff: Cell<u32>,
     online: Cell<bool>,
     reading: Cell<bool>,
     dirty: Cell<bool>,
@@ -285,6 +287,9 @@ impl Inner {
         if let Some(id) = self.idle.borrow_mut().take() {
             id.remove();
         }
+        if let Some(id) = self.reconnect.borrow_mut().take() {
+            id.remove();
+        }
     }
 
     fn close_context(&self) {
@@ -309,11 +314,32 @@ impl Inner {
         *self.next.borrow_mut() = Snapshot::default();
     }
 
-    fn disconnected(&self) {
-        self.online.set(false);
-        self.clear_timers();
-        *self.current.borrow_mut() = Snapshot::default();
+    fn disconnected(self: &Rc<Self>) {
+        self.close_context();
         (self.changed)(SoundStatus::Offline);
+        self.schedule_reconnect();
+    }
+
+    fn schedule_reconnect(self: &Rc<Self>) {
+        if self.reconnect.borrow().is_some() {
+            return;
+        }
+        let secs = match self.reconnect_backoff.get() {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => 15,
+        };
+        self.reconnect_backoff.set(self.reconnect_backoff.get().saturating_add(1).min(4));
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_seconds_local_once(secs, move || {
+            if let Some(sound) = weak.upgrade() {
+                sound.reconnect.borrow_mut().take();
+                sound.connect();
+            }
+        });
+        *self.reconnect.borrow_mut() = Some(id);
     }
 
     fn queue_update(self: &Rc<Self>) {
@@ -426,13 +452,6 @@ impl Inner {
         let id = glib::timeout_add_seconds_local_once(4, move || {
             if let Some(sound) = weak.upgrade() {
                 sound.timeout.borrow_mut().take();
-                let ctx = sound.context.get();
-                if !ctx.is_null() {
-                    unsafe {
-                        pa_context_set_state_callback(ctx, None, ptr::null_mut());
-                        pa_context_disconnect(ctx);
-                    }
-                }
                 sound.disconnected();
             }
         });
@@ -487,6 +506,10 @@ unsafe extern "C" fn state_changed_cb(ctx: *mut PaContext, data: *mut c_void) {
                 if let Some(id) = sound.timeout.borrow_mut().take() {
                     id.remove();
                 }
+                if let Some(id) = sound.reconnect.borrow_mut().take() {
+                    id.remove();
+                }
+                sound.reconnect_backoff.set(0);
                 sound.online.set(true);
                 pa_context_set_subscribe_callback(ctx, Some(event_cb), sound.as_ptr());
                 submitted(pa_context_subscribe(
@@ -702,6 +725,8 @@ impl Sound {
                 route: [Cell::new(Route::default()), Cell::new(Route::default())],
                 idle: RefCell::new(None),
                 timeout: RefCell::new(None),
+                reconnect: RefCell::new(None),
+                reconnect_backoff: Cell::new(0),
                 online: Cell::new(false),
                 reading: Cell::new(false),
                 dirty: Cell::new(false),

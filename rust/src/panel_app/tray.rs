@@ -108,16 +108,41 @@ fn argb_be_to_rgba(width: i32, height: i32, data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn child_at(v: &glib::Variant, idx: usize) -> Option<glib::Variant> {
+    (v.is_container() && idx < v.n_children()).then(|| v.child_value(idx))
+}
+
+fn unescape_dbusmenu_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '_' {
+            if chars.peek() == Some(&'_') {
+                chars.next();
+                out.push('_');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn pick_pixmap(variant: &glib::Variant, target_size: i32) -> Option<(i32, i32, Vec<u8>)> {
+    if !variant.is_container() {
+        return None;
+    }
     let mut best: Option<(i32, i32, Vec<u8>, i32)> = None;
     for i in 0..variant.n_children() {
         let entry = variant.child_value(i);
-        let w = entry.child_value(0).get::<i32>().unwrap_or(0);
-        let h = entry.child_value(1).get::<i32>().unwrap_or(0);
+        let w = child_at(&entry, 0).and_then(|v| v.get::<i32>()).unwrap_or(0);
+        let h = child_at(&entry, 1).and_then(|v| v.get::<i32>()).unwrap_or(0);
         if w <= 0 || h <= 0 || w > 512 || h > 512 {
             continue;
         }
-        let bytes_var = entry.child_value(2);
+        let Some(bytes_var) = child_at(&entry, 2) else {
+            continue;
+        };
         let raw: Vec<u8> = bytes_var.get::<Vec<u8>>().unwrap_or_default();
         if raw.len() < (w as usize) * (h as usize) * 4 {
             continue;
@@ -133,13 +158,13 @@ fn pick_pixmap(variant: &glib::Variant, target_size: i32) -> Option<(i32, i32, V
 }
 
 fn parse_tooltip(variant: &glib::Variant) -> String {
-    if variant.n_children() >= 3 {
-        let title = variant.child_value(2).get::<String>().unwrap_or_default();
-        let desc = if variant.n_children() >= 4 {
-            variant.child_value(3).get::<String>().unwrap_or_default()
-        } else {
-            String::new()
-        };
+    if variant.is_container() && variant.n_children() >= 3 {
+        let title = child_at(variant, 2)
+            .and_then(|v| v.get::<String>())
+            .unwrap_or_default();
+        let desc = child_at(variant, 3)
+            .and_then(|v| v.get::<String>())
+            .unwrap_or_default();
         if !title.is_empty() && !desc.is_empty() {
             return format!("{title}\n{desc}");
         }
@@ -172,12 +197,18 @@ fn parse_item_props(
         menu_path: None,
         item_is_menu: false,
     };
+    if !dict.is_container() {
+        return item;
+    }
     for i in 0..dict.n_children() {
         let entry = dict.child_value(i);
-        let Some(k) = entry.child_value(0).get::<String>() else {
+        let Some(k) = child_at(&entry, 0).and_then(|v| v.get::<String>()) else {
             continue;
         };
-        let v = entry.child_value(1).as_variant().unwrap_or_else(|| entry.child_value(1));
+        let Some(raw_v) = child_at(&entry, 1) else {
+            continue;
+        };
+        let v = raw_v.as_variant().unwrap_or(raw_v);
         match k.as_str() {
             "Title" => {
                 if let Some(s) = v.get::<String>() {
@@ -294,7 +325,9 @@ impl TrayHost {
                 };
                 match method {
                     "RegisterStatusNotifierItem" => {
-                        let service = params.child_value(0).get::<String>().unwrap_or_default();
+                        let service = child_at(&params, 0)
+                            .and_then(|v| v.get::<String>())
+                            .unwrap_or_default();
                         let (key, bus, obj) = split_service_and_path(&service, sender);
                         if !bus.is_empty() {
                             let added = {
@@ -320,7 +353,9 @@ impl TrayHost {
                         invocation.return_value(None);
                     }
                     "RegisterStatusNotifierHost" => {
-                        let svc = params.child_value(0).get::<String>().unwrap_or_default();
+                        let svc = child_at(&params, 0)
+                            .and_then(|v| v.get::<String>())
+                            .unwrap_or_default();
                         let mut inner = host.inner.borrow_mut();
                         if !inner.watchers.contains(&svc) {
                             inner.watchers.push(svc);
@@ -372,6 +407,12 @@ impl TrayHost {
     }
 
     fn subscribe_external_watcher(self: &Rc<Self>, conn: &gio::DBusConnection) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            for old in inner._watcher_sigs.drain(..) {
+                conn.signal_unsubscribe(old);
+            }
+        }
         let weak_reg = Rc::downgrade(self);
         let s1 = conn.signal_subscribe(
             Some(WATCHER_NAME),
@@ -382,7 +423,7 @@ impl TrayHost {
             gio::DBusSignalFlags::NONE,
             move |_, _, _, _, _, params| {
                 if let Some(host) = weak_reg.upgrade()
-                    && let Some(service) = params.child_value(0).get::<String>()
+                    && let Some(service) = child_at(params, 0).and_then(|v| v.get::<String>())
                 {
                     let (key, bus, obj) = split_service_and_path(&service, None);
                     if !bus.is_empty() {
@@ -401,7 +442,7 @@ impl TrayHost {
             gio::DBusSignalFlags::NONE,
             move |_, _, _, _, _, params| {
                 if let Some(host) = weak_unreg.upgrade()
-                    && let Some(service) = params.child_value(0).get::<String>()
+                    && let Some(service) = child_at(params, 0).and_then(|v| v.get::<String>())
                 {
                     let (key, _, _) = split_service_and_path(&service, None);
                     host.remove_item(&key);
@@ -427,7 +468,7 @@ impl TrayHost {
             move |res| {
                 if let Ok(val) = res
                     && let Some(host) = weak_list.upgrade()
-                    && let Some(inner) = val.child_value(0).as_variant()
+                    && let Some(inner) = child_at(&val, 0).and_then(|v| v.as_variant())
                     && let Some(list) = inner.get::<Vec<String>>()
                 {
                     for service in list {
@@ -454,8 +495,12 @@ impl TrayHost {
                 let Some(host) = weak.upgrade() else {
                     return;
                 };
-                let name = params.child_value(0).get::<String>().unwrap_or_default();
-                let new_owner = params.child_value(2).get::<String>().unwrap_or_default();
+                let name = child_at(params, 0)
+                    .and_then(|v| v.get::<String>())
+                    .unwrap_or_default();
+                let new_owner = child_at(params, 2)
+                    .and_then(|v| v.get::<String>())
+                    .unwrap_or_default();
                 if new_owner.is_empty() && !name.is_empty() {
                     let removed: Vec<String> = {
                         let inner = host.inner.borrow();
@@ -564,7 +609,9 @@ impl TrayHost {
                 let Ok(reply) = res else {
                     return;
                 };
-                let dict = reply.child_value(0);
+                let Some(dict) = child_at(&reply, 0) else {
+                    return;
+                };
                 let item = parse_item_props(k.clone(), b, o, &dict);
                 {
                     let mut inner = host.inner.borrow_mut();
@@ -646,132 +693,178 @@ impl TrayHost {
         };
         let bus = item.bus_name.clone();
         let path = menu_path.to_owned();
-        let bus_call = bus.clone();
-        let path_call = path.clone();
+        let bus_pre = bus.clone();
+        let path_pre = path.clone();
         let anchor_weak = anchor.downgrade();
         let fallback_item = item.clone();
-        let conn_click = conn.clone();
+        let conn_next = conn.clone();
+        // Notify the app before reading the layout so dynamic menus (Electron, Telegram, etc.)
+        // populate their items; proceed to GetLayout even if AboutToShow is unsupported.
         conn.call(
-            Some(&bus_call),
-            &path_call,
+            Some(&bus_pre),
+            &path_pre,
             MENU_IFACE,
-            "GetLayout",
-            Some(&(0i32, -1i32, Vec::<String>::new()).to_variant()),
+            "AboutToShow",
+            Some(&(0i32,).to_variant()),
             None,
             gio::DBusCallFlags::NONE,
-            2500,
+            1000,
             gio::Cancellable::NONE,
-            move |res| {
-                let Some(anchor) = anchor_weak.upgrade() else {
-                    return;
-                };
-                let Ok(val) = res else {
-                    conn_click.call(
-                        Some(&fallback_item.bus_name),
-                        &fallback_item.object_path,
-                        ITEM_IFACE,
-                        "ContextMenu",
-                        Some(&(x, y).to_variant()),
-                        None,
-                        gio::DBusCallFlags::NONE,
-                        2000,
-                        gio::Cancellable::NONE,
-                        |_| {},
-                    );
-                    return;
-                };
-                let root_node = val.child_value(1);
-                let children = root_node.child_value(2);
-                let pop = gtk::Popover::new();
-                pop.add_css_class("dock-menu");
-                pop.set_has_arrow(false);
-                let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                let mut added = 0;
-                for i in 0..children.n_children() {
-                    let node = children.child_value(i).as_variant().unwrap_or_else(|| children.child_value(i));
-                    let item_id = node.child_value(0).get::<i32>().unwrap_or(-1);
-                    let props = node.child_value(1);
-                    let mut label = String::new();
-                    let mut visible = true;
-                    let mut enabled = true;
-                    let mut is_sep = false;
-                    for j in 0..props.n_children() {
-                        let kv = props.child_value(j);
-                        let key = kv.child_value(0).get::<String>().unwrap_or_default();
-                        let vv = kv.child_value(1).as_variant().unwrap_or_else(|| kv.child_value(1));
-                        match key.as_str() {
-                            "label" => label = vv.get::<String>().unwrap_or_default().replace('_', ""),
-                            "visible" => visible = vv.get::<bool>().unwrap_or(true),
-                            "enabled" => enabled = vv.get::<bool>().unwrap_or(true),
-                            "type" => is_sep = vv.get::<String>().as_deref() == Some("separator"),
-                            _ => {}
+            move |_| {
+                let bus_call = bus.clone();
+                let path_call = path.clone();
+                let conn_click = conn_next.clone();
+                conn_next.call(
+                    Some(&bus_call),
+                    &path_call,
+                    MENU_IFACE,
+                    "GetLayout",
+                    Some(&(0i32, -1i32, Vec::<String>::new()).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    2500,
+                    gio::Cancellable::NONE,
+                    move |res| {
+                        let Some(anchor) = anchor_weak.upgrade() else {
+                            return;
+                        };
+                        if !anchor.is_mapped() {
+                            return;
                         }
-                    }
-                    if !visible {
-                        continue;
-                    }
-                    if is_sep {
-                        list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-                        continue;
-                    }
-                    if label.is_empty() {
-                        continue;
-                    }
-                    let btn = gtk::Button::with_label(&label);
-                    btn.add_css_class("plume-action");
-                    btn.set_sensitive(enabled);
-                    if let Some(lbl) = btn.child().and_downcast::<gtk::Label>() {
-                        lbl.set_xalign(0.0);
-                    }
-                    let c = conn_click.clone();
-                    let b = bus.clone();
-                    let p = path.clone();
-                    let pop_w = pop.downgrade();
-                    btn.connect_clicked(move |_| {
-                        if let Some(pop) = pop_w.upgrade() {
-                            pop.popdown();
+                        let Ok(val) = res else {
+                            conn_click.call(
+                                Some(&fallback_item.bus_name),
+                                &fallback_item.object_path,
+                                ITEM_IFACE,
+                                "ContextMenu",
+                                Some(&(x, y).to_variant()),
+                                None,
+                                gio::DBusCallFlags::NONE,
+                                2000,
+                                gio::Cancellable::NONE,
+                                |_| {},
+                            );
+                            return;
+                        };
+                        let Some(root_node) = child_at(&val, 1) else {
+                            return;
+                        };
+                        let Some(children) = child_at(&root_node, 2) else {
+                            return;
+                        };
+                        let pop = gtk::Popover::new();
+                        pop.add_css_class("dock-menu");
+                        pop.set_has_arrow(false);
+                        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                        let mut added = 0;
+                        if children.is_container() {
+                            for i in 0..children.n_children() {
+                                let raw_node = children.child_value(i);
+                                let node = raw_node.as_variant().unwrap_or(raw_node);
+                                let item_id = child_at(&node, 0)
+                                    .and_then(|v| v.get::<i32>())
+                                    .unwrap_or(-1);
+                                let Some(props) = child_at(&node, 1) else {
+                                    continue;
+                                };
+                                let mut label = String::new();
+                                let mut visible = true;
+                                let mut enabled = true;
+                                let mut is_sep = false;
+                                if props.is_container() {
+                                    for j in 0..props.n_children() {
+                                        let kv = props.child_value(j);
+                                        let key = child_at(&kv, 0)
+                                            .and_then(|v| v.get::<String>())
+                                            .unwrap_or_default();
+                                        let Some(raw_vv) = child_at(&kv, 1) else {
+                                            continue;
+                                        };
+                                        let vv = raw_vv.as_variant().unwrap_or(raw_vv);
+                                        match key.as_str() {
+                                            "label" => {
+                                                label = unescape_dbusmenu_label(
+                                                    &vv.get::<String>().unwrap_or_default(),
+                                                );
+                                            }
+                                            "visible" => visible = vv.get::<bool>().unwrap_or(true),
+                                            "enabled" => enabled = vv.get::<bool>().unwrap_or(true),
+                                            "type" => {
+                                                is_sep =
+                                                    vv.get::<String>().as_deref() == Some("separator")
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if !visible {
+                                    continue;
+                                }
+                                if is_sep {
+                                    list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                                    continue;
+                                }
+                                if label.is_empty() {
+                                    continue;
+                                }
+                                let btn = gtk::Button::with_label(&label);
+                                btn.add_css_class("plume-action");
+                                btn.set_sensitive(enabled);
+                                if let Some(lbl) = btn.child().and_downcast::<gtk::Label>() {
+                                    lbl.set_xalign(0.0);
+                                }
+                                let c = conn_click.clone();
+                                let b = bus.clone();
+                                let p = path.clone();
+                                let pop_w = pop.downgrade();
+                                btn.connect_clicked(move |_| {
+                                    if let Some(pop) = pop_w.upgrade() {
+                                        pop.popdown();
+                                    }
+                                    let ts = (glib::monotonic_time() / 1000) as u32;
+                                    let empty = 0i32.to_variant();
+                                    c.call(
+                                        Some(&b),
+                                        &p,
+                                        MENU_IFACE,
+                                        "Event",
+                                        Some(&(item_id, "clicked", empty, ts).to_variant()),
+                                        None,
+                                        gio::DBusCallFlags::NONE,
+                                        2000,
+                                        gio::Cancellable::NONE,
+                                        |_| {},
+                                    );
+                                });
+                                list.append(&btn);
+                                added += 1;
+                            }
                         }
-                        let ts = (glib::monotonic_time() / 1000) as u32;
-                        let empty = 0i32.to_variant();
-                        c.call(
-                            Some(&b),
-                            &p,
-                            MENU_IFACE,
-                            "Event",
-                            Some(&(item_id, "clicked", empty, ts).to_variant()),
-                            None,
-                            gio::DBusCallFlags::NONE,
-                            2000,
-                            gio::Cancellable::NONE,
-                            |_| {},
-                        );
-                    });
-                    list.append(&btn);
-                    added += 1;
-                }
-                if added == 0 {
-                    conn_click.call(
-                        Some(&fallback_item.bus_name),
-                        &fallback_item.object_path,
-                        ITEM_IFACE,
-                        "ContextMenu",
-                        Some(&(x, y).to_variant()),
-                        None,
-                        gio::DBusCallFlags::NONE,
-                        2000,
-                        gio::Cancellable::NONE,
-                        |_| {},
-                    );
-                    return;
-                }
-                pop.set_child(Some(&list));
-                pop.set_parent(&anchor);
-                pop.connect_closed(|p| {
-                    if p.parent().is_some() {
-                        p.unparent();
-                    }
-                });
-                pop.popup();
+                        if added == 0 {
+                            conn_click.call(
+                                Some(&fallback_item.bus_name),
+                                &fallback_item.object_path,
+                                ITEM_IFACE,
+                                "ContextMenu",
+                                Some(&(x, y).to_variant()),
+                                None,
+                                gio::DBusCallFlags::NONE,
+                                2000,
+                                gio::Cancellable::NONE,
+                                |_| {},
+                            );
+                            return;
+                        }
+                        pop.set_child(Some(&list));
+                        pop.set_parent(&anchor);
+                        pop.connect_closed(|p| {
+                            if p.parent().is_some() {
+                                p.unparent();
+                            }
+                        });
+                        pop.popup();
+                    },
+                );
             },
         );
     }

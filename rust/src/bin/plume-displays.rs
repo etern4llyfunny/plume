@@ -3,7 +3,7 @@
 use gtk::glib;
 use plume::{
     json::{self, Value},
-    runtime::{config_dir, write_changed},
+    runtime::{config_dir, run_command_timeout, write_changed},
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -13,7 +13,7 @@ use std::{
     io::Read,
     os::fd::AsRawFd,
     path::PathBuf,
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode},
     time::{Duration, Instant},
 };
 
@@ -47,27 +47,10 @@ fn prefs_path() -> PathBuf {
 }
 
 fn randr(args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("wlr-randr")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(_) => break,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Превышено время ожидания wlr-randr".to_owned());
-            }
-            None => std::thread::sleep(Duration::from_millis(15)),
-        }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("wlr-randr");
+    cmd.args(args).env("LC_ALL", "C");
+    let out = run_command_timeout(&mut cmd, Duration::from_secs(4), true)
+        .map_err(|_| "Превышено время ожидания wlr-randr".to_owned())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
@@ -598,19 +581,36 @@ fn rollback(before: &BTreeMap<String, Value>, name: &str) -> Result<(), String> 
 
 fn wait_for_confirm() -> bool {
     let stdin = std::io::stdin();
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut pfd = PollFd {
         fd: stdin.as_raw_fd(),
         events: POLLIN,
         revents: 0,
     };
-    let rc = unsafe { poll(&mut pfd, 1, 15_000) };
-    if rc > 0 {
-        let mut byte = [0u8; 1];
-        if stdin.lock().read(&mut byte).ok() == Some(1) {
-            return byte[0] == b'1';
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, c_int::MAX as u128) as c_int;
+        let rc = unsafe { poll(&mut pfd, 1, rem_ms) };
+        if rc > 0 {
+            let mut byte = [0u8; 1];
+            if stdin.lock().read(&mut byte).ok() == Some(1) {
+                return byte[0] == b'1';
+            }
+            return false;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
         }
     }
-    false
 }
 
 fn preview(name: &str, option: &str, value: &str) -> Result<(), String> {

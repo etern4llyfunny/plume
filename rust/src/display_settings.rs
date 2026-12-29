@@ -44,7 +44,7 @@ struct Displays {
 }
 
 struct Selection {
-    displays: Rc<Displays>,
+    displays: std::rc::Weak<Displays>,
     output: String,
     current: Mode,
     modes: Vec<Mode>,
@@ -320,7 +320,7 @@ impl Displays {
             card.append(&row);
 
             let sel = Rc::new(Selection {
-                displays: self.clone(),
+                displays: Rc::downgrade(self),
                 output: name.clone(),
                 current,
                 modes,
@@ -339,7 +339,9 @@ impl Displays {
             apply.connect_clicked(move |_| {
                 let idx = sel_apply.rate.selected() as usize;
                 let mode = sel_apply.rates.borrow().get(idx).copied();
-                if let Some(mode) = mode {
+                if let Some(mode) = mode
+                    && let Some(displays) = sel_apply.displays.upgrade()
+                {
                     let value = format!(
                         "{}x{}@{}.{:03}Hz",
                         mode.width,
@@ -347,7 +349,7 @@ impl Displays {
                         mode.mhz / 1000,
                         mode.mhz % 1000
                     );
-                    sel_apply.displays.preview(&sel_apply.output, "mode", &value);
+                    displays.preview(&sel_apply.output, "mode", &value);
                 }
             });
             update_rates(&sel);
@@ -371,9 +373,13 @@ impl Displays {
                 gtk::AccessibleTristate::False
             })]);
             if !active {
-                let this = self.clone();
+                let this = Rc::downgrade(self);
                 let out_name = name.clone();
-                btn.connect_clicked(move |_| this.preview(&out_name, "scale", sc));
+                btn.connect_clicked(move |_| {
+                    if let Some(d) = this.upgrade() {
+                        d.preview(&out_name, "scale", sc);
+                    }
+                });
             }
             row.append(&btn);
         }
@@ -396,12 +402,14 @@ impl Displays {
         {
             rotation.set_selected(pos as u32);
         }
-        let this = self.clone();
+        let this = Rc::downgrade(self);
         let out_name = name.clone();
         rotation.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
-            if let Some(&tr) = TRANSFORMS.get(idx) {
-                this.preview(&out_name, "transform", tr);
+            if let Some(&tr) = TRANSFORMS.get(idx)
+                && let Some(d) = this.upgrade()
+            {
+                d.preview(&out_name, "transform", tr);
             }
         });
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -417,10 +425,14 @@ impl Displays {
         let btn = gtk::Button::with_label(if enabled { "Выключить" } else { "Включить" });
         btn.add_css_class("ps-btn");
         btn.set_valign(gtk::Align::Center);
-        let this = self.clone();
+        let this = Rc::downgrade(self);
         let out = name.to_owned();
         let val = if enabled { "off" } else { "on" };
-        btn.connect_clicked(move |_| this.preview(&out, "enabled", val));
+        btn.connect_clicked(move |_| {
+            if let Some(d) = this.upgrade() {
+                d.preview(&out, "enabled", val);
+            }
+        });
         if let Some(head) = card.first_child().and_downcast::<gtk::Box>() {
             head.append(&btn);
         }
@@ -529,11 +541,18 @@ pub fn page() -> gtk::Widget {
         dirty: Cell::new(false),
     });
 
-    let d_ref = displays.clone();
-    refresh_btn.connect_clicked(move |_| d_ref.refresh());
+    let d_ref = Rc::downgrade(&displays);
+    refresh_btn.connect_clicked(move |_| {
+        if let Some(d) = d_ref.upgrade() {
+            d.refresh();
+        }
+    });
 
-    let d_layout = displays.clone();
+    let d_layout = Rc::downgrade(&displays);
     layout.connect_clicked(move |_| {
+        let Some(d_layout) = d_layout.upgrade() else {
+            return;
+        };
         let Ok(proc) = gio::Subprocess::newv(
             &[std::ffi::OsStr::new("wdisplays")],
             gio::SubprocessFlags::NONE,
@@ -541,35 +560,42 @@ pub fn page() -> gtk::Widget {
             d_layout.set_status("Для расположения экранов установите wdisplays");
             return;
         };
-        let d_done = d_layout.clone();
+        let d_done = Rc::downgrade(&d_layout);
         proc.wait_async(gio::Cancellable::NONE, move |_| {
+            let Some(d_done) = d_done.upgrade() else {
+                return;
+            };
             let nested = std::env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref());
             if nested {
                 d_done.refresh();
                 return;
             }
-            let d_after = d_done.clone();
+            let d_after = Rc::downgrade(&d_done);
             query(&d_done.page, &["plume-displays", "save"], move |output| {
-                if output.is_some() {
-                    d_after.set_status("Расположение сохранено");
+                if let Some(d_after) = d_after.upgrade() {
+                    if output.is_some() {
+                        d_after.set_status("Расположение сохранено");
+                    }
+                    d_after.refresh();
                 }
-                d_after.refresh();
             });
         });
     });
 
-    let d_save = displays.clone();
+    let d_save = Rc::downgrade(&displays);
     save.connect_clicked(move |btn| {
         btn.set_sensitive(false);
         let d_done = d_save.clone();
         query(btn, &["plume-displays", "save"], move |output| {
-            d_done.set_status(if output.is_some() {
-                "Расположение сохранено"
-            } else {
-                "Не удалось сохранить расположение"
-            });
-            d_done.save.set_sensitive(true);
-            d_done.refresh();
+            if let Some(d_done) = d_done.upgrade() {
+                d_done.set_status(if output.is_some() {
+                    "Расположение сохранено"
+                } else {
+                    "Не удалось сохранить расположение"
+                });
+                d_done.save.set_sensitive(true);
+                d_done.refresh();
+            }
         });
     });
 
@@ -582,8 +608,11 @@ pub fn page() -> gtk::Widget {
         });
     }
 
-    // SAFETY: store Rc<Displays> on `page` so `refresh_page` can borrow it and Drop runs on finalize.
+    // SAFETY: store Rc<Displays> on `page` so `refresh_page` can borrow it; steal on destroy to break cycle.
     unsafe { page.set_data("plume-displays", displays) };
+    page.connect_destroy(|w| unsafe {
+        let _ = w.steal_data::<Rc<Displays>>("plume-displays");
+    });
     page.upcast()
 }
 

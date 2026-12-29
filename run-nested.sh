@@ -10,14 +10,14 @@ fi
 export PLUME_PRIVATE_DBUS=1 PLUME_NESTED=1
 
 missing=""
-for helper in wayfire waybar mako; do
+for helper in wayfire mako; do
   if ! command -v "$helper" >/dev/null 2>&1; then
     missing="${missing:+$missing }$helper"
   fi
 done
 if [ -n "$missing" ]; then
   printf 'plume: внимание, не найдены компоненты сессии: %s\n' "$missing" >&2
-  printf 'plume: установи их на хосте: sudo pacman -S --needed %s\n' "$missing" >&2
+  printf 'plume: установите их на хосте: sudo pacman -S --needed %s\n' "$missing" >&2
 fi
 
 # plume-session prepares a private GTK configuration in its runtime directory.
@@ -60,4 +60,8 @@ if [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1 &&
   ) &
 fi
 
-exec dbus-run-session -- "$DIR/plume-session"
+SESSION_BIN="$DIR/plume-session"
+if [ -x "$DIR/rust/target/release/plume-session" ]; then
+  SESSION_BIN="$DIR/rust/target/release/plume-session"
+fi
+exec dbus-run-session -- "$SESSION_BIN"

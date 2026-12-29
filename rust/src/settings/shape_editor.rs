@@ -345,6 +345,8 @@ pub fn render_mask_preview(mask: &ShapeMask, size: i32, accent_hex: &str, light:
 
 struct EditorState {
     mask: RefCell<ShapeMask>,
+    cached_surface: RefCell<Option<cairo::ImageSurface>>,
+    mask_dirty: Cell<bool>,
     undo: RefCell<Vec<Vec<u8>>>,
     tool: Cell<Tool>,
     brush_radius: Cell<f64>,
@@ -374,6 +376,7 @@ impl EditorState {
             return;
         };
         self.mask.borrow_mut().data = prev;
+        self.mask_dirty.set(true);
         self.undo_btn.set_sensitive(!self.undo.borrow().is_empty());
         self.error_lbl.set_visible(false);
         self.area.queue_draw();
@@ -410,8 +413,8 @@ impl EditorState {
             row += 1;
         }
 
-        // Draw masked window mockup.
-        let mask_surf = {
+        // Draw masked window mockup (reuse cached Cairo surface across hover repaints).
+        if self.mask_dirty.get() || self.cached_surface.borrow().is_none() {
             let mask = self.mask.borrow();
             let mut argb = vec![0u8; mask.width * mask.height * 4];
             let (bg_r, bg_g, bg_b) = if self.light { (246u8, 248u8, 252u8) } else { (26u8, 30u8, 38u8) };
@@ -438,20 +441,22 @@ impl EditorState {
                     argb[i + 3] = a as u8;
                 }
             }
-            cairo::ImageSurface::create_for_data(
+            let surf = cairo::ImageSurface::create_for_data(
                 argb,
                 cairo::Format::ARgb32,
                 mask.width as i32,
                 mask.height as i32,
                 (mask.width * 4) as i32,
             )
-            .ok()
-        };
+            .ok();
+            self.cached_surface.replace(surf);
+            self.mask_dirty.set(false);
+        }
 
-        if let Some(surf) = mask_surf {
+        if let Some(ref surf) = *self.cached_surface.borrow() {
             let _ = cr.save();
             cr.scale(w / MASK_SIZE as f64, h / MASK_SIZE as f64);
-            let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+            let _ = cr.set_source_surface(surf, 0.0, 0.0);
             let _ = cr.paint_with_alpha(0.92);
             let _ = cr.restore();
         }
@@ -609,6 +614,8 @@ pub fn open_shape_editor(
     let accent = gdk::RGBA::parse(accent_hex).unwrap_or_else(|_| gdk::RGBA::new(0.18, 0.50, 0.90, 1.0));
     let state = Rc::new(EditorState {
         mask: RefCell::new(load_or_default_mask()),
+        cached_surface: RefCell::new(None),
+        mask_dirty: Cell::new(true),
         undo: RefCell::new(Vec::new()),
         tool: Cell::new(Tool::Lasso),
         brush_radius: Cell::new(36.0),
@@ -674,6 +681,7 @@ pub fn open_shape_editor(
                         state.brush_radius.get(),
                         state.tool.get() == Tool::Eraser,
                     );
+                    state.mask_dirty.set(true);
                 }
             }
             state.area.queue_draw();
@@ -710,6 +718,7 @@ pub fn open_shape_editor(
                         state.brush_radius.get(),
                         state.tool.get() == Tool::Eraser,
                     );
+                    state.mask_dirty.set(true);
                 }
             }
             state.area.queue_draw();
@@ -724,6 +733,7 @@ pub fn open_shape_editor(
                 if pts.len() >= 3 {
                     state.push_undo();
                     state.mask.borrow_mut().fill_polygon(&pts);
+                    state.mask_dirty.set(true);
                 }
             }
             state.drag_last.set(None);
@@ -779,6 +789,7 @@ pub fn open_shape_editor(
                 state
                     .mask
                     .replace(ShapeMask::from_preset(preset, MASK_SIZE, MASK_SIZE));
+                state.mask_dirty.set(true);
                 state.error_lbl.set_visible(false);
                 state.area.queue_draw();
             }
@@ -805,6 +816,7 @@ pub fn open_shape_editor(
         move |_| {
             state.push_undo();
             state.mask.replace(ShapeMask::filled(MASK_SIZE, MASK_SIZE, 255));
+            state.mask_dirty.set(true);
             state.error_lbl.set_visible(false);
             state.area.queue_draw();
         }
@@ -815,6 +827,7 @@ pub fn open_shape_editor(
         move |_| {
             state.push_undo();
             state.mask.replace(ShapeMask::filled(MASK_SIZE, MASK_SIZE, 0));
+            state.mask_dirty.set(true);
             state.error_lbl.set_visible(false);
             state.area.queue_draw();
         }

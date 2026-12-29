@@ -5,7 +5,7 @@ use plume::{
     panel::{PanelConfig, load_custom_css, separator_glyph},
     runtime::{
         builtin_raster_logo_path, call, configure_wayfire, preferences, render_logo_svg, request,
-        root_dir, safe_logo_extension, write_bytes_changed, write_changed,
+        root_dir, run_command_timeout, safe_logo_extension, write_bytes_changed, write_changed,
     },
 };
 use rustix::fs::{FlockOperation, flock};
@@ -16,8 +16,8 @@ use std::{
     fs::{self, OpenOptions},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
-    time::{Duration, Instant},
+    process::{Command, ExitCode},
+    time::Duration,
 };
 
 const LC_TIME: c_int = 2;
@@ -68,23 +68,11 @@ fn load_panel() -> PanelCfg {
 }
 
 fn run_with_timeout(cmd: &mut Command, secs: u64) -> Option<std::process::Output> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        match child.try_wait().ok()? {
-            Some(_) => return child.wait_with_output().ok(),
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
+    run_command_timeout(cmd, Duration::from_secs(secs), false).ok()
+}
+
+fn pal<'a>(p: &'a HashMap<String, String>, key: &str, fallback: &'a str) -> &'a str {
+    p.get(key).map(String::as_str).filter(|s| !s.is_empty()).unwrap_or(fallback)
 }
 
 fn interface_font() -> String {
@@ -153,8 +141,13 @@ fn compact_panel(panel: &PanelCfg, pixels: i64) -> bool {
 }
 
 fn selection_text(accent: &str) -> &'static str {
+    let safe = if valid_hex_color(&accent.to_ascii_lowercase()) {
+        accent
+    } else {
+        "#2f7fe6"
+    };
     let linear = |idx: usize| -> f64 {
-        let c = u8::from_str_radix(&accent[idx..idx + 2], 16).unwrap_or(0) as f64 / 255.0;
+        let c = u8::from_str_radix(&safe[idx..idx + 2], 16).unwrap_or(0) as f64 / 255.0;
         if c <= 0.04045 {
             c / 12.92
         } else {
@@ -269,9 +262,18 @@ fn hex_with_alpha(hex: &str, opacity_pct: i64) -> String {
     if alpha_byte >= 255 {
         return hex.to_owned();
     }
-    let br = u8::from_str_radix(&hex[1..3], 16).unwrap_or(22);
-    let bg = u8::from_str_radix(&hex[3..5], 16).unwrap_or(24);
-    let bb = u8::from_str_radix(&hex[5..7], 16).unwrap_or(28);
+    let bytes = hex.as_bytes();
+    let safe = if bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+    {
+        hex
+    } else {
+        "#16181c"
+    };
+    let br = u8::from_str_radix(&safe[1..3], 16).unwrap_or(22);
+    let bg = u8::from_str_radix(&safe[3..5], 16).unwrap_or(24);
+    let bb = u8::from_str_radix(&safe[5..7], 16).unwrap_or(28);
     format!("rgba({br}, {bg}, {bb}, {:.3})", (alpha_byte as f64) / 255.0)
 }
 
@@ -281,16 +283,16 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
     let cfg = &panel.cfg;
     let mut css = fs::read_to_string(root_dir().join("config/waybar/style.css")).unwrap_or_default();
 
-    let base_hex = if cfg.bg_color.is_empty() { p["base"].as_str() } else { cfg.bg_color.as_str() };
-    let border_hex = if cfg.border_color.is_empty() { p["border"].as_str() } else { cfg.border_color.as_str() };
-    let hover_hex = if cfg.hover_color.is_empty() { p["hover"].as_str() } else { cfg.hover_color.as_str() };
-    let fg_hex = if cfg.fg_color.is_empty() { p["fg"].as_str() } else { cfg.fg_color.as_str() };
-    let accent_hex = if cfg.accent_color.is_empty() { p["accent"].as_str() } else { cfg.accent_color.as_str() };
+    let base_hex = if cfg.bg_color.is_empty() { pal(p, "base", "#16181c") } else { cfg.bg_color.as_str() };
+    let border_hex = if cfg.border_color.is_empty() { pal(p, "border", "#383c43") } else { cfg.border_color.as_str() };
+    let hover_hex = if cfg.hover_color.is_empty() { pal(p, "hover", "#26292e") } else { cfg.hover_color.as_str() };
+    let fg_hex = if cfg.fg_color.is_empty() { pal(p, "fg", "#f1f2f4") } else { cfg.fg_color.as_str() };
+    let accent_hex = if cfg.accent_color.is_empty() { pal(p, "accent", "#2f7fe6") } else { cfg.accent_color.as_str() };
     let module_bg_hex = if cfg.module_bg.is_empty() { base_hex } else { cfg.module_bg.as_str() };
 
     let base_color = hex_with_alpha(base_hex, cfg.opacity);
     let module_bg_color = hex_with_alpha(module_bg_hex, cfg.opacity);
-    let warning = if p["mode"] == "light" {
+    let warning = if pal(p, "mode", "dark") == "light" {
         "#925400"
     } else {
         "#f1bf6a"
@@ -300,9 +302,9 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
         ("border", border_hex),
         ("hover", hover_hex),
         ("text", fg_hex),
-        ("muted", p["muted"].as_str()),
+        ("muted", pal(p, "muted", "#9da4b0")),
         ("accent", accent_hex),
-        ("danger", p["danger"].as_str()),
+        ("danger", pal(p, "danger", "#e04f3e")),
         ("warning", warning),
     ] {
         css = replace_define_color(&css, name, color);
@@ -315,8 +317,8 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
         let orient = if vertical { "vertical" } else { "horizontal" };
         css = css.replace(&format!("window#waybar.compact.{orient}"), "window#waybar");
     }
-    let font_fam = if cfg.font_family.is_empty() { p["family"].as_str() } else { cfg.font_family.as_str() };
-    let font_px = if cfg.font_size > 0 { cfg.font_size.to_string() } else { p["pixels"].clone() };
+    let font_fam = if cfg.font_family.is_empty() { pal(p, "family", "Adwaita Sans") } else { cfg.font_family.as_str() };
+    let font_px = if cfg.font_size > 0 { cfg.font_size.to_string() } else { pal(p, "pixels", "14").to_owned() };
     css = css.replace("\"Adwaita Sans\"", &format!("\"{font_fam}\""));
     css = css.replace("font-size: 14px;", &format!("font-size: {font_px}px;"));
     css = scale_px_values(&css, (cfg.scale as f64) / 100.0);
@@ -951,16 +953,16 @@ menu menuitem:hover, .menu menuitem:hover {{
   color: {on_accent};
 }}
 "#,
-        gtk3_base = p["gtk3_base"],
-        bg = p["bg"],
-        fg = p["fg"],
-        accent = p["accent"],
-        on_accent = p["on_accent"],
-        border = p["border"],
-        base = p["base"],
-        muted = p["muted"],
-        family = p["family"],
-        hover = p["hover"],
+        gtk3_base = pal(p, "gtk3_base", "resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css"),
+        bg = pal(p, "bg", "#1c1e22"),
+        fg = pal(p, "fg", "#f1f2f4"),
+        accent = pal(p, "accent", "#2f7fe6"),
+        on_accent = pal(p, "on_accent", "#ffffff"),
+        border = pal(p, "border", "#383c43"),
+        base = pal(p, "base", "#16181c"),
+        muted = pal(p, "muted", "#9da4b0"),
+        family = pal(p, "family", "Adwaita Sans"),
+        hover = pal(p, "hover", "#26292e"),
     );
     let _ = write_changed(&tdir.join("gtk-3.0/gtk.css"), &gtk3);
 
@@ -1050,15 +1052,15 @@ entry:focus-within {{
   border-color: {accent};
 }}
 "#,
-        gtk4_base = p["gtk4_base"],
-        bg = p["bg"],
-        fg = p["fg"],
-        base = p["base"],
-        border = p["border"],
-        accent = p["accent"],
-        on_accent = p["on_accent"],
-        family = p["family"],
-        hover = p["hover"],
+        gtk4_base = pal(p, "gtk4_base", "resource:///org/gtk/libgtk/theme/Default/Default-dark.css"),
+        bg = pal(p, "bg", "#1c1e22"),
+        fg = pal(p, "fg", "#f1f2f4"),
+        base = pal(p, "base", "#16181c"),
+        border = pal(p, "border", "#383c43"),
+        accent = pal(p, "accent", "#2f7fe6"),
+        on_accent = pal(p, "on_accent", "#ffffff"),
+        family = pal(p, "family", "Adwaita Sans"),
+        hover = pal(p, "hover", "#26292e"),
     );
     let _ = write_changed(&tdir.join("gtk-4.0/gtk.css"), &gtk4);
 }
@@ -1098,15 +1100,15 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
         .unwrap_or(5)
         .clamp(2, 15)
         * 1000;
-    let bg_val = mako_hex_alpha(p["bg"].as_str(), opacity);
+    let bg_val = mako_hex_alpha(pal(p, "bg", "#1c1e22"), opacity);
     let radius_val = radius.to_string();
     let timeout_val = timeout_ms.to_string();
-    let font_val = format!("{} {}", p["family"], p["size"]);
+    let font_val = format!("{} {}", pal(p, "family", "Adwaita Sans"), pal(p, "size", "10.5"));
     let fields = [
         ("font=", font_val.as_str()),
         ("background-color=", bg_val.as_str()),
-        ("text-color=", p["fg"].as_str()),
-        ("border-color=", p["border"].as_str()),
+        ("text-color=", pal(p, "fg", "#f1f2f4")),
+        ("border-color=", pal(p, "border", "#383c43")),
         ("border-radius=", radius_val.as_str()),
         ("default-timeout=", timeout_val.as_str()),
     ];
@@ -1170,7 +1172,7 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
     let (mode, accent, tint) = load_theme();
     let mut panel = load_panel();
     let p = build_palette(&mode, &accent, &tint);
-    let pixels: i64 = p["pixels"].parse().unwrap_or(14);
+    let pixels: i64 = pal(&p, "pixels", "14").parse().unwrap_or(14);
     panel.compact = compact_panel(&panel, pixels);
 
     let legacy_waybar = rt.join("waybar/config.jsonc").is_file();

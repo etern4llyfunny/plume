@@ -5,7 +5,78 @@ use super::{
     ops::start_job,
 };
 use gtk::{Align, gdk, gio, glib, pango, prelude::*};
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::{Rc, Weak},
+};
+
+const MAX_CONCURRENT_THUMBS: usize = 4;
+
+struct ThumbJob {
+    app: Weak<FileApp>,
+    image: glib::WeakRef<gtk::Image>,
+    token: u64,
+    key: String,
+    path: String,
+}
+
+thread_local! {
+    static THUMB_QUEUE: RefCell<VecDeque<ThumbJob>> = const { RefCell::new(VecDeque::new()) };
+    static THUMB_ACTIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+fn pump_thumb_queue() {
+    while THUMB_ACTIVE.with(|a| a.get() < MAX_CONCURRENT_THUMBS) {
+        let next = THUMB_QUEUE.with(|q| q.borrow_mut().pop_front());
+        let Some(job) = next else {
+            break;
+        };
+        let (Some(app), Some(image)) = (job.app.upgrade(), job.image.upgrade()) else {
+            continue;
+        };
+        if app.thumb_tokens.borrow().get(&image).copied() != Some(job.token) {
+            continue;
+        }
+        if let Some(texture) = app.thumb_cache.borrow().get(&job.key).cloned() {
+            image.set_paintable(Some(&texture));
+            continue;
+        }
+        drop(app);
+        drop(image);
+        THUMB_ACTIVE.with(|a| a.set(a.get() + 1));
+        glib::spawn_future_local(async move {
+            let path_str = job.path;
+            let texture = gio::spawn_blocking(move || plume::thumbnail_texture(&path_str, 144))
+                .await
+                .ok()
+                .flatten();
+            if let (Some(app), Some(image), Some(texture)) =
+                (job.app.upgrade(), job.image.upgrade(), texture)
+                && app.thumb_tokens.borrow().get(&image).copied() == Some(job.token)
+            {
+                image.set_paintable(Some(&texture));
+                let mut cache = app.thumb_cache.borrow_mut();
+                if cache.len() >= 192
+                    && let Some(first_key) = cache.keys().next().cloned()
+                {
+                    cache.remove(&first_key);
+                }
+                cache.insert(job.key, texture);
+            }
+            THUMB_ACTIVE.with(|a| a.set(a.get().saturating_sub(1)));
+            pump_thumb_queue();
+        });
+    }
+}
+
+fn clear_thumb_token(tab: &Rc<FileTab>, container: &gtk::Widget) {
+    if let Some(icon) = container.first_child().and_downcast::<gtk::Image>()
+        && let Some(app) = tab.app.upgrade()
+    {
+        app.thumb_tokens.borrow_mut().remove(&icon);
+    }
+}
 
 fn attach_drag(row: &gtk::Widget, item: &gtk::ListItem, tab: &Rc<FileTab>) {
     let drag = gtk::DragSource::new();
@@ -211,31 +282,20 @@ fn load_scaled_thumb(tab: &Rc<FileTab>, image: &gtk::Image, info: &gio::FileInfo
         image.set_paintable(Some(&texture));
         return;
     }
-    let app_weak = Rc::downgrade(&app);
-    let image_weak = image.downgrade();
-    let path_str = path.to_string_lossy().into_owned();
-    glib::spawn_future_local(async move {
-        let texture = gio::spawn_blocking(move || plume::thumbnail_texture(&path_str, 144))
-            .await
-            .ok()
-            .flatten();
-        let (Some(app), Some(image), Some(texture)) =
-            (app_weak.upgrade(), image_weak.upgrade(), texture)
-        else {
-            return;
-        };
-        if app.thumb_tokens.borrow().get(&image).copied() != Some(token) {
-            return;
+    THUMB_QUEUE.with(|q| {
+        let mut queue = q.borrow_mut();
+        if queue.len() > 256 {
+            queue.pop_front();
         }
-        image.set_paintable(Some(&texture));
-        let mut cache = app.thumb_cache.borrow_mut();
-        if cache.len() >= 192
-            && let Some(first_key) = cache.keys().next().cloned()
-        {
-            cache.remove(&first_key);
-        }
-        cache.insert(key, texture);
+        queue.push_back(ThumbJob {
+            app: Rc::downgrade(&app),
+            image: image.downgrade(),
+            token,
+            key,
+            path: path.to_string_lossy().into_owned(),
+        });
     });
+    pump_thumb_queue();
 }
 
 pub fn list_factory(tab: &Rc<FileTab>, date_head: &gtk::Button) -> gtk::SignalListItemFactory {
@@ -313,6 +373,7 @@ pub fn list_factory(tab: &Rc<FileTab>, date_head: &gtk::Button) -> gtk::SignalLi
                 .downcast_ref::<gtk::ListItem>()
                 .and_then(gtk::ListItem::child)
             {
+                clear_thumb_token(&tab, &row);
                 tab.item_positions.borrow_mut().remove(&row);
             }
         }
@@ -377,6 +438,7 @@ pub fn grid_factory(tab: &Rc<FileTab>, app: &Rc<FileApp>) -> gtk::SignalListItem
                 .downcast_ref::<gtk::ListItem>()
                 .and_then(gtk::ListItem::child)
             {
+                clear_thumb_token(&tab, &cell);
                 tab.item_positions.borrow_mut().remove(&cell);
             }
         }
@@ -434,6 +496,7 @@ pub fn compact_factory(tab: &Rc<FileTab>) -> gtk::SignalListItemFactory {
                 .downcast_ref::<gtk::ListItem>()
                 .and_then(gtk::ListItem::child)
             {
+                clear_thumb_token(&tab, &cell);
                 tab.item_positions.borrow_mut().remove(&cell);
             }
         }

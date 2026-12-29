@@ -1,7 +1,7 @@
 //! Safe file copy and cross-device move (pure Rust replacement for `plume-transfer.c`).
 
 use gtk::{gio, glib, prelude::*};
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+use std::{fs, path::Path};
 
 const ATTRIBUTES: &str = "standard::type,id::file,etag::value,unix::mode";
 
@@ -56,7 +56,11 @@ pub fn sync_path(path: &Path) -> Result<(), glib::Error> {
     let meta = fs::symlink_metadata(path).map_err(io_to_glib)?;
     if meta.file_type().is_file() {
         let file = fs::File::open(path).map_err(io_to_glib)?;
-        file.sync_all().map_err(io_to_glib)?;
+        match file.sync_all() {
+            Ok(()) => {}
+            Err(err) if matches!(err.raw_os_error(), Some(22 | 30 | 95 | 9)) => {}
+            Err(err) => return Err(io_to_glib(err)),
+        }
     } else if meta.file_type().is_dir() {
         sync_dir(path)?;
     }
@@ -151,26 +155,36 @@ fn copy_tree<F: FnMut(i64, i64)>(
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
             Some(cancel),
         )?;
-        if target.is_native() {
+        let native_path = if target.is_native() {
             let path = target.path().ok_or_else(|| {
                 glib::Error::new(
                     gio::IOErrorEnum::InvalidArgument,
                     "Некорректная папка назначения.",
                 )
             })?;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .map_err(io_to_glib)?;
+            fs::create_dir(&path).map_err(io_to_glib)?;
+            Some(path)
         } else {
             target.make_directory(Some(cancel))?;
-        }
-        while let Some(child) = files.next_file(Some(cancel))? {
-            let from = files.child(&child);
-            let to = target.child(child.name());
-            copy_tree(copied, &from, &to, &child, cancel, progress)?;
-        }
-        if let (false, Some(err)) = files.close(Some(cancel)) {
+            None
+        };
+        let copy_children = (|| -> Result<(), glib::Error> {
+            while let Some(child) = files.next_file(Some(cancel))? {
+                let from = files.child(&child);
+                let to = target.child(child.name());
+                copy_tree(copied, &from, &to, &child, cancel, progress)?;
+            }
+            if let (false, Some(err)) = files.close(Some(cancel)) {
+                return Err(err);
+            }
+            Ok(())
+        })();
+        if let Err(err) = copy_children {
+            if let Some(ref path) = native_path {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = target.delete(gio::Cancellable::NONE);
+            }
             return Err(err);
         }
         let _ = source.copy_attributes(
@@ -178,9 +192,7 @@ fn copy_tree<F: FnMut(i64, i64)>(
             gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
             Some(cancel),
         );
-        if target.is_native()
-            && let Some(path) = target.path()
-        {
+        if let Some(path) = native_path {
             sync_dir(&path)?;
         }
     } else if ftype == gio::FileType::Regular || ftype == gio::FileType::SymbolicLink {
@@ -281,7 +293,7 @@ pub fn transfer_file<F: FnMut(i64, i64)>(
     let mut copied = is_move.then(Vec::new);
     copy_tree(&mut copied, source, destination, &info, cancel, &mut progress)?;
     if let Some(items) = copied {
-        for item in items {
+        for item in &items {
             unchanged(
                 &item.source,
                 item.source_id.as_deref(),
@@ -296,6 +308,8 @@ pub fn transfer_file<F: FnMut(i64, i64)>(
                 item.directory,
                 cancel,
             )?;
+        }
+        for item in items {
             item.source.delete(Some(cancel))?;
         }
     }

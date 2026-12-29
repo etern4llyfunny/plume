@@ -175,9 +175,11 @@ impl Dock {
             dock,
             move |win| {
                 if let Some(surface) = win.surface() {
-                    let dock_enter = dock.clone();
+                    let dock_enter = Rc::downgrade(&dock);
                     surface.connect_enter_monitor(move |_, _| {
-                        dock_enter.configure();
+                        if let Some(d) = dock_enter.upgrade() {
+                            d.configure();
+                        }
                     });
                 }
             }

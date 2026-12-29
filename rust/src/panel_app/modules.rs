@@ -14,7 +14,6 @@ use std::{
     ffi::{CStr, CString, c_char, c_int},
     fs,
     rc::Rc,
-    time::Duration,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -70,9 +69,17 @@ pub struct DiskSnapshot {
     pub path: String,
 }
 
+type TaskbarKey = (
+    String,
+    usize,
+    i32,
+    Vec<(toplevel::Id, String, String, bool, bool)>,
+);
+
 pub struct PanelWidgets {
     pub ws_buttons: Vec<(i64, gtk::Button)>,
     pub taskbar_box: Option<gtk::Box>,
+    pub taskbar_rendered: RefCell<Option<TaskbarKey>>,
     pub clock_label: Option<gtk::Label>,
     pub mem_btn: Option<gtk::Button>,
     pub cpu_btn: Option<gtk::Button>,
@@ -98,6 +105,7 @@ impl PanelWidgets {
         Self {
             ws_buttons: Vec::new(),
             taskbar_box: None,
+            taskbar_rendered: RefCell::new(None),
             clock_label: None,
             mem_btn: None,
             cpu_btn: None,
@@ -137,6 +145,8 @@ pub struct SharedData {
     pub sound: RefCell<Option<Sound>>,
     pub tracker: RefCell<Option<Tracker>>,
     pub on_update: RefCell<Option<Rc<dyn Fn()>>>,
+    ipc_in_flight: Cell<bool>,
+    ipc_pending: Cell<bool>,
     pub tray: Rc<TrayHost>,
     pub mpris: Rc<MprisClient>,
 }
@@ -160,6 +170,8 @@ impl SharedData {
             sound: RefCell::new(None),
             tracker: RefCell::new(None),
             on_update: RefCell::new(None),
+            ipc_in_flight: Cell::new(false),
+            ipc_pending: Cell::new(false),
             tray,
             mpris,
         }
@@ -238,6 +250,7 @@ impl SharedData {
         let vals: Vec<u64> = first
             .split_whitespace()
             .skip(1)
+            .take(8)
             .filter_map(|v| v.parse().ok())
             .collect();
         if vals.len() < 4 {
@@ -288,11 +301,11 @@ impl SharedData {
             return;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("BAT") {
+            let p = entry.path();
+            let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
+            if kind.trim() != "Battery" {
                 continue;
             }
-            let p = entry.path();
             let cap = fs::read_to_string(p.join("capacity"))
                 .ok()
                 .and_then(|s| s.trim().parse::<i64>().ok());
@@ -338,15 +351,15 @@ impl SharedData {
         self.backlight.borrow_mut().present = false;
     }
 
-    pub fn refresh_workspace_and_kbd(&self) {
-        if let Ok(reply) = call("window-rules/get-focused-output", None)
+    fn fetch_workspace_and_kbd() -> (Option<i64>, KbdSnapshot) {
+        let ws = if let Ok(reply) = call("window-rules/get-focused-output", None)
             && let Some(x) = reply
                 .get("info")
                 .and_then(|i| i.get("workspace"))
                 .and_then(|w| w.get("x"))
                 .and_then(Value::as_i64)
         {
-            self.active_ws.set(x.clamp(0, 4));
+            Some(x.clamp(0, 4))
         } else if let Ok(outputs) = call("window-rules/list-outputs", None)
             && let Some(x) = outputs
                 .as_array()
@@ -355,10 +368,12 @@ impl SharedData {
                 .and_then(|w| w.get("x"))
                 .and_then(Value::as_i64)
         {
-            self.active_ws.set(x.clamp(0, 4));
-        }
+            Some(x.clamp(0, 4))
+        } else {
+            None
+        };
 
-        if let Ok(info) = call("plume/get-keyboard", None) {
+        let kbd = if let Ok(info) = call("plume/get-keyboard", None) {
             let code = info
                 .get("code")
                 .and_then(Value::as_str)
@@ -371,20 +386,51 @@ impl SharedData {
                 .unwrap_or("Неизвестно")
                 .to_owned();
             let caps = info.get("caps").and_then(Value::as_bool).unwrap_or(false);
-            *self.kbd.borrow_mut() = KbdSnapshot {
+            KbdSnapshot {
                 code,
                 name,
                 caps,
                 available: true,
-            };
+            }
         } else {
-            *self.kbd.borrow_mut() = KbdSnapshot {
+            KbdSnapshot {
                 code: "?".into(),
                 name: "Раскладка недоступна".into(),
                 caps: false,
                 available: false,
-            };
+            }
+        };
+        (ws, kbd)
+    }
+
+    pub fn refresh_workspace_and_kbd_async(self: &Rc<Self>) {
+        if self.ipc_in_flight.get() {
+            self.ipc_pending.set(true);
+            return;
         }
+        self.ipc_in_flight.set(true);
+        self.ipc_pending.set(false);
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let res = gio::spawn_blocking(Self::fetch_workspace_and_kbd).await;
+            let Some(data) = weak.upgrade() else {
+                return;
+            };
+            data.ipc_in_flight.set(false);
+            if let Ok((ws, kbd)) = res {
+                if let Some(x) = ws {
+                    data.active_ws.set(x);
+                }
+                *data.kbd.borrow_mut() = kbd;
+                let cb = data.on_update.borrow().clone();
+                if let Some(f) = cb {
+                    f();
+                }
+            }
+            if data.ipc_pending.replace(false) {
+                data.refresh_workspace_and_kbd_async();
+            }
+        });
     }
 
     pub fn sample_net_fallback(&self) {
@@ -460,14 +506,35 @@ impl SharedData {
     }
 }
 
+fn split_nmcli_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::with_capacity(4);
+    let mut cur = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            } else {
+                cur.push('\\');
+            }
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
 pub fn parse_nmcli_status(text: &str) -> NetSnapshot {
     let mut eth: Option<(String, String)> = None;
     for line in text.lines() {
-        let mut parts = line.splitn(4, ':');
-        let typ = parts.next().unwrap_or("");
-        let state = parts.next().unwrap_or("");
-        let conn = parts.next().unwrap_or("");
-        let dev = parts.next().unwrap_or("");
+        let parts = split_nmcli_fields(line);
+        let typ = parts.first().map(String::as_str).unwrap_or("");
+        let state = parts.get(1).map(String::as_str).unwrap_or("");
+        let conn = parts.get(2).map(String::as_str).unwrap_or("");
+        let dev = parts.get(3).map(String::as_str).unwrap_or("");
         if state != "connected" {
             continue;
         }
@@ -514,8 +581,12 @@ fn read_temperature_c() -> Option<i64> {
         if !name.starts_with("thermal_zone") {
             continue;
         }
-        let raw = fs::read_to_string(entry.path().join("temp")).ok()?;
-        let milli = raw.trim().parse::<i64>().ok()?;
+        let Ok(raw) = fs::read_to_string(entry.path().join("temp")) else {
+            continue;
+        };
+        let Ok(milli) = raw.trim().parse::<i64>() else {
+            continue;
+        };
         if (1000..=150_000).contains(&milli) {
             let c = (milli as f64 / 1000.0).round() as i64;
             best = Some(best.map_or(c, |b| b.max(c)));
@@ -1046,19 +1117,13 @@ pub fn build_module(
             let btn = make_mod_button("plume-panel-kbd");
             let shared_w = Rc::downgrade(shared);
             btn.connect_clicked(move |_| {
-                let _ = call("plume/next-layout", None);
-                if let Some(s) = shared_w.upgrade() {
-                    let s2 = Rc::downgrade(&s);
-                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
-                        if let Some(s) = s2.upgrade() {
-                            s.refresh_workspace_and_kbd();
-                            let cb = s.on_update.borrow().clone();
-                            if let Some(f) = cb {
-                                f();
-                            }
-                        }
-                    });
-                }
+                let s2 = shared_w.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let _ = gio::spawn_blocking(|| call("plume/next-layout", None)).await;
+                    if let Some(s) = s2.upgrade() {
+                        s.refresh_workspace_and_kbd_async();
+                    }
+                });
             });
             widgets.kbd_btn = Some(btn.clone());
             Some(btn.upcast())
@@ -1179,7 +1244,7 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
         set_class(btn, "active", active);
     }
 
-    // Taskbar (character-safe truncation, respects dock-hidden coupling!)
+    // Taskbar (character-safe truncation, respects dock-hidden coupling and diffs state)
     if let Some(ref bx) = widgets.taskbar_box {
         let show_tb = if cfg.taskbar_only_when_dock_hidden {
             shared.dock_hidden.get()
@@ -1188,78 +1253,96 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
         };
         bx.set_visible(show_tb);
         if show_tb {
-            while let Some(child) = bx.first_child() {
-                bx.remove(&child);
-            }
             let windows: Vec<toplevel::Window> = shared
                 .tracker
                 .borrow()
                 .as_ref()
                 .map(Tracker::windows)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w.parent.is_none() && w.app_id != "xdg-desktop-portal-gtk")
+                .collect();
             let tb_style = cfg.taskbar_style.as_str();
             let max_len = cfg.taskbar_max_len.clamp(8, 40) as usize;
             let icon_px = (18.0 * scale_f).round().max(12.0) as i32;
-            let display = WidgetExt::display(bx);
-            let theme = gtk::IconTheme::for_display(&display);
-
-            for win in windows {
-                let btn = gtk::Button::new();
-                btn.add_css_class("plume-panel-task");
-                btn.set_has_frame(false);
-                btn.set_can_focus(false);
-                set_class(&btn, "active", win.active);
-                set_class(&btn, "minimized", win.minimized);
-                btn.set_tooltip_text(Some(&win.title));
-
-                let raw_title = if win.title.is_empty() {
-                    &win.app_id
-                } else {
-                    &win.title
-                };
-                let short_title = truncate_chars(raw_title, max_len);
-                let row = gtk::Box::new(Orientation::Horizontal, 6);
-                row.set_valign(Align::Center);
-                if matches!(tb_style, "icons" | "both") || vertical {
-                    row.append(&desktop_icon_for_app(&theme, &win.app_id, icon_px));
+            let key: TaskbarKey = (
+                tb_style.to_owned(),
+                max_len,
+                icon_px,
+                windows
+                    .iter()
+                    .map(|w| (w.id, w.app_id.clone(), w.title.clone(), w.active, w.minimized))
+                    .collect(),
+            );
+            if widgets.taskbar_rendered.borrow().as_ref() != Some(&key) {
+                widgets.taskbar_rendered.replace(Some(key));
+                while let Some(child) = bx.first_child() {
+                    bx.remove(&child);
                 }
-                if matches!(tb_style, "titles" | "both") && !vertical {
-                    let lbl = gtk::Label::new(Some(&short_title));
-                    lbl.set_ellipsize(pango::EllipsizeMode::None);
-                    row.append(&lbl);
-                }
-                btn.set_child(Some(&row));
+                let display = WidgetExt::display(bx);
+                let theme = gtk::IconTheme::for_display(&display);
 
-                let win_id = win.id;
-                let was_active = win.active;
-                let was_min = win.minimized;
-                let s_click = Rc::downgrade(shared);
-                btn.connect_clicked(move |_| {
-                    if let Some(s) = s_click.upgrade()
-                        && let Some(ref tracker) = *s.tracker.borrow()
-                    {
-                        if was_min {
-                            tracker.minimize(win_id, false);
-                            tracker.activate(win_id);
-                        } else if was_active {
-                            tracker.minimize(win_id, true);
-                        } else {
-                            tracker.activate(win_id);
+                for win in windows {
+                    let btn = gtk::Button::new();
+                    btn.add_css_class("plume-panel-task");
+                    btn.set_has_frame(false);
+                    btn.set_can_focus(false);
+                    set_class(&btn, "active", win.active);
+                    set_class(&btn, "minimized", win.minimized);
+                    btn.set_tooltip_text(Some(&win.title));
+
+                    let raw_title = if win.title.is_empty() {
+                        &win.app_id
+                    } else {
+                        &win.title
+                    };
+                    let short_title = truncate_chars(raw_title, max_len);
+                    let row = gtk::Box::new(Orientation::Horizontal, 6);
+                    row.set_valign(Align::Center);
+                    if matches!(tb_style, "icons" | "both") || vertical {
+                        row.append(&desktop_icon_for_app(&theme, &win.app_id, icon_px));
+                    }
+                    if matches!(tb_style, "titles" | "both") && !vertical {
+                        let lbl = gtk::Label::new(Some(&short_title));
+                        lbl.set_ellipsize(pango::EllipsizeMode::None);
+                        row.append(&lbl);
+                    }
+                    btn.set_child(Some(&row));
+
+                    let win_id = win.id;
+                    let s_click = Rc::downgrade(shared);
+                    btn.connect_clicked(move |_| {
+                        if let Some(s) = s_click.upgrade()
+                            && let Some(ref tracker) = *s.tracker.borrow()
+                        {
+                            let cur = tracker.windows().into_iter().find(|w| w.id == win_id);
+                            if let Some(w) = cur {
+                                if w.minimized {
+                                    tracker.minimize(win_id, false);
+                                    tracker.activate(win_id);
+                                } else if w.active {
+                                    tracker.minimize(win_id, true);
+                                } else {
+                                    tracker.activate(win_id);
+                                }
+                            } else {
+                                tracker.activate(win_id);
+                            }
                         }
-                    }
-                });
-                let mid = gtk::GestureClick::new();
-                mid.set_button(2);
-                let s_mid = Rc::downgrade(shared);
-                mid.connect_pressed(move |_, _, _, _| {
-                    if let Some(s) = s_mid.upgrade()
-                        && let Some(ref tracker) = *s.tracker.borrow()
-                    {
-                        tracker.close(win_id);
-                    }
-                });
-                btn.add_controller(mid);
-                bx.append(&btn);
+                    });
+                    let mid = gtk::GestureClick::new();
+                    mid.set_button(2);
+                    let s_mid = Rc::downgrade(shared);
+                    mid.connect_pressed(move |_, _, _, _| {
+                        if let Some(s) = s_mid.upgrade()
+                            && let Some(ref tracker) = *s.tracker.borrow()
+                        {
+                            tracker.close(win_id);
+                        }
+                    });
+                    btn.add_controller(mid);
+                    bx.append(&btn);
+                }
             }
         }
     }

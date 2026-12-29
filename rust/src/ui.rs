@@ -10,7 +10,7 @@ use gtk::{
 use std::{
     ffi::{CStr, OsStr, c_int},
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     ptr,
 };
@@ -101,10 +101,17 @@ pub fn set_pref_str(file: &str, key: &str, value: &str) -> Result<(), glib::Erro
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(&lock_path)
         .ok();
     if let Some(ref f) = lock_file {
-        let _ = rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive);
+        loop {
+            match rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
     }
     let old = match fs::read_to_string(&path) {
         Ok(content) => content,
@@ -310,8 +317,11 @@ pub fn set_wallpaper(path: &str) -> Result<(), glib::Error> {
             ));
         }
         if crate::wallpaper::classify_wallpaper(p).is_animated() {
+            let src = p.to_path_buf();
             let cfg = crate::wallpaper::WallpaperConfig::load();
-            let _ = crate::wallpaper::extract_poster(p, &cfg);
+            std::thread::spawn(move || {
+                let _ = crate::wallpaper::extract_poster(&src, &cfg);
+            });
         }
     }
     let dir = glib::user_config_dir().join("plume");

@@ -9,6 +9,10 @@ const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 
+fn child_at(v: &glib::Variant, idx: usize) -> Option<glib::Variant> {
+    (v.is_container() && idx < v.n_children()).then(|| v.child_value(idx))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaState {
     pub bus_name: String,
@@ -89,11 +93,15 @@ impl MprisClient {
             gio::DBusSignalFlags::NONE,
             move |conn, _, _, _, _, params| {
                 let Some(client) = w1.upgrade() else { return };
-                let name = params.child_value(0).get::<String>().unwrap_or_default();
+                let name = child_at(params, 0)
+                    .and_then(|v| v.get::<String>())
+                    .unwrap_or_default();
                 if !name.starts_with(MPRIS_PREFIX) {
                     return;
                 }
-                let new_owner = params.child_value(2).get::<String>().unwrap_or_default();
+                let new_owner = child_at(params, 2)
+                    .and_then(|v| v.get::<String>())
+                    .unwrap_or_default();
                 let removed_active = {
                     let mut inner = client.inner.borrow_mut();
                     if new_owner.is_empty() {
@@ -127,7 +135,9 @@ impl MprisClient {
             gio::DBusSignalFlags::NONE,
             move |conn, _, _, _, _, params| {
                 let Some(client) = w2.upgrade() else { return };
-                let iface = params.child_value(0).get::<String>().unwrap_or_default();
+                let iface = child_at(params, 0)
+                    .and_then(|v| v.get::<String>())
+                    .unwrap_or_default();
                 if iface == PLAYER_IFACE {
                     client.refresh_all(conn);
                 }
@@ -154,7 +164,7 @@ impl MprisClient {
             move |res| {
                 let Some(client) = weak.upgrade() else { return };
                 let Ok(val) = res else { return };
-                if let Some(names) = val.child_value(0).get::<Vec<String>>() {
+                if let Some(names) = child_at(&val, 0).and_then(|v| v.get::<Vec<String>>()) {
                     let players: Vec<String> = names
                         .into_iter()
                         .filter(|n| n.starts_with(MPRIS_PREFIX))
@@ -190,34 +200,48 @@ impl MprisClient {
                 move |res| {
                     let Some(client) = weak.upgrade() else { return };
                     let Ok(val) = res else { return };
-                    let dict = val.child_value(0);
+                    let Some(dict) = child_at(&val, 0) else {
+                        return;
+                    };
                     let mut st = MediaState {
                         bus_name: bus_cb.clone(),
                         ..MediaState::default()
                     };
-                    for i in 0..dict.n_children() {
-                        let kv = dict.child_value(i);
-                        let key = kv.child_value(0).get::<String>().unwrap_or_default();
-                        let v = kv.child_value(1).as_variant().unwrap_or_else(|| kv.child_value(1));
-                        match key.as_str() {
-                            "PlaybackStatus" => {
-                                st.playing = v.get::<String>().as_deref() == Some("Playing");
-                            }
-                            "Metadata" => {
-                                for j in 0..v.n_children() {
-                                    let mv = v.child_value(j);
-                                    let mk = mv.child_value(0).get::<String>().unwrap_or_default();
-                                    let inner = mv.child_value(1).as_variant().unwrap_or_else(|| mv.child_value(1));
-                                    if mk == "xesam:title" {
-                                        st.title = inner.get::<String>().unwrap_or_default();
-                                    } else if mk == "xesam:artist"
-                                        && let Some(list) = inner.get::<Vec<String>>()
-                                    {
-                                        st.artist = list.join(", ");
+                    if dict.is_container() {
+                        for i in 0..dict.n_children() {
+                            let kv = dict.child_value(i);
+                            let key = child_at(&kv, 0)
+                                .and_then(|v| v.get::<String>())
+                                .unwrap_or_default();
+                            let Some(raw_v) = child_at(&kv, 1) else {
+                                continue;
+                            };
+                            let v = raw_v.as_variant().unwrap_or(raw_v);
+                            match key.as_str() {
+                                "PlaybackStatus" => {
+                                    st.playing = v.get::<String>().as_deref() == Some("Playing");
+                                }
+                                "Metadata" if v.is_container() => {
+                                    for j in 0..v.n_children() {
+                                        let mv = v.child_value(j);
+                                        let mk = child_at(&mv, 0)
+                                            .and_then(|v| v.get::<String>())
+                                            .unwrap_or_default();
+                                        let Some(raw_inner) = child_at(&mv, 1) else {
+                                            continue;
+                                        };
+                                        let inner = raw_inner.as_variant().unwrap_or(raw_inner);
+                                        if mk == "xesam:title" {
+                                            st.title = inner.get::<String>().unwrap_or_default();
+                                        } else if mk == "xesam:artist"
+                                            && let Some(list) = inner.get::<Vec<String>>()
+                                        {
+                                            st.artist = list.join(", ");
+                                        }
                                     }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                     let changed = {

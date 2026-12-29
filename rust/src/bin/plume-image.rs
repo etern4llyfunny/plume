@@ -22,9 +22,21 @@ fn clamp_zoom(zoom: f64, factor: f64) -> f64 {
     }
 }
 
-fn rotate_rgba_cw(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
-    let new_stride = height * 4;
-    let mut dst = vec![0u8; width * new_stride];
+fn rotate_rgba_cw(src: &[u8], width: usize, height: usize, stride: usize) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = width.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let needed_src = (height - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+    if src.len() < needed_src {
+        return None;
+    }
+    let new_stride = height.checked_mul(4)?;
+    let total = width.checked_mul(new_stride)?;
+    let mut dst = vec![0u8; total];
     for y in 0..height {
         for x in 0..width {
             let from = y * stride + x * 4;
@@ -32,32 +44,53 @@ fn rotate_rgba_cw(src: &[u8], width: usize, height: usize, stride: usize) -> Vec
             dst[to..to + 4].copy_from_slice(&src[from..from + 4]);
         }
     }
-    dst
+    Some(dst)
 }
 
-fn rotate_texture_cw(texture: &gdk::Texture) -> Option<gdk::Texture> {
-    let width = usize::try_from(texture.width()).ok()?;
-    let height = usize::try_from(texture.height()).ok()?;
+fn rotate_texture_cw_async(
+    texture: &gdk::Texture,
+    on_done: impl FnOnce(Option<gdk::Texture>) + 'static,
+) {
+    let (Ok(width), Ok(height)) = (
+        usize::try_from(texture.width()),
+        usize::try_from(texture.height()),
+    ) else {
+        on_done(None);
+        return;
+    };
     if width == 0 || height == 0 {
-        return None;
+        on_done(None);
+        return;
     }
+    let (Ok(new_width), Ok(new_height)) = (i32::try_from(height), i32::try_from(width)) else {
+        on_done(None);
+        return;
+    };
+    let Some(new_stride) = height.checked_mul(4) else {
+        on_done(None);
+        return;
+    };
     let mut downloader = gdk::TextureDownloader::new(texture);
     downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
     let (bytes, stride) = downloader.download_bytes();
-    let rotated = rotate_rgba_cw(&bytes, width, height, stride);
-    let new_width = i32::try_from(height).ok()?;
-    let new_height = i32::try_from(width).ok()?;
-    let new_stride = height * 4;
-    Some(
-        gdk::MemoryTexture::new(
-            new_width,
-            new_height,
-            gdk::MemoryFormat::R8g8b8a8,
-            &glib::Bytes::from_owned(rotated),
-            new_stride,
-        )
-        .upcast(),
-    )
+    let raw = bytes.to_vec();
+    glib::MainContext::default().spawn_local(async move {
+        let rotated = gio::spawn_blocking(move || rotate_rgba_cw(&raw, width, height, stride))
+            .await
+            .ok()
+            .flatten();
+        let out = rotated.map(|pixels| {
+            gdk::MemoryTexture::new(
+                new_width,
+                new_height,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_owned(pixels),
+                new_stride,
+            )
+            .upcast()
+        });
+        on_done(out);
+    });
 }
 
 fn view_center(adj: &gtk::Adjustment) -> f64 {
@@ -302,12 +335,22 @@ impl ImageApp {
         self.render();
     }
 
-    fn rotate(&self) {
-        let rotated = self.texture.borrow().as_ref().and_then(rotate_texture_cw);
-        if let Some(texture) = rotated {
-            self.texture.replace(Some(texture));
-            self.render();
-        }
+    fn rotate(self: &Rc<Self>) {
+        let Some(tex) = self.texture.borrow().clone() else {
+            return;
+        };
+        let expected_path = self.path.borrow().clone();
+        let weak = Rc::downgrade(self);
+        rotate_texture_cw_async(&tex, move |rotated| {
+            let (Some(app), Some(texture)) = (weak.upgrade(), rotated) else {
+                return;
+            };
+            if *app.path.borrow() != expected_path {
+                return;
+            }
+            app.texture.replace(Some(texture));
+            app.render();
+        });
     }
 
     fn set_wallpaper(&self) {
@@ -662,9 +705,11 @@ mod tests {
         // After 90° CW: 3x2 image:
         // row 0: 5, 3, 1
         // row 1: 6, 4, 2
-        let rotated = rotate_rgba_cw(&src, 2, 3, 8);
+        let rotated = rotate_rgba_cw(&src, 2, 3, 8).expect("valid buffer");
         let ids: Vec<u8> = rotated.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
         assert_eq!(ids, [5, 3, 1, 6, 4, 2]);
+        assert!(rotate_rgba_cw(&src, 2, 3, 16).is_none());
+        assert!(rotate_rgba_cw(&src, 0, 3, 8).is_none());
     }
 
     #[test]

@@ -400,7 +400,7 @@ pub fn update_wall_preview(app: &SettingsApp) {
             "Перо · меняется вместе с темой".to_owned(),
         ),
     };
-    let kind = plume::wallpaper::classify_wallpaper(Path::new(&path));
+    let kind_fast = plume::wallpaper::classify_by_extension(Path::new(&path));
     if custom.is_some() {
         let root = plume::root_dir();
         for (file, label) in WALLPAPER_FILES.iter().zip(WALLPAPER_TITLES) {
@@ -409,30 +409,81 @@ pub fn update_wall_preview(app: &SettingsApp) {
                 title = (*label).to_owned();
             }
         }
-        if kind.is_animated() {
-            if let Some(info) = plume::wallpaper::probe_media(Path::new(&path)) {
-                title = format!("{title}  ·  {}", info.summary(Path::new(&path), kind));
-            } else {
-                title = format!("{title}  ·  {}", kind.label_ru());
-            }
+    }
+    let needs_bg_probe = custom.is_some()
+        && matches!(
+            kind_fast,
+            None | Some(plume::wallpaper::WallpaperKind::Video)
+                | Some(plume::wallpaper::WallpaperKind::AnimatedImage)
+        );
+    if !needs_bg_probe {
+        if app.cur_wall.borrow().as_deref() != Some(path.as_str()) {
+            app.cur_wall.replace(Some(path.clone()));
+            wall_pic.set_filename(Some(&path));
         }
+        if let Some(lbl) = app.wall_path_lbl.borrow().as_ref() {
+            lbl.set_text(&title);
+            lbl.set_tooltip_text(Some(&path));
+        }
+        return;
     }
-    let preview_path = if kind.is_animated() {
-        let wcfg = plume::wallpaper::WallpaperConfig::load();
-        plume::wallpaper::poster_for_source(Path::new(&path), &wcfg)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone())
-    } else {
-        path.clone()
+
+    let initial_title = match kind_fast {
+        Some(k) => format!("{title}  ·  {}", k.label_ru()),
+        None => title.clone(),
     };
-    if app.cur_wall.borrow().as_deref() != Some(path.as_str()) {
+    let changed = app.cur_wall.borrow().as_deref() != Some(path.as_str());
+    if changed {
         app.cur_wall.replace(Some(path.clone()));
-        wall_pic.set_filename(Some(&preview_path));
     }
-    if let Some(lbl) = app.wall_path_lbl.borrow().as_ref() {
-        lbl.set_text(&title);
+    let lbl_opt = app.wall_path_lbl.borrow().clone();
+    if let Some(ref lbl) = lbl_opt {
+        lbl.set_text(&initial_title);
         lbl.set_tooltip_text(Some(&path));
     }
+    let pic_weak = wall_pic.downgrade();
+    let lbl_weak = lbl_opt.as_ref().map(|l| l.downgrade());
+    let path_bg = path.clone();
+    let base_title = title;
+    glib::MainContext::default().spawn_local(async move {
+        let res = gio::spawn_blocking(move || {
+            let p = Path::new(&path_bg);
+            let kind = plume::wallpaper::classify_wallpaper(p);
+            let full_title = if kind.is_animated() {
+                if let Some(info) = plume::wallpaper::probe_media(p) {
+                    format!("{base_title}  ·  {}", info.summary(p, kind))
+                } else {
+                    format!("{base_title}  ·  {}", kind.label_ru())
+                }
+            } else {
+                base_title
+            };
+            let preview_path = if kind.is_animated() {
+                let wcfg = plume::wallpaper::WallpaperConfig::load();
+                plume::wallpaper::poster_for_source(p, &wcfg)
+                    .map(|poster| poster.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_bg.clone())
+            } else {
+                path_bg.clone()
+            };
+            (path_bg, preview_path, full_title)
+        })
+        .await;
+        let Ok((orig_path, preview_path, full_title)) = res else {
+            return;
+        };
+        if let Some(ref lw) = lbl_weak
+            && let Some(lbl) = lw.upgrade()
+        {
+            if lbl.tooltip_text().as_deref() != Some(orig_path.as_str()) {
+                return;
+            }
+            lbl.set_text(&full_title);
+        }
+        if let Some(pic) = pic_weak.upgrade() {
+            pic.set_filename(Some(&preview_path));
+        }
+    });
 }
 
 fn apply_wallpaper(app: &SettingsApp, path: Option<&str>, save_custom: bool) {
@@ -632,6 +683,19 @@ fn sync_panel_widgets_from_cfg(app: &SettingsApp, cfg: &plume::panel::PanelConfi
     ) {
         dd.set_selected(idx as u32);
     }
+    app.panel_logo_file.replace(
+        cfg.logo_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    );
+    let norm_logo = normalize_panel_logo(Some(&cfg.logo));
+    if let (Some(dd), Some(idx)) = (
+        app.panel_logo.borrow().as_ref(),
+        PANEL_LOGO_IDS.iter().position(|id| *id == norm_logo),
+    ) {
+        dd.set_selected(idx as u32);
+    }
+    update_logo_preview(app);
     if let Some(sc) = app.panel_scale.borrow().as_ref() {
         sc.set_value(cfg.scale as f64);
     }
@@ -695,8 +759,33 @@ fn sync_panel_widgets_from_cfg(app: &SettingsApp, cfg: &plume::panel::PanelConfi
     }
 }
 
-fn apply_windows_profile(app: &Rc<SettingsApp>, shape: Option<&str>, radius: Option<i64>, act: Option<i64>, inact: Option<i64>) {
+fn apply_windows_profile(
+    app: &Rc<SettingsApp>,
+    shape: Option<&str>,
+    radius: Option<i64>,
+    act: Option<i64>,
+    inact: Option<i64>,
+    shape_mask: Option<&str>,
+    shape_mask_rev: Option<i64>,
+) {
     app.win_loading.set(true);
+    if let Some(mask_str) = shape_mask
+        && let Some(src_mask) = valid_shape_mask_path(Some(mask_str))
+    {
+        let dest_mask = shape_editor::default_mask_path();
+        if src_mask != dest_mask
+            && let Some(parent) = dest_mask.parent()
+        {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::copy(&src_mask, &dest_mask);
+        }
+        let next_rev = shape_mask_rev
+            .unwrap_or_else(|| app.win_mask_rev.get().saturating_add(1))
+            .clamp(0, 2_000_000_000);
+        app.win_mask_rev.set(next_rev);
+    } else if let Some(rev) = shape_mask_rev {
+        app.win_mask_rev.set(rev.clamp(0, 2_000_000_000));
+    }
     if let Some(v) = act
         && let Some(sc) = app.win_active_opacity.borrow().as_ref()
     {
@@ -779,6 +868,8 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                         profile.win_radius,
                         profile.win_active_opacity,
                         profile.win_inactive_opacity,
+                        None,
+                        None,
                     );
                 }
                 if save_and_apply_theme(&app) {
@@ -862,6 +953,8 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                         num("corner_radius"),
                         num("active_opacity"),
                         num("inactive_opacity"),
+                        get("shape_mask"),
+                        num("shape_mask_rev"),
                     );
                 }
                 if !save_and_apply_theme(&app) {

@@ -196,12 +196,86 @@ pub fn write_bytes_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_dir_0700(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
-    Ok(true)
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".plume-tmp-{}-{}",
+        std::process::id(),
+        glib::uuid_string_random()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all().or_else(|_| file.flush())?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res.map(|()| true)
+}
+
+/// Spawn `cmd`, drain stdout (and optionally stderr) concurrently so pipes never
+/// deadlock, and enforce `timeout` by killing and reaping the child.
+pub fn run_command_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err("Превышено время ожидания команды".to_owned());
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 pub fn replace_svg_hex_colors(svg: &str, replacement: &str) -> String {
@@ -454,6 +528,7 @@ pub struct IniDoc {
 impl IniDoc {
     pub fn parse(text: &str) -> Self {
         let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut current: Option<usize> = None;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -461,12 +536,16 @@ impl IniDoc {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 let name = line[1..line.len() - 1].trim().to_owned();
-                if !sections.iter().any(|(s, _)| s == &name) {
+                if let Some(idx) = sections.iter().position(|(s, _)| s == &name) {
+                    current = Some(idx);
+                } else {
                     sections.push((name, Vec::new()));
+                    current = Some(sections.len() - 1);
                 }
             } else if let Some((k, v)) = raw_line.split_once('=')
-                && let Some((_, entries)) = sections.last_mut()
+                && let Some(idx) = current
             {
+                let entries = &mut sections[idx].1;
                 let key = k.trim().to_owned();
                 let val = v.trim().to_owned();
                 if let Some((_, slot)) = entries.iter_mut().find(|(ek, _)| ek == &key) {
@@ -592,9 +671,40 @@ fn valid_cursor_theme(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '+' | ' ' | '-'))
 }
 
+fn parse_env_file(path: &Path) -> HashMap<String, String> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut values = HashMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((key, rest)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let rest = rest.trim();
+        let val = if let Some(after_q) = rest.strip_prefix('"') {
+            after_q.split('"').next().unwrap_or("")
+        } else if let Some(after_q) = rest.strip_prefix('\'') {
+            after_q.split('\'').next().unwrap_or("")
+        } else {
+            rest.split('#').next().unwrap_or("").trim()
+        };
+        values.insert(key.to_owned(), val.to_owned());
+    }
+    values
+}
+
 pub fn keyboard_settings() -> (String, String) {
-    let defaults = preferences("/etc/environment");
-    let custom = preferences("keyboard.env");
+    let defaults = parse_env_file(Path::new("/etc/environment"));
+    let custom = parse_env_file(&config_dir().join("keyboard.env"));
     let get = |name: &str| -> String {
         let raw = custom
             .get(name)
@@ -664,11 +774,16 @@ fn input_options() -> (Vec<(String, String)>, bool) {
 }
 
 fn wayfire_color(hex: &str, section: &str) -> String {
+    let bytes = hex.as_bytes();
+    let valid = bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(u8::is_ascii_hexdigit);
+    let safe_hex = if valid { hex } else { "#16181c" };
     if section == "gtkdecor" {
-        return format!("{hex}ff");
+        return format!("{safe_hex}ff");
     }
     let comp = |idx: usize| -> f64 {
-        u8::from_str_radix(&hex[idx..idx + 2], 16).unwrap_or(0) as f64 / 255.0
+        u8::from_str_radix(&safe_hex[idx..idx + 2], 16).unwrap_or(0) as f64 / 255.0
     };
     format!(
         "{:.3} {:.3} {:.3} 1.000",
@@ -769,11 +884,14 @@ fn parse_randr_outputs(raw: &str) -> Option<Vec<RandrOutput>> {
         }
         if let Some(pos) = item.get("position")
             && let (Some(x), Some(y)) = (
-                pos.get("x").and_then(Value::as_i64),
-                pos.get("y").and_then(Value::as_i64),
+                pos.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()),
+                pos.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()),
             )
         {
-            entries.push(("position".to_owned(), format!("{x},{y}")));
+            entries.push((
+                "position".to_owned(),
+                format!("{},{}", x.round() as i64, y.round() as i64),
+            ));
         }
         if let Some(scale) = item
             .get("scale")
@@ -800,26 +918,9 @@ fn parse_randr_outputs(raw: &str) -> Option<Vec<RandrOutput>> {
 }
 
 fn read_randr_json() -> Option<String> {
-    let mut child = Command::new("wlr-randr")
-        .arg("--json")
-        .env("LC_ALL", "C")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait().ok()? {
-            Some(_) => break,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            None => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let output = child.wait_with_output().ok()?;
+    let mut cmd = Command::new("wlr-randr");
+    cmd.arg("--json").env("LC_ALL", "C");
+    let output = run_command_timeout(&mut cmd, Duration::from_secs(2), false).ok()?;
     if !output.status.success() {
         return None;
     }

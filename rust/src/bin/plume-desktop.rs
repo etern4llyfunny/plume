@@ -18,7 +18,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -127,10 +127,36 @@ struct DesktopEntryMeta {
     is_link: bool,
 }
 
+fn preferred_locale_keys() -> Vec<String> {
+    let raw = std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let base = raw.split('.').next().unwrap_or("").split('@').next().unwrap_or("");
+    let mut keys = Vec::new();
+    if !base.is_empty() && base != "C" && base != "POSIX" {
+        keys.push(format!("Name[{base}]"));
+        if let Some((lang, _)) = base.split_once('_')
+            && !lang.is_empty()
+        {
+            keys.push(format!("Name[{lang}]"));
+        }
+    }
+    keys
+}
+
 fn parse_desktop_entry_meta(content: &str) -> DesktopEntryMeta {
+    let locale_keys = preferred_locale_keys();
+    parse_desktop_entry_meta_with_keys(content, &locale_keys)
+}
+
+fn parse_desktop_entry_meta_with_keys(content: &str, locale_keys: &[String]) -> DesktopEntryMeta {
     let mut meta = DesktopEntryMeta::default();
     let mut in_main = false;
-    let mut fallback_name = None;
+    let mut best_loc: Option<(usize, String)> = None;
+    let mut any_loc: Option<String> = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -153,14 +179,22 @@ fn parse_desktop_entry_meta(content: &str) -> DesktopEntryMeta {
             "Name" => meta.name = Some(val.to_owned()),
             "Icon" => meta.icon = Some(val.to_owned()),
             "URL" => meta.url = Some(val.to_owned()),
-            _ if key.starts_with("Name[") && key.ends_with(']') && fallback_name.is_none() => {
-                fallback_name = Some(val.to_owned());
+            _ if key.starts_with("Name[") && key.ends_with(']') => {
+                if let Some(rank) = locale_keys.iter().position(|lk| lk == key) {
+                    if best_loc.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        best_loc = Some((rank, val.to_owned()));
+                    }
+                } else if any_loc.is_none() {
+                    any_loc = Some(val.to_owned());
+                }
             }
             _ => {}
         }
     }
-    if meta.name.is_none() {
-        meta.name = fallback_name;
+    if let Some((_, loc)) = best_loc {
+        meta.name = Some(loc);
+    } else if meta.name.is_none() {
+        meta.name = any_loc;
     }
     meta
 }
@@ -529,7 +563,7 @@ fn transfer_into_desktop(
             let mut out = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o755)
+                .mode(0o644)
                 .open(&dest_path)
                 .map_err(|e| e.to_string())?;
             out.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -680,20 +714,43 @@ fn open_entry(file: &gio::File, directory: bool) {
                 && let Some(target_uri) = meta.url
             {
                 let target = gio::File::for_uri(&target_uri);
-                if target.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
-                    == gio::FileType::Directory
-                {
-                    if let Ok(arg) = CString::new(target_uri.as_str()) {
-                        plume::start(c"plume-files", Some(&arg));
+                if target.is_native() {
+                    if target.query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+                        == gio::FileType::Directory
+                    {
+                        if let Ok(arg) = CString::new(target_uri.as_str()) {
+                            plume::start(c"plume-files", Some(&arg));
+                        }
+                        return;
                     }
-                    return;
+                    gio::AppInfo::launch_default_for_uri_async(
+                        &target_uri,
+                        gio::AppLaunchContext::NONE,
+                        gio::Cancellable::NONE,
+                        |_| {},
+                    );
+                } else {
+                    target.query_info_async(
+                        "standard::type",
+                        gio::FileQueryInfoFlags::NONE,
+                        glib::Priority::DEFAULT,
+                        gio::Cancellable::NONE,
+                        move |res| {
+                            if res.is_ok_and(|info| info.file_type() == gio::FileType::Directory) {
+                                if let Ok(arg) = CString::new(target_uri.as_str()) {
+                                    plume::start(c"plume-files", Some(&arg));
+                                }
+                            } else {
+                                gio::AppInfo::launch_default_for_uri_async(
+                                    &target_uri,
+                                    gio::AppLaunchContext::NONE,
+                                    gio::Cancellable::NONE,
+                                    |_| {},
+                                );
+                            }
+                        },
+                    );
                 }
-                gio::AppInfo::launch_default_for_uri_async(
-                    &target_uri,
-                    gio::AppLaunchContext::NONE,
-                    gio::Cancellable::NONE,
-                    |_| {},
-                );
                 return;
             }
         }
@@ -822,21 +879,18 @@ type FrameSlot = Arc<Mutex<Option<(Vec<u8>, u32, u32)>>>;
 
 struct MediaPlayer {
     stop: Arc<AtomicBool>,
-    child_pid: Arc<AtomicI32>,
-    timer: Rc<RefCell<Option<glib::SourceId>>>,
+    child_pid: Arc<Mutex<Option<i32>>>,
 }
 
 impl MediaPlayer {
     fn stop_worker(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let pid = self.child_pid.swap(0, Ordering::Relaxed);
-        if pid > 1
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.child_pid.lock()
+            && let Some(pid) = guard.take()
+            && pid > 1
             && let Some(rpid) = rustix::process::Pid::from_raw(pid)
         {
             let _ = rustix::process::kill_process(rpid, rustix::process::Signal::KILL);
-        }
-        if let Some(id) = self.timer.borrow_mut().take() {
-            id.remove();
         }
     }
 }
@@ -887,7 +941,13 @@ fn spawn_ffmpeg_stream(spec: StreamSpec<'_>) -> Option<Child> {
     if animated && cfg.start_offset_secs > 0.05 {
         cmd.args(["-ss", &format!("{:.2}", cfg.start_offset_secs)]);
     }
-    cmd.arg("-i").arg(path);
+    if path.to_string_lossy().contains(':') {
+        let mut prefixed = std::ffi::OsString::from("file:");
+        prefixed.push(path.as_os_str());
+        cmd.arg("-i").arg(prefixed);
+    } else {
+        cmd.arg("-i").arg(path);
+    }
     if animated && !single_frame && cfg.end_offset_secs > cfg.start_offset_secs {
         let dur = cfg.end_offset_secs - cfg.start_offset_secs;
         cmd.args(["-t", &format!("{dur:.2}")]);
@@ -911,6 +971,12 @@ fn spawn_ffmpeg_stream(spec: StreamSpec<'_>) -> Option<Child> {
         .ok()
 }
 
+static NEXT_MEDIA_TARGET_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static MEDIA_TARGETS: RefCell<HashMap<u64, std::rc::Weak<Desktop>>> = RefCell::new(HashMap::new());
+}
+
 fn start_media_player(
     desktop: &Rc<Desktop>,
     path: PathBuf,
@@ -920,9 +986,16 @@ fn start_media_player(
     generation: u64,
 ) -> MediaPlayer {
     let stop = Arc::new(AtomicBool::new(false));
-    let child_pid = Arc::new(AtomicI32::new(0));
+    let child_pid = Arc::new(Mutex::new(None::<i32>));
     let frame_slot: FrameSlot = Arc::new(Mutex::new(None));
     let dirty = Arc::new(AtomicBool::new(false));
+    let main_ctx = glib::MainContext::default();
+    let target_id = NEXT_MEDIA_TARGET_ID.fetch_add(1, Ordering::Relaxed);
+    MEDIA_TARGETS.with(|targets| {
+        let mut map = targets.borrow_mut();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(target_id, Rc::downgrade(desktop));
+    });
 
     let stop_w = stop.clone();
     let pid_w = child_pid.clone();
@@ -935,7 +1008,7 @@ fn start_media_player(
         let Some(info) = plume::wallpaper::probe_media(&path) else {
             return;
         };
-        if stop_w.load(Ordering::Relaxed) {
+        if stop_w.load(Ordering::Acquire) {
             return;
         }
         let (out_w, out_h) = cfg.scaled_dimensions(info.width, info.height);
@@ -955,7 +1028,7 @@ fn start_media_player(
         let mut try_audio = animated && !single_frame && info.has_audio && cfg.build_audio_filter().is_some();
 
         loop {
-            if stop_w.load(Ordering::Relaxed) {
+            if stop_w.load(Ordering::Acquire) {
                 break;
             }
             let Some(mut child) = spawn_ffmpeg_stream(StreamSpec {
@@ -975,13 +1048,22 @@ fn start_media_player(
                 }
                 break;
             };
-            pid_w.store(child.id() as i32, Ordering::Relaxed);
+            {
+                let mut guard = pid_w.lock().unwrap_or_else(|e| e.into_inner());
+                if stop_w.load(Ordering::Acquire) {
+                    drop(guard);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                *guard = Some(child.id() as i32);
+            }
             let mut decoded_any = false;
             if let Some(mut stdout) = child.stdout.take() {
                 let mut buf = vec![0u8; frame_bytes];
                 let mut next_tick = Instant::now();
                 loop {
-                    if stop_w.load(Ordering::Relaxed) {
+                    if stop_w.load(Ordering::Acquire) {
                         break;
                     }
                     if stdout.read_exact(&mut buf).is_err() {
@@ -989,8 +1071,48 @@ fn start_media_player(
                     }
                     decoded_any = true;
                     if let Ok(mut guard) = slot_w.lock() {
-                        *guard = Some((buf.clone(), out_w, out_h));
-                        dirty_w.store(true, Ordering::Relaxed);
+                        if let Some((old, _, _)) = guard.as_mut()
+                            && old.len() == frame_bytes
+                        {
+                            std::mem::swap(&mut buf, old);
+                        } else {
+                            let ready_buf = std::mem::replace(&mut buf, vec![0u8; frame_bytes]);
+                            *guard = Some((ready_buf, out_w, out_h));
+                        }
+                        if !dirty_w.swap(true, Ordering::AcqRel) {
+                            let dirty_cb = dirty_w.clone();
+                            let slot_cb = slot_w.clone();
+                            main_ctx.invoke(move || {
+                                dirty_cb.store(false, Ordering::Release);
+                                let frame = slot_cb.lock().ok().and_then(|mut g| g.take());
+                                let Some((bytes, w, h)) = frame else {
+                                    return;
+                                };
+                                let Some(desktop) = MEDIA_TARGETS.with(|targets| {
+                                    let mut map = targets.borrow_mut();
+                                    let upgraded = map.get(&target_id).and_then(|w| w.upgrade());
+                                    if upgraded.is_none() {
+                                        map.remove(&target_id);
+                                    }
+                                    upgraded
+                                }) else {
+                                    return;
+                                };
+                                if desktop.media_gen.get() != generation {
+                                    return;
+                                }
+                                let stride = (w as usize) * 4;
+                                let tex = gdk::MemoryTexture::new(
+                                    w as i32,
+                                    h as i32,
+                                    gdk::MemoryFormat::R8g8b8a8,
+                                    &glib::Bytes::from_owned(bytes),
+                                    stride,
+                                );
+                                desktop.background.replace(Some(tex.upcast::<gdk::Texture>()));
+                                desktop.paint();
+                            });
+                        }
                     }
                     if single_frame {
                         break;
@@ -1004,11 +1126,15 @@ fn start_media_player(
                     }
                 }
             }
+            // Clear PID under lock BEFORE reaping with wait() so stop_worker can never kill a reused PID.
+            {
+                let mut guard = pid_w.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
             let _ = child.kill();
             let _ = child.wait();
-            pid_w.store(0, Ordering::Relaxed);
 
-            if stop_w.load(Ordering::Relaxed) {
+            if stop_w.load(Ordering::Acquire) {
                 break;
             }
             if !decoded_any && (try_hw.is_some() || try_audio) {
@@ -1025,49 +1151,7 @@ fn start_media_player(
         }
     });
 
-    let weak = Rc::downgrade(desktop);
-    let slot_ui = frame_slot;
-    let dirty_ui = dirty;
-    let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let timer_cb = timer_slot.clone();
-    let timer_id = glib::timeout_add_local(Duration::from_millis(16), move || {
-        let Some(desktop) = weak.upgrade() else {
-            timer_cb.borrow_mut().take();
-            return glib::ControlFlow::Break;
-        };
-        if desktop.media_gen.get() != generation {
-            timer_cb.borrow_mut().take();
-            return glib::ControlFlow::Break;
-        }
-        if !dirty_ui.swap(false, Ordering::Relaxed) {
-            return glib::ControlFlow::Continue;
-        }
-        let frame = slot_ui.lock().ok().and_then(|mut g| g.take());
-        if let Some((bytes, w, h)) = frame {
-            let stride = (w as usize) * 4;
-            let tex = gdk::MemoryTexture::new(
-                w as i32,
-                h as i32,
-                gdk::MemoryFormat::R8g8b8a8,
-                &glib::Bytes::from_owned(bytes),
-                stride,
-            );
-            desktop.background.replace(Some(tex.upcast::<gdk::Texture>()));
-            desktop.paint();
-            if single_frame {
-                timer_cb.borrow_mut().take();
-                return glib::ControlFlow::Break;
-            }
-        }
-        glib::ControlFlow::Continue
-    });
-    timer_slot.replace(Some(timer_id));
-
-    MediaPlayer {
-        stop,
-        child_pid,
-        timer: timer_slot,
-    }
+    MediaPlayer { stop, child_pid }
 }
 
 fn is_battery_discharging() -> bool {
@@ -1075,11 +1159,14 @@ fn is_battery_discharging() -> bool {
         return false;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("BAT") {
+        let p = entry.path();
+        if fs::read_to_string(p.join("type"))
+            .ok()
+            .is_none_or(|t| t.trim() != "Battery")
+        {
             continue;
         }
-        if let Ok(st) = fs::read_to_string(entry.path().join("status"))
+        if let Ok(st) = fs::read_to_string(p.join("status"))
             && st.trim() == "Discharging"
         {
             return true;
@@ -1764,10 +1851,9 @@ impl Output {
         }
 
         pop.set_child(Some(&menu));
-        let pop_cleanup = pop.clone();
-        pop.connect_closed(move |_| {
-            if pop_cleanup.parent().is_some() {
-                pop_cleanup.unparent();
+        pop.connect_closed(|p| {
+            if p.parent().is_some() {
+                p.unparent();
             }
         });
         pop.popup();
@@ -1777,164 +1863,172 @@ impl Output {
         desktop
             .menu_target
             .replace((self.connector(), (x, y)));
-        let mut slot = self.popover.borrow_mut();
-        let popover = slot.get_or_insert_with(|| {
-            let pop = gtk::Popover::new();
-            pop.add_css_class("plume-dmenu");
-            pop.set_parent(anchor);
-            pop.set_has_arrow(false);
+        if let Some(prev) = self.popover.borrow_mut().take()
+            && prev.parent().is_some()
+        {
+            prev.popdown();
+            prev.unparent();
+        }
+        let pop = gtk::Popover::new();
+        pop.add_css_class("plume-dmenu");
+        pop.set_parent(anchor);
+        pop.set_has_arrow(false);
 
-            let menu = gtk::Box::new(Orientation::Vertical, 3);
-            let add_create = |icon: &CStr, label: &CStr, is_folder: bool| {
-                let button = plume::action_with_hint(icon, label, None);
-                button.connect_clicked(glib::clone!(
-                    #[weak]
-                    pop,
-                    #[weak]
-                    desktop,
-                    move |_| {
-                        pop.popdown();
-                        desktop.prompt_create(is_folder);
-                    }
-                ));
-                menu.append(&button);
-            };
-            add_create(c"document-new-symbolic", c"Новый файл…", false);
-            add_create(c"folder-new-symbolic", c"Новая папка…", true);
-            let paste_btn = plume::action(c"edit-paste-symbolic", c"Вставить");
-            paste_btn.connect_clicked(glib::clone!(
+        let menu = gtk::Box::new(Orientation::Vertical, 3);
+        let add_create = |icon: &CStr, label: &CStr, is_folder: bool| {
+            let button = plume::action_with_hint(icon, label, None);
+            button.connect_clicked(glib::clone!(
                 #[weak]
                 pop,
                 #[weak]
                 desktop,
                 move |_| {
                     pop.popdown();
-                    desktop.paste_from_clipboard();
+                    desktop.prompt_create(is_folder);
                 }
             ));
-            menu.append(&paste_btn);
-            menu.append(&gtk::Separator::new(Orientation::Horizontal));
+            menu.append(&button);
+        };
+        add_create(c"document-new-symbolic", c"Новый файл…", false);
+        add_create(c"folder-new-symbolic", c"Новая папка…", true);
+        let paste_btn = plume::action(c"edit-paste-symbolic", c"Вставить");
+        paste_btn.connect_clicked(glib::clone!(
+            #[weak]
+            pop,
+            #[weak]
+            desktop,
+            move |_| {
+                pop.popdown();
+                desktop.paste_from_clipboard();
+            }
+        ));
+        menu.append(&paste_btn);
+        menu.append(&gtk::Separator::new(Orientation::Horizontal));
 
-            let add = |icon: &CStr,
-                       label: &CStr,
-                       cmd: &'static CStr,
-                       arg: Option<&'static CStr>,
-                       hint: Option<&CStr>| {
-                let button = plume::action_with_hint(icon, label, hint);
-                button.connect_clicked(glib::clone!(
-                    #[weak]
-                    pop,
-                    move |_| {
-                        pop.popdown();
-                        plume::start(cmd, arg);
+        let add = |icon: &CStr,
+                   label: &CStr,
+                   cmd: &'static CStr,
+                   arg: Option<&'static CStr>,
+                   hint: Option<&CStr>| {
+            let button = plume::action_with_hint(icon, label, hint);
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                pop,
+                move |_| {
+                    pop.popdown();
+                    plume::start(cmd, arg);
+                }
+            ));
+            menu.append(&button);
+        };
+        add(c"folder-symbolic", c"Файлы", c"plume-files", None, Some(c"Super+E"));
+        add(
+            c"utilities-terminal-symbolic",
+            c"Терминал Plume",
+            c"plume-terminal",
+            None,
+            Some(c"Super+↵"),
+        );
+        add(
+            c"camera-photo-symbolic",
+            c"Снимок экрана",
+            c"plume-screenshot-ui",
+            None,
+            Some(c"Print"),
+        );
+        menu.append(&gtk::Separator::new(Orientation::Horizontal));
+        add(
+            c"preferences-desktop-wallpaper-symbolic",
+            c"Изменить фон…",
+            c"plume-settings",
+            Some(c"--page=appearance"),
+            None,
+        );
+        if desktop.wall_kind.get().is_animated() {
+            let paused = desktop.wall_cfg.borrow().paused;
+            let btn = gtk::Button::new();
+            btn.add_css_class("plume-action");
+            let row = gtk::Box::new(Orientation::Horizontal, 10);
+            let img = gtk::Image::from_icon_name(if paused {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            });
+            img.set_pixel_size(16);
+            row.append(&img);
+            let lbl = gtk::Label::new(Some(if paused {
+                "Воспроизвести фон"
+            } else {
+                "Пауза фона"
+            }));
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            row.append(&lbl);
+            btn.set_child(Some(&row));
+            let pop_w = pop.downgrade();
+            btn.connect_clicked(glib::clone!(
+                #[weak]
+                desktop,
+                move |_| {
+                    if let Some(p) = pop_w.upgrade() {
+                        p.popdown();
                     }
-                ));
-                menu.append(&button);
-            };
-            add(c"folder-symbolic", c"Файлы", c"plume-files", None, Some(c"Super+E"));
-            add(
-                c"utilities-terminal-symbolic",
-                c"Терминал Plume",
-                c"plume-terminal",
-                None,
-                Some(c"Super+↵"),
-            );
-            add(
-                c"camera-photo-symbolic",
-                c"Снимок экрана",
-                c"plume-screenshot-ui",
-                None,
-                Some(c"Print"),
-            );
-            menu.append(&gtk::Separator::new(Orientation::Horizontal));
-            add(
-                c"preferences-desktop-wallpaper-symbolic",
-                c"Изменить фон…",
-                c"plume-settings",
-                Some(c"--page=appearance"),
-                None,
-            );
-            if desktop.wall_kind.get().is_animated() {
-                let paused = desktop.wall_cfg.borrow().paused;
-                let btn = gtk::Button::new();
-                btn.add_css_class("plume-action");
-                let row = gtk::Box::new(Orientation::Horizontal, 10);
-                let img = gtk::Image::from_icon_name(if paused {
-                    "media-playback-start-symbolic"
-                } else {
-                    "media-playback-pause-symbolic"
-                });
-                img.set_pixel_size(16);
-                row.append(&img);
-                let lbl = gtk::Label::new(Some(if paused {
-                    "Воспроизвести фон"
-                } else {
-                    "Пауза фона"
-                }));
-                lbl.set_xalign(0.0);
-                lbl.set_hexpand(true);
-                row.append(&lbl);
-                btn.set_child(Some(&row));
-                let pop_w = pop.downgrade();
-                btn.connect_clicked(glib::clone!(
-                    #[weak]
-                    desktop,
-                    move |_| {
-                        if let Some(p) = pop_w.upgrade() {
-                            p.popdown();
-                        }
-                        let mut cfg = WallpaperConfig::load();
-                        cfg.paused = !cfg.paused;
-                        let _ = cfg.save();
-                        desktop.update_wallpaper();
+                    let mut cfg = WallpaperConfig::load();
+                    cfg.paused = !cfg.paused;
+                    let _ = cfg.save();
+                    desktop.update_wallpaper();
+                }
+            ));
+            menu.append(&btn);
+        }
+        if desktop.wall_cfg.borrow().playlist.len() >= 2 {
+            let btn = gtk::Button::new();
+            btn.add_css_class("plume-action");
+            let row = gtk::Box::new(Orientation::Horizontal, 10);
+            let img = gtk::Image::from_icon_name("media-skip-forward-symbolic");
+            img.set_pixel_size(16);
+            row.append(&img);
+            let lbl = gtk::Label::new(Some("Следующие обои"));
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            row.append(&lbl);
+            btn.set_child(Some(&row));
+            let pop_w = pop.downgrade();
+            btn.connect_clicked(glib::clone!(
+                #[weak]
+                desktop,
+                move |_| {
+                    if let Some(p) = pop_w.upgrade() {
+                        p.popdown();
                     }
-                ));
-                menu.append(&btn);
+                    desktop.advance_playlist();
+                }
+            ));
+            menu.append(&btn);
+        }
+        add(
+            c"video-display-symbolic",
+            c"Дисплеи…",
+            c"plume-settings",
+            Some(c"--page=displays"),
+            None,
+        );
+        add(
+            c"preferences-system-symbolic",
+            c"Настройки",
+            c"plume-settings",
+            None,
+            Some(c"Super+I"),
+        );
+        pop.set_child(Some(&menu));
+        pop.connect_closed(|p| {
+            if p.parent().is_some() {
+                p.unparent();
             }
-            if desktop.wall_cfg.borrow().playlist.len() >= 2 {
-                let btn = gtk::Button::new();
-                btn.add_css_class("plume-action");
-                let row = gtk::Box::new(Orientation::Horizontal, 10);
-                let img = gtk::Image::from_icon_name("media-skip-forward-symbolic");
-                img.set_pixel_size(16);
-                row.append(&img);
-                let lbl = gtk::Label::new(Some("Следующие обои"));
-                lbl.set_xalign(0.0);
-                lbl.set_hexpand(true);
-                row.append(&lbl);
-                btn.set_child(Some(&row));
-                let pop_w = pop.downgrade();
-                btn.connect_clicked(glib::clone!(
-                    #[weak]
-                    desktop,
-                    move |_| {
-                        if let Some(p) = pop_w.upgrade() {
-                            p.popdown();
-                        }
-                        desktop.advance_playlist();
-                    }
-                ));
-                menu.append(&btn);
-            }
-            add(
-                c"video-display-symbolic",
-                c"Дисплеи…",
-                c"plume-settings",
-                Some(c"--page=displays"),
-                None,
-            );
-            add(
-                c"preferences-system-symbolic",
-                c"Настройки",
-                c"plume-settings",
-                None,
-                Some(c"Super+I"),
-            );
-            pop.set_child(Some(&menu));
-            pop
         });
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover.popup();
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        pop.popup();
+        self.popover.replace(Some(pop));
     }
 
     fn build_icon_widget(name: &str, icon: &gio::Icon) -> gtk::Box {
@@ -3299,10 +3393,29 @@ impl Desktop {
 
     fn consume_drop_hints(self: &Rc<Self>) {
         let path = drop_hint_path();
+        let lock_path = path.with_file_name(".desktop-drop.lock");
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .ok();
+        if let Some(ref f) = lock_file {
+            loop {
+                match rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive) {
+                    Ok(()) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
         let Ok(text) = fs::read_to_string(&path) else {
             return;
         };
         let _ = fs::remove_file(&path);
+        drop(lock_file);
         let hints = parse_drop_hints(&text);
         if hints.is_empty() {
             return;
@@ -3425,8 +3538,11 @@ impl Desktop {
                     }
                     Err(error) => {
                         eprintln!("Обои: {error}");
-                        desktop.wall_sig.borrow_mut().clear();
-                        desktop.load_background(plume::theme_wallpaper());
+                        let fallback = plume::theme_wallpaper();
+                        if path != fallback {
+                            desktop.wall_sig.borrow_mut().clear();
+                            desktop.load_background(fallback);
+                        }
                     }
                 }
             });
@@ -3486,13 +3602,33 @@ impl Desktop {
             return;
         }
         let battery_pause = cfg.pause_on_battery && is_battery_discharging();
-        let window_pause = has_window_state(cfg.pause_on_fullscreen, cfg.pause_on_maximized);
-        let should_pause = battery_pause || window_pause;
-        if self.smart_paused.replace(should_pause) != should_pause
-            && let Some(p) = self.path.borrow().clone()
-        {
-            self.load_background(p);
+        let check_fs = cfg.pause_on_fullscreen;
+        let check_max = cfg.pause_on_maximized;
+        if battery_pause || (!check_fs && !check_max) {
+            if self.smart_paused.replace(battery_pause) != battery_pause
+                && let Some(p) = self.path.borrow().clone()
+            {
+                self.load_background(p);
+            }
+            return;
         }
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let window_pause = gio::spawn_blocking(move || has_window_state(check_fs, check_max))
+                .await
+                .unwrap_or(false);
+            let Some(desktop) = weak.upgrade() else {
+                return;
+            };
+            if !desktop.wall_kind.get().is_animated() {
+                return;
+            }
+            if desktop.smart_paused.replace(window_pause) != window_pause
+                && let Some(p) = desktop.path.borrow().clone()
+            {
+                desktop.load_background(p);
+            }
+        });
     }
 
     fn monitors_changed(self: &Rc<Self>, monitors: &gio::ListModel) {
@@ -3753,11 +3889,16 @@ mod tests {
     #[test]
     fn desktop_entry_rename_preserves_target_and_strips_localized_names() {
         let src = "[Desktop Entry]\nType=Link\nName=Docs\nName[ru]=Документы\nIcon=folder\nURL=file:///home/u/Docs\n";
-        let meta = parse_desktop_entry_meta(src);
-        assert!(meta.is_link);
-        assert_eq!(meta.name.as_deref(), Some("Docs"));
-        assert_eq!(meta.icon.as_deref(), Some("folder"));
-        assert_eq!(meta.url.as_deref(), Some("file:///home/u/Docs"));
+        let meta_default = parse_desktop_entry_meta_with_keys(src, &[]);
+        assert!(meta_default.is_link);
+        assert_eq!(meta_default.name.as_deref(), Some("Docs"));
+        assert_eq!(meta_default.icon.as_deref(), Some("folder"));
+        assert_eq!(meta_default.url.as_deref(), Some("file:///home/u/Docs"));
+        let meta_ru = parse_desktop_entry_meta_with_keys(
+            src,
+            &["Name[ru_RU]".to_owned(), "Name[ru]".to_owned()],
+        );
+        assert_eq!(meta_ru.name.as_deref(), Some("Документы"));
         let updated = update_desktop_entry_name(src, "Проекты").unwrap();
         assert!(updated.contains("Name=Проекты\n"));
         assert!(!updated.contains("Name[ru]="));

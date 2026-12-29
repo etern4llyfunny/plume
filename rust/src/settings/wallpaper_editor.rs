@@ -835,11 +835,20 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
         let d = dialog.clone();
         move |_| d.close()
     });
-    dialog.connect_close_request(move |_| {
-        if state.save_timer.borrow().is_some() {
-            state.save_now();
+    dialog.connect_close_request({
+        let st = state.clone();
+        move |_| {
+            if st.save_timer.borrow().is_some() {
+                st.save_now();
+            }
+            glib::Propagation::Proceed
         }
-        glib::Propagation::Proceed
+    });
+    dialog.connect_destroy(move |_| {
+        state.refresh_ui.borrow_mut().take();
+        if let Some(id) = state.save_timer.borrow_mut().take() {
+            id.remove();
+        }
     });
 
     dialog.present();

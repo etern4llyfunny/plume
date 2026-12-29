@@ -726,11 +726,16 @@ fn main() -> ExitCode {
         window.set_child(Some(&root));
 
         let style = gtk::CssProvider::new();
+        let display_for_style = WidgetExt::display(&window);
         gtk::style_context_add_provider_for_display(
-            &WidgetExt::display(&window),
+            &display_for_style,
             &style,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 4,
         );
+        let style_cleanup = style.clone();
+        window.connect_destroy(move |_| {
+            gtk::style_context_remove_provider_for_display(&display_for_style, &style_cleanup);
+        });
 
         let state = Rc::new(TermState {
             app: gtk_app.clone(),

@@ -196,6 +196,27 @@ fn stop_all(mut processes: Vec<Child>) {
     }
 }
 
+fn stop_async(mut proc: Child) {
+    if proc.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    unsafe { kill(proc.id() as c_int, SIGTERM) };
+    let _ = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if proc.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { kill(proc.id() as c_int, SIGKILL) };
+                let _ = proc.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
 struct Session {
     components: HashMap<String, Component>,
     color_proc: Option<Child>,
@@ -225,7 +246,7 @@ impl Session {
 
     fn apply_color(&mut self) {
         if let Some(proc) = self.color_proc.take() {
-            stop_all(vec![proc]);
+            stop_async(proc);
         }
         stop_gammastep();
         let color = preferences("color.ini");
@@ -258,7 +279,7 @@ impl Session {
         if let Some(prev) = self.components.remove(name)
             && let Some(proc) = prev.process
         {
-            stop_all(vec![proc]);
+            stop_async(proc);
         }
         if let Some(argv) = argv {
             let mut comp = Component::new(argv);
@@ -382,6 +403,16 @@ impl Session {
     }
 
     fn watch_workspaces(&mut self) {
+        // Native `plume-panel` subscribes to Wayfire workspace/focus events and
+        // GDK monitor hotplug directly; only watch `output-layout-changed` here
+        // if a legacy waybar runtime config is active.
+        let legacy_waybar = runtime_dir()
+            .ok()
+            .is_some_and(|rt| rt.join("waybar/config.jsonc").is_file());
+        if !legacy_waybar {
+            self.retry_watch = Instant::now() + Duration::from_secs(3600);
+            return;
+        }
         match wayfire_socket() {
             Ok(mut stream) => {
                 let data = Value::obj(vec![(

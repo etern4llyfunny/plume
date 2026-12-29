@@ -171,7 +171,10 @@ pub fn widget(compact: bool) -> gtk::Widget {
         },
     );
 
-    // SAFETY: keeps Brightness alive for `bx`'s lifetime.
+    // SAFETY: keeps Brightness alive for `bx`'s lifetime; steal on destroy to break cycle.
     unsafe { bx.set_data("plume-brightness", light) };
+    bx.connect_destroy(|w| unsafe {
+        let _ = w.steal_data::<Rc<Brightness>>("plume-brightness");
+    });
     bx.upcast()
 }

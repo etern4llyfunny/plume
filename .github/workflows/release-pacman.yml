@@ -81,10 +81,8 @@ jobs:
               --notes "Rolling pacman repository for Plume (Rust). Add to /etc/pacman.conf to update via sudo pacman -Syu." \
               --prerelease
           fi
+          NEW_PKG="$(basename /tmp/plume-repo/plume-*.pkg.tar.zst)"
           OLD_ASSETS="$(gh release view pacman-rust --json assets --jq '.assets[].name | select(startswith("plume-") and endswith(".pkg.tar.zst"))')"
-          for asset in $OLD_ASSETS; do
-            gh release delete-asset pacman-rust "$asset" --yes
-          done
           gh release upload pacman-rust \
             /tmp/plume-repo/plume-*.pkg.tar.zst \
             /tmp/plume-repo/plume.db \
@@ -92,6 +90,11 @@ jobs:
             /tmp/plume-repo/plume.files \
             /tmp/plume-repo/plume.files.tar.gz \
             --clobber
+          for asset in $OLD_ASSETS; do
+            if [ "$asset" != "$NEW_PKG" ]; then
+              gh release delete-asset pacman-rust "$asset" --yes
+            fi
+          done
 
       - name: Attach package to version tag release
         if: startsWith(github.ref, 'refs/tags/')

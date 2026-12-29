@@ -1080,11 +1080,9 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     } else {
         sc(base_px).max(9)
     };
-    let mod_pad = if compact {
-        sc((cfg.module_padding / 2).max(2)).max(2)
-    } else {
-        sc(cfg.module_padding).max(2)
-    };
+    let normal_pad = sc(cfg.module_padding).max(2);
+    let compact_pad = sc((cfg.module_padding / 2).max(2)).max(2);
+    let mod_pad = if compact { compact_pad } else { normal_pad };
     let mod_rad = sc(cfg.module_radius);
     let bar_rad = if cfg.style == "capsule" && cfg.radius == 0 {
         sc(20)
@@ -1180,6 +1178,15 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     } else {
         format!("padding: 0 {}px;", mod_pad + 2)
     };
+    let compact_css = if !vertical && !compact {
+        format!(
+            ".plume-panel-bar.compact .plume-panel-mod {{ padding: 0 {compact_pad}px; }}\n\
+             .plume-panel-bar.compact .plume-panel-clock {{ padding: 0 {}px; }}\n",
+            compact_pad + 2
+        )
+    } else {
+        String::new()
+    };
     let ws_min = if vertical {
         format!("min-width: {}px; min-height: {}px;", sc(34).max(24), sc(24).max(18))
     } else {
@@ -1232,6 +1239,7 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
          .plume-panel-mpris {{ border-radius: {mod_rad}px; }}\n\
          .plume-panel-mpris-btn {{ padding: 0 4px; min-width: {}px; font-family: \"Symbols Nerd Font\", sans-serif; }}\n\
          .plume-panel-mpris-title {{ padding: 0 {}px; font-size: 0.93em; }}\n\
+         {compact_css}\
          {island_css}\n\
          {ws_active_css}\n\
          {mem_custom_css}\n\
