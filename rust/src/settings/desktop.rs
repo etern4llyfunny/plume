@@ -131,9 +131,13 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         let overrides = overrides.clone();
         let capturing = capturing.clone();
         let sc_buttons = sc_buttons.clone();
+        let app_weak = std::rc::Rc::downgrade(app);
         std::rc::Rc::new(move || {
             let map = overrides.borrow();
             let active_id = *capturing.borrow();
+            if let Some(a) = app_weak.upgrade() {
+                a.capturing_shortcut.set(active_id.is_some());
+            }
             for (def, btn, reset_btn) in sc_buttons.borrow().iter() {
                 if active_id == Some(def.id) {
                     btn.set_label("Нажмите клавиши…");
@@ -148,20 +152,30 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             }
         })
     };
+    let app_destroy = std::rc::Rc::downgrade(app);
+    shortcuts.connect_destroy(move |_| {
+        if let Some(a) = app_destroy.upgrade() {
+            a.capturing_shortcut.set(false);
+        }
+    });
 
     let apply_shortcuts = {
         let overrides = overrides.clone();
         let sc_status = sc_status.clone();
-        std::rc::Rc::new(move |changed_id: Option<&str>| {
+        std::rc::Rc::new(move |changed_id: Option<&str>| -> bool {
             let map = overrides.borrow();
             if let Err(err) = plume::keybindings::save_overrides(&map) {
                 sc_status.set_text(&format!("Не удалось сохранить: {err}"));
-                return;
+                return false;
             }
             if let Some(cid) = changed_id
                 && let Some(def) = plume::keybindings::SHORTCUTS.iter().find(|d| d.id == cid)
             {
                 let cur = plume::keybindings::effective_binding(def, &map);
+                let live_ok = std::env::var_os("PLUME_RUNTIME").is_some();
+                if live_ok {
+                    let _ = plume::start(c"plume-apply-theme", Some(c"--keybindings"));
+                }
                 if let Some(conflict) = plume::keybindings::SHORTCUTS.iter().find(|other| {
                     other.id != def.id && plume::keybindings::effective_binding(other, &map) == cur
                 }) {
@@ -169,8 +183,7 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                         "Сохранено, но совпадает с «{}»",
                         conflict.label
                     ));
-                } else if std::env::var_os("PLUME_RUNTIME").is_some() {
-                    let _ = plume::start(c"plume-apply-theme", Some(c"--keybindings"));
+                } else if live_ok {
                     sc_status.set_text("Сочетание применено в текущем сеансе");
                 } else {
                     sc_status.set_text("Сохранено. Применится при входе в Plume.");
@@ -181,6 +194,7 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             } else {
                 sc_status.set_text("Все сочетания сброшены");
             }
+            true
         })
     };
 
@@ -251,6 +265,7 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                 shift,
                 super_k,
             ) {
+                let prev = ov_k.borrow().clone();
                 {
                     let mut map = ov_k.borrow_mut();
                     if binding == def.default_binding {
@@ -260,11 +275,25 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
                     }
                 }
                 cap_k.replace(None);
+                if !app_k(Some(def.id)) {
+                    ov_k.replace(prev);
+                }
                 ref_k();
-                app_k(Some(def.id));
             }
             glib::Propagation::Stop
         });
+        let focus_ctl = gtk::EventControllerFocus::new();
+        let cap_f = capturing.clone();
+        let ref_f = refresh_shortcuts.clone();
+        let st_f = sc_status.clone();
+        focus_ctl.connect_leave(move |_| {
+            if *cap_f.borrow() == Some(def.id) {
+                cap_f.replace(None);
+                ref_f();
+                st_f.set_text("Выбор сочетания отменён");
+            }
+        });
+        bind_btn.add_controller(focus_ctl);
         bind_btn.add_controller(key_ctl);
 
         let ov_r = overrides.clone();
@@ -273,9 +302,12 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         let app_r = apply_shortcuts.clone();
         reset_btn.connect_clicked(move |_| {
             cap_r.replace(None);
+            let prev = ov_r.borrow().clone();
             ov_r.borrow_mut().remove(def.id);
+            if !app_r(Some(def.id)) {
+                ov_r.replace(prev);
+            }
             ref_r();
-            app_r(Some(def.id));
         });
 
         row.append(&bind_btn);
@@ -303,9 +335,12 @@ pub fn build_multitasking_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let app_all = apply_shortcuts.clone();
     btn_reset_all.connect_clicked(move |_| {
         cap_all.replace(None);
+        let prev = ov_all.borrow().clone();
         ov_all.borrow_mut().clear();
+        if !app_all(None) {
+            ov_all.replace(prev);
+        }
         ref_all();
-        app_all(None);
     });
     refresh_shortcuts();
     container.append(&shortcuts);
@@ -431,6 +466,7 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         n_prefs
             .get("opacity")
             .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(100.0)
             .clamp(50.0, 100.0),
     );
@@ -444,6 +480,7 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         n_prefs
             .get("radius")
             .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(12.0)
             .clamp(0.0, 20.0),
     );
@@ -457,6 +494,7 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         n_prefs
             .get("timeout_secs")
             .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(5.0)
             .clamp(2.0, 15.0),
     );
@@ -480,14 +518,23 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             let body = format!(
                 "anchor={anchor}\nopacity={opacity}\nradius={radius}\ntimeout_secs={timeout}\n"
             );
-            if write_private_file(&config_dir().join("notifications.ini"), &body).is_ok() {
-                if std::env::var_os("PLUME_RUNTIME").is_some() {
-                    let _ = plume::start(c"plume-apply-theme", None);
-                    n_status.set_text("Оформление баннеров применено");
-                } else {
-                    n_status.set_text("Сохранено");
+            match write_private_file(&config_dir().join("notifications.ini"), &body) {
+                Ok(()) => {
+                    if std::env::var_os("PLUME_RUNTIME").is_some() {
+                        if plume::start(c"plume-apply-theme", None) {
+                            n_status.set_text("Оформление баннеров применено");
+                        } else {
+                            n_status.set_text("Сохранено, но не удалось обновить тему");
+                        }
+                    } else {
+                        n_status.set_text("Сохранено");
+                    }
+                    n_status.set_visible(true);
                 }
-                n_status.set_visible(true);
+                Err(err) => {
+                    n_status.set_text(&format!("Не удалось сохранить: {err}"));
+                    n_status.set_visible(true);
+                }
             }
         })
     };
@@ -510,9 +557,11 @@ pub fn build_notifications_page(_app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         })
     };
     let timer_destroy = notif_timer.clone();
+    let flush_destroy = save_notif.clone();
     style_card.connect_destroy(move |_| {
         if let Some(id) = timer_destroy.borrow_mut().take() {
             id.remove();
+            flush_destroy();
         }
     });
 
@@ -1030,7 +1079,9 @@ fn save_search_prefs(app: &SettingsApp) {
             .as_ref()
             .is_some_and(gtk::Switch::is_active),
     );
-    let _ = key.save_to_file(config_dir().join("search.ini"));
+    if let Err(err) = write_private_file(&config_dir().join("search.ini"), &key.to_data()) {
+        show_error(app, &format!("Не удалось сохранить настройки поиска: {err}"));
+    }
 }
 
 pub fn build_search_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
@@ -1118,9 +1169,8 @@ pub fn build_search_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     scroll
 }
 
-fn write_break_timer(interval: u32) {
+fn write_break_timer(interval: u32) -> Result<(), String> {
     let user_cfg = glib::user_config_dir().join("systemd").join("user");
-    let _ = fs::create_dir_all(&user_cfg);
     let service = "[Unit]\nDescription=Plume break reminder\n\n\
 [Service]\nType=oneshot\n\
 ExecStart=/usr/bin/env notify-send -a Plume \
@@ -1130,8 +1180,11 @@ ExecStart=/usr/bin/env notify-send -a Plume \
 [Timer]\nOnActiveSec={interval}min\nOnUnitActiveSec={interval}min\n\
 AccuracySec=30s\n\n[Install]\nWantedBy=timers.target\n"
     );
-    let _ = fs::write(user_cfg.join("plume-break-reminder.service"), service);
-    let _ = fs::write(user_cfg.join("plume-break-reminder.timer"), timer);
+    write_private_file(&user_cfg.join("plume-break-reminder.service"), service)
+        .map_err(|e| e.to_string())?;
+    write_private_file(&user_cfg.join("plume-break-reminder.timer"), &timer)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn refresh_wellbeing_status(app: &Rc<SettingsApp>) {
@@ -1170,7 +1223,16 @@ fn save_and_apply_wellbeing(app: &Rc<SettingsApp>, interval_changed: bool) {
         .as_ref()
         .map_or(1, |d| d.selected() as usize);
     let path = config_dir().join("wellbeing.ini");
-    let key = load_keyfile(&path, glib::KeyFileFlags::KEEP_COMMENTS).unwrap_or_default();
+    let key = match load_keyfile(&path, glib::KeyFileFlags::KEEP_COMMENTS) {
+        Some(k) => k,
+        None if path.exists() => {
+            if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
+                lbl.set_text("Не удалось прочитать настройки напоминаний");
+            }
+            return;
+        }
+        None => glib::KeyFile::new(),
+    };
     let existing = key.integer("Wellbeing", "interval_minutes").ok();
     let interval = if !interval_changed
         && let Some(i) = existing
@@ -1189,7 +1251,12 @@ fn save_and_apply_wellbeing(app: &Rc<SettingsApp>, interval_changed: bool) {
         }
         return;
     }
-    write_break_timer(interval);
+    if let Err(err) = write_break_timer(interval) {
+        if let Some(lbl) = app.wellbeing_status_label.borrow().as_ref() {
+            lbl.set_text(&format!("Не удалось создать таймер: {err}"));
+        }
+        return;
+    }
     thread_local! {
         static WELLBEING_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static WELLBEING_PENDING: RefCell<Option<(std::rc::Weak<SettingsApp>, bool)>> =
@@ -1378,7 +1445,7 @@ fn save_and_apply_privacy(app: &SettingsApp, changed: &gtk::Widget) {
         && key
             .integer("Privacy", "lock_delay")
             .ok()
-            .is_some_and(|d| (30..=86400).contains(&d) && !PRIVACY_DELAYS.contains(&(d as u32)));
+            .is_some_and(|d| (60..=3600).contains(&d) && !PRIVACY_DELAYS.contains(&(d as u32)));
 
     key.set_boolean("Privacy", "clipboard_history", clipboard_history);
     key.set_boolean("Privacy", "auto_lock", auto_lock);

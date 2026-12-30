@@ -11,6 +11,7 @@ use std::{
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         net::{UnixDatagram, UnixStream},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -21,6 +22,7 @@ use std::{
 pub fn config_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
+        && Path::new(&xdg).is_absolute()
     {
         return PathBuf::from(xdg).join("plume");
     }
@@ -189,6 +191,45 @@ pub fn valid_custom_logo_path(raw: Option<&str>) -> Option<PathBuf> {
     Some(path)
 }
 
+fn sync_file_data(file: &fs::File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(22 | 30 | 95)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = match fs::File::open(path) {
+        Ok(dir) => dir,
+        Err(err) if matches!(err.raw_os_error(), Some(22 | 30 | 95)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    sync_file_data(&dir)
+}
+
+pub fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        ensure_dir_0700(parent)?;
+    }
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(path)?;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+        }
+    }
+}
+
 pub fn write_bytes_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
     if let Ok(existing) = fs::read(path)
         && existing == content
@@ -212,9 +253,10 @@ pub fn write_bytes_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
             .mode(0o600)
             .open(&tmp_path)?;
         file.write_all(content)?;
-        file.sync_all().or_else(|_| file.flush())?;
+        sync_file_data(&file)?;
         drop(file);
         fs::rename(&tmp_path, path)?;
+        sync_parent_dir(parent)?;
         Ok(())
     })();
     if res.is_err() {
@@ -223,14 +265,26 @@ pub fn write_bytes_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
     res.map(|()| true)
 }
 
+fn kill_child_group(child: &mut std::process::Child) {
+    let raw_pid = child.id() as i32;
+    if raw_pid > 1
+        && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Spawn `cmd`, drain stdout (and optionally stderr) concurrently so pipes never
-/// deadlock, and enforce `timeout` by killing and reaping the child.
+/// deadlock, and enforce `timeout` by killing and reaping the child process group.
 pub fn run_command_timeout(
     cmd: &mut Command,
     timeout: Duration,
     capture_stderr: bool,
 ) -> Result<std::process::Output, String> {
     let mut child = cmd
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(if capture_stderr {
             Stdio::piped()
@@ -257,16 +311,21 @@ pub fn run_command_timeout(
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(st) => break st,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_child_group(&mut child);
                 let _ = out_thread.join();
                 let _ = err_thread.join();
                 return Err("Превышено время ожидания команды".to_owned());
             }
-            None => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                kill_child_group(&mut child);
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(e.to_string());
+            }
         }
     };
     let stdout = out_thread.join().unwrap_or_default();
@@ -284,6 +343,13 @@ pub fn replace_svg_hex_colors(svg: &str, replacement: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'#' {
+            let prev = (i > 0).then(|| bytes[i - 1]);
+            let is_fragment = prev == Some(b'&')
+                || (prev == Some(b'(') && svg[..i].ends_with("url("))
+                || (prev == Some(b'"')
+                    && (svg[..i].ends_with("href=\"") || svg[..i].ends_with("src=\"")))
+                || (prev == Some(b'\'')
+                    && (svg[..i].ends_with("href='") || svg[..i].ends_with("src='")));
             let mut end = i + 1;
             while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
                 end += 1;
@@ -291,7 +357,7 @@ pub fn replace_svg_hex_colors(svg: &str, replacement: &str) -> String {
             let hex_len = end - (i + 1);
             let boundary = end == bytes.len()
                 || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-            if (hex_len == 6 || hex_len == 3) && boundary {
+            if !is_fragment && (hex_len == 6 || hex_len == 3) && boundary {
                 out.push_str(replacement);
                 i = end;
                 continue;
@@ -392,37 +458,7 @@ pub fn ensure_dir_0700(path: &Path) -> io::Result<()> {
 }
 
 pub fn write_changed(path: &Path, text: &str) -> io::Result<bool> {
-    if let Ok(existing) = fs::read_to_string(path)
-        && existing == text
-    {
-        return Ok(false);
-    }
-    if let Some(parent) = path.parent() {
-        ensure_dir_0700(parent)?;
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = format!(
-        ".plume-tmp-{}-{}",
-        std::process::id(),
-        glib::uuid_string_random()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all().or_else(|_| file.flush())?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res.map(|()| true)
+    write_bytes_changed(path, text.as_bytes())
 }
 
 pub fn preferences(filename: &str) -> HashMap<String, String> {
@@ -509,6 +545,37 @@ pub fn receive_message(stream: &mut impl Read) -> Result<Value, String> {
         .map_err(|_| "Соединение с Wayfire прервано".to_owned())?;
     let text = String::from_utf8(body).map_err(|_| "Некорректный UTF-8 от Wayfire".to_owned())?;
     json::parse(&text)
+}
+
+/// Like `receive_message`, but returns `Ok(None)` when the socket hits its read timeout
+/// before a frame header starts so event watchers can check their stop flag cleanly.
+pub fn receive_event(stream: &mut impl Read) -> Result<Option<Value>, String> {
+    let mut header = [0u8; 4];
+    let mut got = 0usize;
+    while got < header.len() {
+        match stream.read(&mut header[got..]) {
+            Ok(0) => return Err("Соединение с Wayfire прервано".to_owned()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if got == 0
+                    && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err("Соединение с Wayfire прервано".to_owned()),
+        }
+    }
+    let size = u32::from_le_bytes(header) as usize;
+    if size > 8 * 1024 * 1024 {
+        return Err("Слишком большой ответ Wayfire".to_owned());
+    }
+    let mut body = vec![0u8; size];
+    stream
+        .read_exact(&mut body)
+        .map_err(|_| "Соединение с Wayfire прервано".to_owned())?;
+    let text = String::from_utf8(body).map_err(|_| "Некорректный UTF-8 от Wayfire".to_owned())?;
+    json::parse(&text).map(Some)
 }
 
 pub fn call(method: &str, data: Option<Value>) -> Result<Value, String> {
@@ -671,10 +738,7 @@ fn valid_cursor_theme(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '+' | ' ' | '-'))
 }
 
-fn parse_env_file(path: &Path) -> HashMap<String, String> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return HashMap::new();
-    };
+pub fn parse_env_text(content: &str) -> HashMap<String, String> {
     let mut values = HashMap::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -700,6 +764,13 @@ fn parse_env_file(path: &Path) -> HashMap<String, String> {
         values.insert(key.to_owned(), val.to_owned());
     }
     values
+}
+
+fn parse_env_file(path: &Path) -> HashMap<String, String> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    parse_env_text(&content)
 }
 
 pub fn keyboard_settings() -> (String, String) {
@@ -848,7 +919,9 @@ fn parse_randr_outputs(raw: &str) -> Option<Vec<RandrOutput>> {
     let list = parsed.as_array()?;
     let mut out = Vec::new();
     for item in list {
-        let name = item.get("name").and_then(Value::as_str)?;
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
         if name.is_empty() || name.contains(['\r', '\n', '[', ']']) {
             continue;
         }
@@ -867,13 +940,19 @@ fn parse_randr_outputs(raw: &str) -> Option<Vec<RandrOutput>> {
                 .iter()
                 .find(|m| m.get("current").and_then(Value::as_bool) == Some(true))
             && let (Some(w), Some(h)) = (
-                cur.get("width").and_then(Value::as_f64),
-                cur.get("height").and_then(Value::as_f64),
+                cur.get("width")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v <= 65535.0),
+                cur.get("height")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v <= 65535.0),
             )
-            && w > 0.0
-            && h > 0.0
         {
-            let refresh = cur.get("refresh").and_then(Value::as_f64).unwrap_or(0.0);
+            let refresh = cur
+                .get("refresh")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1000.0)
+                .unwrap_or(0.0);
             let mhz = (refresh * 1000.0).round() as i64;
             let mode = if mhz > 0 {
                 format!("{}x{}@{mhz}", w.round() as i64, h.round() as i64)
@@ -1092,9 +1171,11 @@ pub fn configure_wayfire(
 
     let overrides = crate::keybindings::load_overrides();
     for def in crate::keybindings::SHORTCUTS {
-        if let Some(binding) = overrides.get(def.id) {
-            config.set(def.section, def.key, binding);
-        }
+        let binding = overrides
+            .get(def.id)
+            .map(String::as_str)
+            .unwrap_or(def.default_binding);
+        config.set(def.section, def.key, binding);
     }
 
     let _ = write_changed(&path, &config.serialize())?;
@@ -1279,5 +1360,18 @@ mod tests {
         map.insert("shape".into(), "sharp".into());
         let opts3: HashMap<String, String> = window_options_from(&map).into_iter().collect();
         assert_eq!(opts3["window_shape"], "sharp");
+    }
+
+    #[test]
+    fn replace_svg_hex_colors_preserves_entities_and_fragments() {
+        let input = r##"<svg><text>&#123; &#x20;</text><use href="#abc" src='#def'/><path fill="url(#123)" stroke="#fff" color="#112233"/></svg>"##;
+        let out = replace_svg_hex_colors(input, "#00ff00");
+        assert!(out.contains("&#123;"));
+        assert!(out.contains("&#x20;"));
+        assert!(out.contains("href=\"#abc\""));
+        assert!(out.contains("src='#def'"));
+        assert!(out.contains("url(#123)"));
+        assert!(out.contains("stroke=\"#00ff00\""));
+        assert!(out.contains("color=\"#00ff00\""));
     }
 }

@@ -193,7 +193,10 @@ pub fn archive_folder_name(basename: &str) -> String {
     let lower = basename.to_ascii_lowercase();
     for ext in EXTS {
         if basename.len() > ext.len() && lower.ends_with(ext) {
-            return basename[..basename.len() - ext.len()].to_owned();
+            let candidate = &basename[..basename.len() - ext.len()];
+            if valid_entry_name(candidate) {
+                return candidate.to_owned();
+            }
         }
     }
     basename.to_owned()
@@ -203,19 +206,29 @@ pub fn format_unix_mode(mode: u32) -> String {
     let kind = match mode & 0o170000 {
         0o040000 => 'd',
         0o120000 => 'l',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o010000 => 'p',
+        0o140000 => 's',
         _ => '-',
     };
-    let mut out = String::with_capacity(10);
-    out.push(kind);
+    let mut chars = [kind, '-', '-', '-', '-', '-', '-', '-', '-', '-'];
     let rwx = ['r', 'w', 'x'];
     for i in 0..9 {
-        out.push(if mode & (1 << (8 - i)) != 0 {
-            rwx[i % 3]
-        } else {
-            '-'
-        });
+        if mode & (1 << (8 - i)) != 0 {
+            chars[i + 1] = rwx[i % 3];
+        }
     }
-    out
+    if mode & 0o4000 != 0 {
+        chars[3] = if mode & 0o0100 != 0 { 's' } else { 'S' };
+    }
+    if mode & 0o2000 != 0 {
+        chars[6] = if mode & 0o0010 != 0 { 's' } else { 'S' };
+    }
+    if mode & 0o1000 != 0 {
+        chars[9] = if mode & 0o0001 != 0 { 't' } else { 'T' };
+    }
+    chars.into_iter().collect()
 }
 
 pub fn step_icon_size(current: i32, direction: i32) -> i32 {
@@ -234,12 +247,15 @@ pub fn step_icon_size(current: i32, direction: i32) -> i32 {
 }
 
 pub fn parse_clipboard_uris(text: &str, gnome_files: bool) -> (bool, Vec<gio::File>) {
-    let cut = gnome_files && text.starts_with("cut\n");
+    let cut = gnome_files && text.lines().next() == Some("cut");
     let files = text
         .lines()
         .map(str::trim)
         .filter(|line| {
-            line.starts_with("file://") || line.starts_with("smb://") || line.starts_with("sftp://")
+            !line.contains('\0')
+                && (line.starts_with("file://")
+                    || line.starts_with("smb://")
+                    || line.starts_with("sftp://"))
         })
         .map(gio::File::for_uri)
         .collect();
@@ -270,6 +286,8 @@ mod tests {
         assert_eq!(archive_folder_name("backup.TAR.GZ"), "backup");
         assert_eq!(archive_folder_name("docs.zip"), "docs");
         assert_eq!(archive_folder_name(".zip"), ".zip");
+        assert_eq!(archive_folder_name("..zip"), "..zip");
+        assert_eq!(archive_folder_name("...zip"), "...zip");
         assert_eq!(archive_folder_name("readme.txt"), "readme.txt");
     }
 
@@ -278,6 +296,9 @@ mod tests {
         assert_eq!(format_unix_mode(0o040755), "drwxr-xr-x");
         assert_eq!(format_unix_mode(0o100644), "-rw-r--r--");
         assert_eq!(format_unix_mode(0o120777), "lrwxrwxrwx");
+        assert_eq!(format_unix_mode(0o104755), "-rwsr-xr-x");
+        assert_eq!(format_unix_mode(0o041777), "drwxrwxrwt");
+        assert_eq!(format_unix_mode(0o010600), "prw-------");
         assert!(valid_entry_name("report.pdf"));
         assert!(!valid_entry_name(""));
         assert!(!valid_entry_name("."));
@@ -292,6 +313,9 @@ mod tests {
         assert_eq!(step_icon_size(32, -1), 32);
         assert_eq!(step_icon_size(96, 0), 64);
         let (cut, files) = parse_clipboard_uris("cut\nfile:///tmp/a\nignore\nsftp://h/b\n", true);
+        let (cut_crlf, files_crlf) = parse_clipboard_uris("cut\r\nfile:///tmp/c\r\n", true);
+        assert!(cut_crlf);
+        assert_eq!(files_crlf.len(), 1);
         assert!(cut);
         assert_eq!(files.len(), 2);
         let (cut2, _) = parse_clipboard_uris("cut\nfile:///tmp/a\n", false);

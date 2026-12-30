@@ -4,9 +4,6 @@ use gtk::{
 };
 use std::{
     cell::{Cell, RefCell},
-    fs,
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -94,6 +91,9 @@ impl ShapeMask {
     }
 
     pub fn stroke_segment(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64, erase: bool) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
         let pad = radius + 2.0;
         let min_x = (x0.min(x1) - pad).floor().max(0.0) as usize;
         let max_x = (x0.max(x1) + pad).ceil().min(self.width as f64 - 1.0) as usize;
@@ -135,10 +135,9 @@ impl ShapeMask {
     }
 
     pub fn fill_polygon(&mut self, points: &[(f64, f64)]) {
-        if points.len() < 3 {
+        if points.len() < 3 || self.width == 0 || self.height == 0 {
             return;
         }
-        self.data.fill(0);
         let mut min_y = self.height as f64;
         let mut max_y = 0.0f64;
         let mut min_x = self.width as f64;
@@ -156,6 +155,7 @@ impl ShapeMask {
         if x0 > x1 || y0 > y1 {
             return;
         }
+        self.data.fill(0);
 
         // 2x2 supersampled scanline even-odd fill for smooth anti-aliased edges.
         let mut hits = Vec::with_capacity(64);
@@ -226,34 +226,16 @@ impl ShapeMask {
     }
 
     pub fn save_png(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
-        }
         let tex = self.to_texture((255, 255, 255));
         let png = tex.save_to_png_bytes();
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        let res = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(png.as_ref())?;
-            file.sync_all().or_else(|_| file.flush())?;
-            drop(file);
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            fs::rename(&tmp, path)?;
-            Ok(())
-        })();
-        if let Err(err) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("Не удалось сохранить маску окна: {err}"));
-        }
-        Ok(())
+        plume::runtime::write_bytes_changed(path, png.as_ref())
+            .map(|_| ())
+            .map_err(|err| format!("Не удалось сохранить маску окна: {err}"))
     }
 
     pub fn load_png(path: &Path) -> Option<Self> {
+        let path_str = path.to_str()?;
+        plume::runtime::valid_shape_mask_path(Some(path_str))?;
         let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(
             path,
             MASK_SIZE as i32,
@@ -264,11 +246,19 @@ impl ShapeMask {
         let w = pixbuf.width() as usize;
         let h = pixbuf.height() as usize;
         let channels = pixbuf.n_channels() as usize;
-        let stride = pixbuf.rowstride() as usize;
+        let stride_raw = pixbuf.rowstride();
+        if stride_raw <= 0 {
+            return None;
+        }
+        let stride = stride_raw as usize;
         let has_alpha = pixbuf.has_alpha();
         let bytes = pixbuf.read_pixel_bytes();
         let raw = bytes.as_ref();
         if w != MASK_SIZE || h != MASK_SIZE || channels < 3 {
+            return None;
+        }
+        let needed = (h - 1).checked_mul(stride)?.checked_add(w.checked_mul(channels)?)?;
+        if raw.len() < needed {
             return None;
         }
         let mut data = vec![0u8; w * h];
@@ -376,6 +366,8 @@ impl EditorState {
             return;
         };
         self.mask.borrow_mut().data = prev;
+        self.lasso_points.borrow_mut().clear();
+        self.drag_last.set(None);
         self.mask_dirty.set(true);
         self.undo_btn.set_sensitive(!self.undo.borrow().is_empty());
         self.error_lbl.set_visible(false);
@@ -658,13 +650,18 @@ pub fn open_shape_editor(
 
     let drag = gtk::GestureDrag::new();
     drag.set_button(gdk::BUTTON_PRIMARY);
+    let active_tool = Rc::new(Cell::new(None));
     drag.connect_drag_begin(glib::clone!(
         #[weak]
         state,
+        #[strong]
+        active_tool,
         move |_, x, y| {
             state.error_lbl.set_visible(false);
+            let tool = state.tool.get();
+            active_tool.set(Some(tool));
             let (mx, my) = state.to_mask_coords(x, y);
-            match state.tool.get() {
+            match tool {
                 Tool::Lasso => {
                     let mut pts = state.lasso_points.borrow_mut();
                     pts.clear();
@@ -679,7 +676,7 @@ pub fn open_shape_editor(
                         mx,
                         my,
                         state.brush_radius.get(),
-                        state.tool.get() == Tool::Eraser,
+                        tool == Tool::Eraser,
                     );
                     state.mask_dirty.set(true);
                 }
@@ -690,14 +687,19 @@ pub fn open_shape_editor(
     drag.connect_drag_update(glib::clone!(
         #[weak]
         state,
+        #[strong]
+        active_tool,
         move |gesture, ox, oy| {
+            let Some(tool) = active_tool.get() else {
+                return;
+            };
             let Some((sx, sy)) = gesture.start_point() else {
                 return;
             };
             let (x, y) = (sx + ox, sy + oy);
             state.cursor_pos.set(Some((x, y)));
             let (mx, my) = state.to_mask_coords(x, y);
-            match state.tool.get() {
+            match tool {
                 Tool::Lasso => {
                     let mut pts = state.lasso_points.borrow_mut();
                     if pts
@@ -716,7 +718,7 @@ pub fn open_shape_editor(
                         mx,
                         my,
                         state.brush_radius.get(),
-                        state.tool.get() == Tool::Eraser,
+                        tool == Tool::Eraser,
                     );
                     state.mask_dirty.set(true);
                 }
@@ -727,8 +729,10 @@ pub fn open_shape_editor(
     drag.connect_drag_end(glib::clone!(
         #[weak]
         state,
+        #[strong]
+        active_tool,
         move |_, _, _| {
-            if state.tool.get() == Tool::Lasso {
+            if active_tool.take() == Some(Tool::Lasso) {
                 let pts = state.lasso_points.borrow_mut().drain(..).collect::<Vec<_>>();
                 if pts.len() >= 3 {
                     state.push_undo();
@@ -736,6 +740,18 @@ pub fn open_shape_editor(
                     state.mask_dirty.set(true);
                 }
             }
+            state.drag_last.set(None);
+            state.area.queue_draw();
+        }
+    ));
+    drag.connect_cancel(glib::clone!(
+        #[weak]
+        state,
+        #[strong]
+        active_tool,
+        move |_, _| {
+            active_tool.set(None);
+            state.lasso_points.borrow_mut().clear();
             state.drag_last.set(None);
             state.area.queue_draw();
         }
@@ -850,11 +866,15 @@ pub fn open_shape_editor(
     bottom.append(&save_btn);
     root.append(&bottom);
 
-    let dlg_cancel = dialog.clone();
-    cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+    let dlg_cancel = dialog.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(dlg) = dlg_cancel.upgrade() {
+            dlg.close();
+        }
+    });
 
     let on_saved = Rc::new(on_saved);
-    let dlg_save = dialog.clone();
+    let dlg_save = dialog.downgrade();
     save_btn.connect_clicked(glib::clone!(
         #[strong]
         state,
@@ -876,12 +896,14 @@ pub fn open_shape_editor(
                 return;
             }
             on_saved(path, mask);
-            dlg_save.close();
+            if let Some(dlg) = dlg_save.upgrade() {
+                dlg.close();
+            }
         }
     ));
 
     let keys = gtk::EventControllerKey::new();
-    let dlg_keys = dialog.clone();
+    let dlg_keys = dialog.downgrade();
     keys.connect_key_pressed(glib::clone!(
         #[weak]
         state,
@@ -889,7 +911,9 @@ pub fn open_shape_editor(
         glib::Propagation::Proceed,
         move |_, key, _, mods| {
             if key == gdk::Key::Escape {
-                dlg_keys.close();
+                if let Some(dlg) = dlg_keys.upgrade() {
+                    dlg.close();
+                }
                 return glib::Propagation::Stop;
             }
             if mods.contains(gdk::ModifierType::CONTROL_MASK)

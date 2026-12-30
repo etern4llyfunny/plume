@@ -73,7 +73,7 @@ fn resolve_icon_path(icon_name: &str) -> String {
         return String::new();
     }
     let direct = Path::new(icon_name);
-    if direct.is_file() {
+    if direct.is_absolute() && direct.is_file() {
         return icon_name.to_owned();
     }
     let home = env::var_os("HOME")
@@ -113,6 +113,14 @@ fn resolve_icon_path(icon_name: &str) -> String {
             if !dir.is_dir() {
                 continue;
             }
+            let has_ext = !icon_name.contains('/')
+                && (icon_name.ends_with(".svg") || icon_name.ends_with(".png"));
+            if has_ext {
+                let cand = dir.join(icon_name);
+                if cand.is_file() {
+                    return cand.to_string_lossy().into_owned();
+                }
+            }
             for ext in [".svg", ".png"] {
                 let cand = dir.join(format!("{icon_name}{ext}"));
                 if cand.is_file() {
@@ -142,12 +150,25 @@ fn find_icon_and_exec(desktop_id: &str) -> (String, String, String) {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
-    let search_dirs = [
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let mut search_dirs = vec![
         plume_root.join("share/applications"),
-        home.join(".local/share/applications"),
-        PathBuf::from("/usr/local/share/applications"),
-        PathBuf::from("/usr/share/applications"),
+        data_home.join("applications"),
     ];
+    if let Some(data_dirs) = env::var_os("XDG_DATA_DIRS").filter(|s| !s.is_empty()) {
+        for dir in env::split_paths(&data_dirs) {
+            if dir.is_absolute() {
+                search_dirs.push(dir.join("applications"));
+            }
+        }
+    } else {
+        search_dirs.push(PathBuf::from("/usr/local/share/applications"));
+        search_dirs.push(PathBuf::from("/usr/share/applications"));
+    }
     if !valid_desktop_id(desktop_id) {
         return (String::new(), String::new(), String::new());
     }
@@ -191,12 +212,88 @@ fn find_icon_and_exec(desktop_id: &str) -> (String, String, String) {
     (resolve_icon_path(&icon), cmd, name)
 }
 
+fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                no_comments.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && j + 1 < no_comments.len() {
+                out.push(no_comments[j + 1]);
+                j += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+        } else if b == b'"' {
+            in_str = true;
+            out.push(b);
+            j += 1;
+        } else if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if !matches!(no_comments.get(k), Some(b']' | b'}')) {
+                out.push(b);
+            }
+            j += 1;
+        } else {
+            out.push(b);
+            j += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 fn apply_to_runtime(rt: &Path) -> bool {
     let cfg_path = rt.join("waybar/config.jsonc");
     let Ok(raw) = fs::read_to_string(&cfg_path) else {
         return false;
     };
-    let Ok(mut data) = json::parse(&raw) else {
+    let clean = strip_jsonc(&raw);
+    let Ok(mut data) = json::parse(&clean) else {
         return false;
     };
     let pins = read_pins();
@@ -226,6 +323,12 @@ fn apply_to_runtime(rt: &Path) -> bool {
         }
         if !icon_path.is_empty() {
             let mod_name = format!("image#pin_{idx}");
+            let escaped_name = name
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('{', "{{")
+                .replace('}', "}}");
             data.insert(
                 mod_name.clone(),
                 Value::obj(vec![
@@ -233,19 +336,34 @@ fn apply_to_runtime(rt: &Path) -> bool {
                     ("size", Value::Int(18)),
                     ("on-click", Value::Str(cmd)),
                     ("tooltip", Value::Bool(true)),
-                    ("tooltip-format", Value::Str(name)),
+                    ("tooltip-format", Value::Str(escaped_name)),
                 ]),
             );
             pin_names.push(Value::Str(mod_name));
         } else {
             let mod_name = format!("custom/pin_{idx}");
-            let abbr: String = name.chars().take(2).collect::<String>().to_uppercase();
+            let abbr: String = name
+                .chars()
+                .take(2)
+                .collect::<String>()
+                .to_uppercase()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('{', "{{")
+                .replace('}', "}}");
+            let escaped_name = name
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('{', "{{")
+                .replace('}', "}}");
             data.insert(
                 mod_name.clone(),
                 Value::obj(vec![
                     ("format", Value::Str(abbr)),
                     ("on-click", Value::Str(cmd)),
-                    ("tooltip-format", Value::Str(name)),
+                    ("tooltip-format", Value::Str(escaped_name)),
                 ]),
             );
             pin_names.push(Value::Str(mod_name));
@@ -273,6 +391,9 @@ fn toggle(desktop_id: &str) -> Result<(), String> {
     if !valid_desktop_id(desktop_id) {
         return Err("Некорректный идентификатор приложения".to_owned());
     }
+    let dir = config_dir();
+    let _lock = plume::runtime::open_lock_file(&dir.join(".pinned.lock"))
+        .map_err(|e| e.to_string())?;
     let mut pins = read_pins();
     if let Some(pos) = pins.iter().position(|x| x == desktop_id) {
         pins.remove(pos);
@@ -298,7 +419,9 @@ fn main() -> ExitCode {
         },
         [cmd, rt] if cmd == "apply-runtime" => {
             if apply_to_runtime(Path::new(rt)) {
-                let _ = request("panel", Vec::new());
+                if plume::runtime::runtime_dir().ok().as_deref() == Some(Path::new(rt)) {
+                    let _ = request("panel", Vec::new());
+                }
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -320,5 +443,23 @@ mod tests {
         assert!(!valid_desktop_id("/etc/passwd.desktop"));
         assert!(!valid_desktop_id("a\nb.desktop"));
         assert!(!valid_desktop_id("not-desktop"));
+    }
+
+    #[test]
+    fn strip_jsonc_handles_comments_and_trailing_commas() {
+        let raw = r#"{
+  // line comment
+  "url": "https://example.com//not-a-comment", /* block */
+  "modules-left": ["a", "b",],
+}"#;
+        let parsed = json::parse(&strip_jsonc(raw)).unwrap();
+        assert_eq!(
+            parsed.get("url").and_then(Value::as_str),
+            Some("https://example.com//not-a-comment")
+        );
+        assert_eq!(
+            parsed.get("modules-left").and_then(Value::as_array).map(|a| a.len()),
+            Some(2)
+        );
     }
 }

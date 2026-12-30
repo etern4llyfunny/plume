@@ -216,13 +216,14 @@ impl Sampler {
     pub fn sample(&mut self) -> Option<Snapshot> {
         let time = Instant::now();
         let counters = Cpu::parse(&fs::read_to_string("/proc/stat").ok()?)?;
+        let same_cores = self.previous.is_none_or(|p| p.cores == counters.cores);
         let change = counters.delta(self.previous.replace(counters));
         let ram = fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|text| Usage::memory(&text));
         let disk = rustix::fs::statvfs("/")
             .ok()
-            .and_then(|info| Usage::new(info.f_blocks, info.f_bavail, info.f_frsize));
+            .and_then(|info| Usage::new(info.f_blocks, info.f_bfree, info.f_frsize));
         let processes = fs::read_dir("/proc").ok().map(|entries| {
             let mut rows: Vec<_> = entries
                 .flatten()
@@ -231,7 +232,12 @@ impl Sampler {
                     Process::read(pid)
                 })
                 .collect();
-            self.update_processes(&mut rows, counters.cores, change.map_or(0, |c| c.0));
+            let elapsed = if same_cores {
+                change.map_or(0, |c| c.0)
+            } else {
+                0
+            };
+            self.update_processes(&mut rows, counters.cores, elapsed);
             rows
         });
         if processes.is_none() {

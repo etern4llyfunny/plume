@@ -204,6 +204,7 @@ impl Table {
         let empty = label("Процессов не найдено", "pm-muted");
         empty.set_halign(gtk::Align::Center);
         empty.set_valign(gtk::Align::Center);
+        empty.set_visible(false);
         overlay.add_overlay(&empty);
         root.append(&overlay);
         selection.connect_items_changed(move |model, _, _, _| {

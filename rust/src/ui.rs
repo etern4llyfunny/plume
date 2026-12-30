@@ -10,7 +10,7 @@ use gtk::{
 use std::{
     ffi::{CStr, OsStr, c_int},
     fs,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     ptr,
 };
@@ -83,7 +83,11 @@ pub fn pref_str(file: &str, key: &str, fallback: &str) -> String {
 }
 
 pub fn set_pref_str(file: &str, key: &str, value: &str) -> Result<(), glib::Error> {
-    if key.is_empty()
+    if file.is_empty()
+        || file == "."
+        || file == ".."
+        || file.contains(['/', '\\', '\0', '\n', '\r'])
+        || key.is_empty()
         || key.contains(['\0', '\n', '\r', '='])
         || value.contains(['\0', '\n', '\r'])
     {
@@ -96,23 +100,7 @@ pub fn set_pref_str(file: &str, key: &str, value: &str) -> Result<(), glib::Erro
     ensure_dir_0700(&dir)?;
     let path = dir.join(file);
     let lock_path = dir.join(format!(".{file}.lock"));
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .ok();
-    if let Some(ref f) = lock_file {
-        loop {
-            match rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive) {
-                Ok(()) => break,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => break,
-            }
-        }
-    }
+    let _lock_file = crate::runtime::open_lock_file(&lock_path).map_err(file_error_from_io)?;
     let old = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -307,16 +295,40 @@ pub fn sync_wallpaper_for_mode(light: bool) -> Result<(), glib::Error> {
 pub fn set_wallpaper(path: &str) -> Result<(), glib::Error> {
     if !path.is_empty() {
         let p = Path::new(path);
-        let valid_media = p.is_file()
-            && (crate::wallpaper::is_supported_wallpaper(p)
-                || gdk_pixbuf::Pixbuf::file_info(p).is_some());
-        if !p.is_absolute() || path.contains('\n') || !valid_media {
+        if !p.is_absolute() || path.contains(['\n', '\r', '\0']) || !p.is_file() {
             return Err(glib::Error::new(
                 gio::IOErrorEnum::InvalidData,
                 "Не удалось прочитать файл для обоев",
             ));
         }
-        if crate::wallpaper::classify_wallpaper(p).is_animated() {
+        let (valid_media, animated) = match crate::wallpaper::classify_by_extension(p) {
+            Some(crate::wallpaper::WallpaperKind::Video)
+            | Some(crate::wallpaper::WallpaperKind::AnimatedImage) => (true, true),
+            Some(crate::wallpaper::WallpaperKind::StaticImage) => {
+                let is_anim_webp =
+                    crate::wallpaper::extension_lower(p).as_deref() == Some("webp")
+                        && crate::wallpaper::probe_media(p)
+                            .is_some_and(|info| info.nb_frames > 1 || info.duration_secs > 0.1);
+                (true, is_anim_webp)
+            }
+            None => {
+                if let Some(info) = crate::wallpaper::probe_media(p)
+                    && info.width > 0
+                    && info.height > 0
+                {
+                    (true, info.duration_secs > 0.5 || info.nb_frames > 1)
+                } else {
+                    (gdk_pixbuf::Pixbuf::file_info(p).is_some(), false)
+                }
+            }
+        };
+        if !valid_media {
+            return Err(glib::Error::new(
+                gio::IOErrorEnum::InvalidData,
+                "Не удалось прочитать файл для обоев",
+            ));
+        }
+        if animated {
             let src = p.to_path_buf();
             let cfg = crate::wallpaper::WallpaperConfig::load();
             std::thread::spawn(move || {
@@ -357,6 +369,10 @@ pub fn texture_from_pixbuf(pixbuf: &gdk_pixbuf::Pixbuf) -> gdk::Texture {
 }
 
 pub fn thumbnail_texture(path: &str, size: i32) -> Option<gdk::Texture> {
+    let (_, w, h) = gdk_pixbuf::Pixbuf::file_info(path)?;
+    if w <= 0 || h <= 0 || (w as u64).saturating_mul(h as u64) > 100_000_000 {
+        return None;
+    }
     let raw = gdk_pixbuf::Pixbuf::from_file_at_scale(path, size, size, true).ok()?;
     let oriented = raw.apply_embedded_orientation().unwrap_or(raw);
     Some(texture_from_pixbuf(&oriented))
@@ -619,9 +635,22 @@ pub fn install_style(app: &gtk::Application) {
 
 pub fn stylesheet_str(name: &str) {
     assert!(gtk::is_initialized_main_thread());
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+    {
+        return;
+    }
     let Some(display) = gdk::Display::default() else {
         return;
     };
+    let marker = format!("plume-stylesheet:{name}");
+    // SAFETY: private marker key on GdkDisplay preventing duplicate stylesheet registration.
+    if unsafe { display.data::<bool>(&marker) }.is_some() {
+        return;
+    }
     let path = root_dir().join("config/gtk").join(name);
     let css = gtk::CssProvider::new();
     css.load_from_path(path);
@@ -630,6 +659,7 @@ pub fn stylesheet_str(name: &str) {
         &css,
         gtk::STYLE_PROVIDER_PRIORITY_USER + 3,
     );
+    unsafe { display.set_data(&marker, true) };
 }
 
 pub fn app_window(app: &gtk::Application) -> gtk::ApplicationWindow {

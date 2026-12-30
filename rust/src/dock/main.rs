@@ -122,6 +122,13 @@ impl Dock {
                 dock.on_pointer_enter();
             }
         ));
+        trig_motion.connect_leave(glib::clone!(
+            #[weak]
+            dock,
+            move |_| {
+                dock.on_pointer_leave();
+            }
+        ));
         dock.trigger.add_controller(trig_motion);
 
         let dock_motion = gtk::EventControllerMotion::new();
@@ -139,7 +146,7 @@ impl Dock {
                 dock.on_pointer_leave();
             }
         ));
-        dock.bar.add_controller(dock_motion);
+        dock.window.add_controller(dock_motion);
 
         plume::watch(
             &dock.window,
@@ -178,14 +185,18 @@ impl Dock {
                     let dock_enter = Rc::downgrade(&dock);
                     surface.connect_enter_monitor(move |_, _| {
                         if let Some(d) = dock_enter.upgrade() {
-                            d.configure();
+                            let edge = d.edge.get();
+                            edge.apply(&d.window, &d.bar, &d.row, &d.scroll);
+                            if let Some(strip) = d.trigger.child().and_downcast::<gtk::Box>() {
+                                edge.apply_trigger(&d.trigger, &strip);
+                            }
                         }
                     });
                 }
             }
         ));
-        dock.configure();
         dock.reload_pins();
+        dock.configure();
         dock
     }
 
@@ -225,6 +236,11 @@ impl Dock {
 
     fn update_visibility(&self) {
         let active = self.enabled.get() && self.has_items.get();
+        if !active {
+            self.cancel_hide();
+            self.hovered.set(false);
+            self.revealed.set(false);
+        }
         let show_dock = active && (!self.autohide.get() || self.revealed.get());
         let show_trigger = active && self.autohide.get() && !show_dock;
         if show_dock {
@@ -381,6 +397,7 @@ impl Dock {
     fn close_menu(&self) {
         if let Some(menu) = self.popover.upgrade() {
             self.popover.set(None);
+            menu.popdown();
             if menu.parent().is_some() {
                 menu.unparent();
             }

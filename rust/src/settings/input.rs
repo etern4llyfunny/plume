@@ -35,6 +35,14 @@ pub fn input_saved(app: &Rc<SettingsApp>, label: Option<&gtk::Label>, saved: boo
     let merged_typography = app.input_typography.get() || is_typography;
     app.input_status.replace(Some(label.clone()));
     app.input_typography.set(merged_typography);
+    thread_local! {
+        static INPUT_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let my_gen = INPUT_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
     let label_weak = label.downgrade();
     let app_weak = Rc::downgrade(app);
     let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
@@ -52,6 +60,9 @@ pub fn input_saved(app: &Rc<SettingsApp>, label: Option<&gtk::Label>, saved: boo
         };
         let cb_label = target.downgrade();
         plume::query(&target, &["plume-apply-theme", flag], move |output| {
+            if INPUT_GEN.with(|g| g.get()) != my_gen {
+                return;
+            }
             if let Some(lbl) = cb_label.upgrade() {
                 lbl.set_text(if output.is_some() {
                     "Изменения применены"
@@ -79,13 +90,49 @@ fn save_and_apply_keyboard(app: &Rc<SettingsApp>) {
         .map_or(0, |d| d.selected() as usize);
     let toggle = TOGGLE_IDS.get(t_idx).copied().unwrap_or(TOGGLE_IDS[0]);
     let kbd_path = config_dir().join("keyboard.env");
+    let raw_existing = fs::read_to_string(&kbd_path).unwrap_or_default();
     let mut existing_opts = None;
     let mut _existing_layout = None;
-    if let Ok(raw) = fs::read_to_string(&kbd_path) {
-        parse_env_for_kbd(&raw, &mut _existing_layout, &mut existing_opts);
+    if !raw_existing.is_empty() {
+        parse_env_for_kbd(&raw_existing, &mut _existing_layout, &mut existing_opts);
+    }
+    if existing_opts.is_none()
+        && let Ok(sys_raw) = fs::read_to_string("/etc/environment")
+    {
+        parse_env_for_kbd(&sys_raw, &mut _existing_layout, &mut existing_opts);
     }
     let merged_opts = super::model::merge_xkb_options(existing_opts.as_deref(), toggle);
-    let body = format!("XKB_DEFAULT_LAYOUT={csv}\nXKB_DEFAULT_OPTIONS={merged_opts}\n");
+    let mut body = String::new();
+    let mut wrote_layout = false;
+    let mut wrote_opts = false;
+    for line in raw_existing.lines() {
+        let trimmed = line.trim();
+        let unexported = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let key = unexported.split_once('=').map(|(k, _)| k.trim());
+        if key == Some("XKB_DEFAULT_LAYOUT") {
+            if !wrote_layout {
+                body.push_str(&format!("XKB_DEFAULT_LAYOUT={csv}\n"));
+                wrote_layout = true;
+            }
+        } else if key == Some("XKB_DEFAULT_OPTIONS") {
+            if !wrote_opts {
+                body.push_str(&format!("XKB_DEFAULT_OPTIONS={merged_opts}\n"));
+                wrote_opts = true;
+            }
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if !wrote_layout {
+        body.push_str(&format!("XKB_DEFAULT_LAYOUT={csv}\n"));
+    }
+    if !wrote_opts {
+        body.push_str(&format!("XKB_DEFAULT_OPTIONS={merged_opts}\n"));
+    }
     let saved = super::model::write_private_file(&kbd_path, &body).is_ok();
     let label = app.kbd_status_lbl.borrow().clone();
     input_saved(app, label.as_ref(), saved);
@@ -300,7 +347,7 @@ fn save_and_apply_mouse(app: &Rc<SettingsApp>) {
         "disable_touchpad_while_typing",
         sw(&app.disable_while_typing_switch, true),
     );
-    let saved = key.save_to_file(config_dir().join("mouse.ini")).is_ok();
+    let saved = super::model::write_private_file(&config_dir().join("mouse.ini"), &key.to_data()).is_ok();
     let label = app.mouse_status_label.borrow().clone();
     input_saved(app, label.as_ref(), saved);
 }

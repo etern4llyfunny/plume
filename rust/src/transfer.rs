@@ -1,9 +1,9 @@
 //! Safe file copy and cross-device move (pure Rust replacement for `plume-transfer.c`).
 
 use gtk::{gio, glib, prelude::*};
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
-const ATTRIBUTES: &str = "standard::type,id::file,etag::value,unix::mode";
+const ATTRIBUTES: &str = "standard::type,standard::symlink-target,id::file,etag::value,unix::mode";
 
 struct Copied {
     source: gio::File,
@@ -12,7 +12,9 @@ struct Copied {
     target_id: Option<String>,
     source_etag: Option<String>,
     target_etag: Option<String>,
-    directory: bool,
+    source_link: Option<String>,
+    target_link: Option<String>,
+    kind: gio::FileType,
 }
 
 fn check_parent(source: &gio::File, parent: &gio::File) -> Result<(), glib::Error> {
@@ -162,7 +164,10 @@ fn copy_tree<F: FnMut(i64, i64)>(
                     "Некорректная папка назначения.",
                 )
             })?;
-            fs::create_dir(&path).map_err(io_to_glib)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(io_to_glib)?;
             Some(path)
         } else {
             target.make_directory(Some(cancel))?;
@@ -187,11 +192,14 @@ fn copy_tree<F: FnMut(i64, i64)>(
             }
             return Err(err);
         }
-        let _ = source.copy_attributes(
+        if let Err(err) = source.copy_attributes(
             target,
             gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
             Some(cancel),
-        );
+        ) && !err.matches(gio::IOErrorEnum::NotSupported)
+        {
+            return Err(err);
+        }
         if let Some(path) = native_path {
             sync_dir(&path)?;
         }
@@ -217,7 +225,13 @@ fn copy_tree<F: FnMut(i64, i64)>(
             target_id: dest.attribute_string("id::file").map(Into::into),
             source_etag: info.etag().map(Into::into),
             target_etag: dest.etag().map(Into::into),
-            directory: ftype == gio::FileType::Directory,
+            source_link: (ftype == gio::FileType::SymbolicLink)
+                .then(|| info.symlink_target().map(|p| p.to_string_lossy().into_owned()))
+                .flatten(),
+            target_link: (ftype == gio::FileType::SymbolicLink)
+                .then(|| dest.symlink_target().map(|p| p.to_string_lossy().into_owned()))
+                .flatten(),
+            kind: ftype,
         });
     }
     Ok(())
@@ -227,7 +241,8 @@ fn unchanged(
     file: &gio::File,
     id: Option<&str>,
     etag: Option<&str>,
-    directory: bool,
+    symlink_target: Option<&str>,
+    kind: gio::FileType,
     cancel: &gio::Cancellable,
 ) -> Result<(), glib::Error> {
     let now = file.query_info(
@@ -237,12 +252,19 @@ fn unchanged(
     )?;
     let now_id = now.attribute_string("id::file");
     let now_etag = now.etag();
-    let same_id = id == now_id.as_deref();
+    let same_id = id.is_some() && id == now_id.as_deref();
     let ok = same_id
-        && if directory {
-            id.is_some() && now.file_type() == gio::FileType::Directory
-        } else {
-            etag.is_some() && etag == now_etag.as_deref()
+        && match kind {
+            gio::FileType::Directory => now.file_type() == gio::FileType::Directory,
+            gio::FileType::SymbolicLink => {
+                let now_link = now
+                    .symlink_target()
+                    .map(|p| p.to_string_lossy().into_owned());
+                now.file_type() == gio::FileType::SymbolicLink
+                    && symlink_target.is_some()
+                    && symlink_target == now_link.as_deref()
+            }
+            _ => etag.is_some() && etag == now_etag.as_deref(),
         };
     if ok {
         return Ok(());
@@ -298,14 +320,16 @@ pub fn transfer_file<F: FnMut(i64, i64)>(
                 &item.source,
                 item.source_id.as_deref(),
                 item.source_etag.as_deref(),
-                item.directory,
+                item.source_link.as_deref(),
+                item.kind,
                 cancel,
             )?;
             unchanged(
                 &item.target,
                 item.target_id.as_deref(),
                 item.target_etag.as_deref(),
-                item.directory,
+                item.target_link.as_deref(),
+                item.kind,
                 cancel,
             )?;
         }
@@ -386,6 +410,45 @@ mod tests {
         let entries: Vec<_> = fs::read_dir(&base).unwrap().flatten().collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name(), "file");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn symlink_move_verification_succeeds() {
+        let base = tmpdir("symlink-move");
+        let target_file = base.join("target");
+        fs::write(&target_file, b"hello").unwrap();
+        let src_link = base.join("src-link");
+        let dst_link = base.join("dst-link");
+        symlink(&target_file, &src_link).unwrap();
+        let cancel = gio::Cancellable::new();
+        let src_g = gio::File::for_path(&src_link);
+        let dst_g = gio::File::for_path(&dst_link);
+        let info = src_g
+            .query_info(ATTRIBUTES, gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS, Some(&cancel))
+            .unwrap();
+        let mut copied = Some(Vec::new());
+        copy_tree(&mut copied, &src_g, &dst_g, &info, &cancel, &mut |_, _| {}).unwrap();
+        for item in copied.unwrap() {
+            unchanged(
+                &item.source,
+                item.source_id.as_deref(),
+                item.source_etag.as_deref(),
+                item.source_link.as_deref(),
+                item.kind,
+                &cancel,
+            )
+            .unwrap();
+            unchanged(
+                &item.target,
+                item.target_id.as_deref(),
+                item.target_etag.as_deref(),
+                item.target_link.as_deref(),
+                item.kind,
+                &cancel,
+            )
+            .unwrap();
+        }
         let _ = fs::remove_dir_all(base);
     }
 }

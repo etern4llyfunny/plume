@@ -65,6 +65,7 @@ struct Inner {
     own_name_id: Option<gio::OwnerId>,
     watcher_reg_id: Option<gio::RegistrationId>,
     host_name_id: Option<gio::OwnerId>,
+    is_watcher_owner: bool,
     on_change: Vec<Box<dyn Fn()>>,
     _watcher_sigs: Vec<gio::SignalSubscriptionId>,
     _owner_sig: Option<gio::SignalSubscriptionId>,
@@ -72,6 +73,39 @@ struct Inner {
 
 pub struct TrayHost {
     inner: RefCell<Inner>,
+}
+
+fn self_inner_pop_replace(pop: &gtk::Popover) -> Option<gtk::Popover> {
+    thread_local! {
+        static OPEN_POPOVER: RefCell<Option<glib::WeakRef<gtk::Popover>>> =
+            const { RefCell::new(None) };
+    }
+    OPEN_POPOVER.with(|slot| {
+        let prev = slot.borrow_mut().take().and_then(|w| w.upgrade());
+        *slot.borrow_mut() = Some(pop.downgrade());
+        prev
+    })
+}
+
+fn valid_bus_name(bus: &str) -> bool {
+    !bus.is_empty()
+        && bus.len() <= 255
+        && bus
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        && (bus.starts_with(':') || bus.contains('.'))
+        && !bus.contains("..")
+}
+
+fn valid_object_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains("//") {
+        return false;
+    }
+    if path.len() > 1 && path.ends_with('/') {
+        return false;
+    }
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_'))
 }
 
 fn split_service_and_path(raw: &str, sender: Option<&str>) -> (String, String, String) {
@@ -143,8 +177,16 @@ fn pick_pixmap(variant: &glib::Variant, target_size: i32) -> Option<(i32, i32, V
         let Some(bytes_var) = child_at(&entry, 2) else {
             continue;
         };
+        let expected = (w as usize) * (h as usize) * 4;
+        if !bytes_var.is_container() {
+            continue;
+        }
+        let n = bytes_var.n_children();
+        if n < expected || n > 512 * 512 * 4 {
+            continue;
+        }
         let raw: Vec<u8> = bytes_var.get::<Vec<u8>>().unwrap_or_default();
-        if raw.len() < (w as usize) * (h as usize) * 4 {
+        if raw.len() < expected {
             continue;
         }
         let score = (w.max(h) - target_size).abs();
@@ -212,7 +254,7 @@ fn parse_item_props(
         match k.as_str() {
             "Title" => {
                 if let Some(s) = v.get::<String>() {
-                    item.title = s;
+                    item.title = s.chars().take(512).collect();
                 }
             }
             "Status" => {
@@ -222,19 +264,19 @@ fn parse_item_props(
             }
             "IconName" => {
                 if let Some(s) = v.get::<String>() {
-                    item.icon_name = s;
+                    item.icon_name = s.chars().take(512).collect();
                 }
             }
             "IconThemePath" => {
                 if let Some(s) = v.get::<String>() {
-                    item.icon_theme_path = s;
+                    item.icon_theme_path = s.chars().take(1024).collect();
                 }
             }
             "IconPixmap" => {
                 item.pixmap = pick_pixmap(&v, 24);
             }
             "ToolTip" => {
-                item.tooltip = parse_tooltip(&v);
+                item.tooltip = parse_tooltip(&v).chars().take(512).collect();
             }
             "Menu" => {
                 if let Some(p) = v.get::<glib::variant::ObjectPath>() {
@@ -329,7 +371,7 @@ impl TrayHost {
                             .and_then(|v| v.get::<String>())
                             .unwrap_or_default();
                         let (key, bus, obj) = split_service_and_path(&service, sender);
-                        if !bus.is_empty() {
+                        if valid_bus_name(&bus) && valid_object_path(&obj) {
                             let added = {
                                 let mut inner = host.inner.borrow_mut();
                                 if inner.registered_ids.contains(&key) {
@@ -390,15 +432,25 @@ impl TrayHost {
             self.inner.borrow_mut().watcher_reg_id = Some(id);
         }
 
+        let weak_acq = Rc::downgrade(self);
         let weak_lost = Rc::downgrade(self);
         let owner_id = gio::bus_own_name_on_connection(
             conn,
             WATCHER_NAME,
             gio::BusNameOwnerFlags::NONE,
-            |_conn, _name| {},
+            move |conn, _name| {
+                if let Some(host) = weak_acq.upgrade() {
+                    let mut inner = host.inner.borrow_mut();
+                    inner.is_watcher_owner = true;
+                    for old in inner._watcher_sigs.drain(..) {
+                        conn.signal_unsubscribe(old);
+                    }
+                }
+            },
             move |conn, _name| {
                 // Another watcher already owns the name: subscribe to its signals.
                 if let Some(host) = weak_lost.upgrade() {
+                    host.inner.borrow_mut().is_watcher_owner = false;
                     host.subscribe_external_watcher(&conn);
                 }
             },
@@ -502,24 +554,38 @@ impl TrayHost {
                     .and_then(|v| v.get::<String>())
                     .unwrap_or_default();
                 if new_owner.is_empty() && !name.is_empty() {
-                    let removed: Vec<String> = {
+                    let prefix = format!("{name}/");
+                    let (removed, is_owner): (Vec<String>, bool) = {
                         let inner = host.inner.borrow();
-                        inner
-                            .items
-                            .iter()
-                            .filter(|it| it.bus_name == name)
-                            .map(|it| it.key.clone())
-                            .collect()
+                        let mut keys = Vec::new();
+                        for it in &inner.items {
+                            if it.bus_name == name && !keys.contains(&it.key) {
+                                keys.push(it.key.clone());
+                            }
+                        }
+                        for k in &inner.registered_ids {
+                            if k.starts_with(&prefix) && !keys.contains(k) {
+                                keys.push(k.clone());
+                            }
+                        }
+                        for k in inner.item_subs.keys() {
+                            if k.starts_with(&prefix) && !keys.contains(k) {
+                                keys.push(k.clone());
+                            }
+                        }
+                        (keys, inner.is_watcher_owner)
                     };
                     for key in removed {
                         host.remove_item(&key);
-                        let _ = conn.emit_signal(
-                            None::<&str>,
-                            WATCHER_PATH,
-                            WATCHER_IFACE,
-                            "StatusNotifierItemUnregistered",
-                            Some(&(key,).to_variant()),
-                        );
+                        if is_owner {
+                            let _ = conn.emit_signal(
+                                None::<&str>,
+                                WATCHER_PATH,
+                                WATCHER_IFACE,
+                                "StatusNotifierItemUnregistered",
+                                Some(&(key,).to_variant()),
+                            );
+                        }
                     }
                 }
             },
@@ -552,6 +618,9 @@ impl TrayHost {
     }
 
     fn track_item(self: &Rc<Self>, key: String, bus: String, obj: String) {
+        if !valid_bus_name(&bus) || !valid_object_path(&obj) {
+            return;
+        }
         let Some(conn) = self.inner.borrow().conn.clone() else {
             return;
         };
@@ -613,15 +682,21 @@ impl TrayHost {
                     return;
                 };
                 let item = parse_item_props(k.clone(), b, o, &dict);
-                {
+                let updated = {
                     let mut inner = host.inner.borrow_mut();
-                    if let Some(existing) = inner.items.iter_mut().find(|it| it.key == k) {
+                    if !inner.item_subs.contains_key(&k) {
+                        false
+                    } else if let Some(existing) = inner.items.iter_mut().find(|it| it.key == k) {
                         *existing = item;
+                        true
                     } else {
                         inner.items.push(item);
+                        true
                     }
+                };
+                if updated {
+                    host.notify_rc();
                 }
-                host.notify_rc();
             },
         );
     }
@@ -746,10 +821,26 @@ impl TrayHost {
                             );
                             return;
                         };
+                        let call_fallback = || {
+                            conn_click.call(
+                                Some(&fallback_item.bus_name),
+                                &fallback_item.object_path,
+                                ITEM_IFACE,
+                                "ContextMenu",
+                                Some(&(x, y).to_variant()),
+                                None,
+                                gio::DBusCallFlags::NONE,
+                                2000,
+                                gio::Cancellable::NONE,
+                                |_| {},
+                            );
+                        };
                         let Some(root_node) = child_at(&val, 1) else {
+                            call_fallback();
                             return;
                         };
                         let Some(children) = child_at(&root_node, 2) else {
+                            call_fallback();
                             return;
                         };
                         let pop = gtk::Popover::new();
@@ -758,7 +849,7 @@ impl TrayHost {
                         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
                         let mut added = 0;
                         if children.is_container() {
-                            for i in 0..children.n_children() {
+                            for i in 0..children.n_children().min(200) {
                                 let raw_node = children.child_value(i);
                                 let node = raw_node.as_variant().unwrap_or(raw_node);
                                 let item_id = child_at(&node, 0)
@@ -785,7 +876,10 @@ impl TrayHost {
                                             "label" => {
                                                 label = unescape_dbusmenu_label(
                                                     &vv.get::<String>().unwrap_or_default(),
-                                                );
+                                                )
+                                                .chars()
+                                                .take(128)
+                                                .collect();
                                             }
                                             "visible" => visible = vv.get::<bool>().unwrap_or(true),
                                             "enabled" => enabled = vv.get::<bool>().unwrap_or(true),
@@ -855,8 +949,23 @@ impl TrayHost {
                             );
                             return;
                         }
+                        if let Some(prev) = self_inner_pop_replace(&pop) {
+                            prev.popdown();
+                            if prev.parent().is_some() {
+                                prev.unparent();
+                            }
+                        }
                         pop.set_child(Some(&list));
                         pop.set_parent(&anchor);
+                        let pop_destroy = pop.downgrade();
+                        anchor.connect_destroy(move |_| {
+                            if let Some(p) = pop_destroy.upgrade() {
+                                p.popdown();
+                                if p.parent().is_some() {
+                                    p.unparent();
+                                }
+                            }
+                        });
                         pop.connect_closed(|p| {
                             if p.parent().is_some() {
                                 p.unparent();
@@ -914,12 +1023,14 @@ pub fn item_image(item: &TrayItem, size: i32) -> gtk::Image {
     }
     if !item.icon_name.is_empty() {
         if !item.icon_theme_path.is_empty()
+            && Path::new(&item.icon_theme_path).is_absolute()
             && Path::new(&item.icon_theme_path).is_dir()
             && let Some(display) = gdk::Display::default()
         {
             let theme = gtk::IconTheme::for_display(&display);
             let theme_path = Path::new(&item.icon_theme_path);
-            if !theme.search_path().iter().any(|p| p == theme_path) {
+            let current_paths = theme.search_path();
+            if current_paths.len() < 64 && !current_paths.iter().any(|p| p == theme_path) {
                 theme.add_search_path(theme_path);
             }
             if theme.has_icon(&item.icon_name) {
@@ -928,8 +1039,12 @@ pub fn item_image(item: &TrayItem, size: i32) -> gtk::Image {
                 return img;
             }
         }
-        if item.icon_name.starts_with('/') && Path::new(&item.icon_name).is_file() {
-            let img = gtk::Image::from_file(&item.icon_name);
+        if item.icon_name.starts_with('/')
+            && std::fs::metadata(&item.icon_name)
+                .is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
+            && let Some(tex) = plume::thumbnail_texture(&item.icon_name, size)
+        {
+            let img = gtk::Image::from_paintable(Some(&tex));
             img.set_pixel_size(size);
             return img;
         }

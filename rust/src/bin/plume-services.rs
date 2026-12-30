@@ -137,26 +137,32 @@ impl Component {
     }
 
     fn check(&mut self, now: Instant) {
-        if let Some(child) = self.process.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            self.failures = if now.saturating_duration_since(self.started) > Duration::from_secs(30)
-            {
-                0
-            } else {
-                (self.failures + 1).min(6)
+        if let Some(child) = self.process.as_mut() {
+            let exited = match child.try_wait() {
+                Ok(Some(status)) => Some(
+                    status
+                        .code()
+                        .or_else(|| status.signal().map(|s| -s))
+                        .unwrap_or(1),
+                ),
+                Ok(None) => None,
+                Err(_) => Some(1),
             };
-            let wait_secs = 1u64 << self.failures;
-            self.retry = now + Duration::from_secs(wait_secs);
-            let code = status
-                .code()
-                .or_else(|| status.signal().map(|s| -s))
-                .unwrap_or(1);
-            log(&format!(
-                "{} завершился ({code}), повтор через {wait_secs} с",
-                self.argv[0]
-            ));
-            self.process = None;
+            if let Some(code) = exited {
+                self.failures =
+                    if now.saturating_duration_since(self.started) > Duration::from_secs(30) {
+                        0
+                    } else {
+                        (self.failures + 1).min(6)
+                    };
+                let wait_secs = 1u64 << self.failures;
+                self.retry = now + Duration::from_secs(wait_secs);
+                log(&format!(
+                    "{} завершился ({code}), повтор через {wait_secs} с",
+                    self.argv[0]
+                ));
+                self.process = None;
+            }
         }
         if self.process.is_none() && now >= self.retry {
             self.start();
@@ -165,7 +171,7 @@ impl Component {
 
     fn notify(&mut self, sig: c_int) {
         if let Some(child) = self.process.as_mut()
-            && child.try_wait().ok().flatten().is_none()
+            && matches!(child.try_wait(), Ok(None))
         {
             unsafe { kill(child.id() as c_int, sig) };
         }
@@ -175,7 +181,7 @@ impl Component {
 fn stop_all(mut processes: Vec<Child>) {
     let mut alive = Vec::new();
     for mut p in processes.drain(..) {
-        if p.try_wait().ok().flatten().is_none() {
+        if matches!(p.try_wait(), Ok(None)) {
             unsafe { kill(p.id() as c_int, SIGTERM) };
             alive.push(p);
         }
@@ -183,44 +189,60 @@ fn stop_all(mut processes: Vec<Child>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     for mut p in alive {
         loop {
-            if p.try_wait().ok().flatten().is_some() {
-                break;
+            match p.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    unsafe { kill(p.id() as c_int, SIGKILL) };
+                    let _ = p.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             }
-            if Instant::now() >= deadline {
-                unsafe { kill(p.id() as c_int, SIGKILL) };
-                let _ = p.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
         }
     }
 }
 
-fn stop_async(mut proc: Child) {
-    if proc.try_wait().ok().flatten().is_some() {
+fn stop_async(mut proc: Child, threads: &mut Vec<std::thread::JoinHandle<()>>) {
+    if !matches!(proc.try_wait(), Ok(None)) {
         return;
     }
     unsafe { kill(proc.id() as c_int, SIGTERM) };
-    let _ = std::thread::spawn(move || {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(proc)));
+    let worker_slot = slot.clone();
+    match std::thread::Builder::new().spawn(move || {
+        let Some(mut proc) = worker_slot.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if proc.try_wait().ok().flatten().is_some() {
-                break;
+            match proc.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    unsafe { kill(proc.id() as c_int, SIGKILL) };
+                    let _ = proc.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             }
-            if Instant::now() >= deadline {
-                unsafe { kill(proc.id() as c_int, SIGKILL) };
-                let _ = proc.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
         }
-    });
+    }) {
+        Ok(handle) => {
+            threads.retain(|h| !h.is_finished());
+            threads.push(handle);
+        }
+        Err(_) => {
+            if let Some(proc) = slot.lock().ok().and_then(|mut g| g.take()) {
+                stop_all(vec![proc]);
+            }
+        }
+    }
 }
 
 struct Session {
     components: HashMap<String, Component>,
     color_proc: Option<Child>,
     tasks: Vec<Child>,
+    stop_threads: Vec<std::thread::JoinHandle<()>>,
     started: bool,
     stopping: bool,
     events: Option<UnixStream>,
@@ -235,6 +257,7 @@ impl Session {
             components: HashMap::new(),
             color_proc: None,
             tasks: Vec::new(),
+            stop_threads: Vec::new(),
             started: false,
             stopping: false,
             events: None,
@@ -245,10 +268,12 @@ impl Session {
     }
 
     fn apply_color(&mut self) {
-        if let Some(proc) = self.color_proc.take() {
-            stop_async(proc);
-        }
         stop_gammastep();
+        if let Some(mut proc) = self.color_proc.take()
+            && matches!(proc.try_wait(), Ok(None))
+        {
+            stop_all(vec![proc]);
+        }
         let color = preferences("color.ini");
         if color.get("warm").map(String::as_str) != Some("true") {
             return;
@@ -279,7 +304,7 @@ impl Session {
         if let Some(prev) = self.components.remove(name)
             && let Some(proc) = prev.process
         {
-            stop_async(proc);
+            stop_async(proc, &mut self.stop_threads);
         }
         if let Some(argv) = argv {
             let mut comp = Component::new(argv);
@@ -345,6 +370,14 @@ impl Session {
             .any(|(k, v)| *k == "WAYLAND_DISPLAY" && !v.is_empty())
         {
             return;
+        }
+        if env::var("PLUME_NESTED").as_deref() == Ok("1") {
+            for key in ["DISPLAY", "XAUTHORITY"] {
+                if !display.iter().any(|(k, _)| *k == key) {
+                    // SAFETY: single-threaded supervisor process.
+                    unsafe { env::remove_var(key) };
+                }
+            }
         }
         for (k, v) in display {
             // SAFETY: single-threaded supervisor process.
@@ -445,7 +478,9 @@ impl Session {
         };
         match receive_message(stream) {
             Ok(event) => {
-                if let Some(ev) = event.get("event").and_then(Value::as_str) {
+                if event.get("error").is_some() {
+                    self.disconnect();
+                } else if let Some(ev) = event.get("event").and_then(Value::as_str) {
                     self.refresh_at = Some(Instant::now() + Duration::from_millis(50));
                     if ev == "output-layout-changed" {
                         self.panel_at = Some(Instant::now() + Duration::from_millis(150));
@@ -515,6 +550,13 @@ impl Session {
                 return ExitCode::from(1);
             }
         };
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _control_guard = RemoveOnDrop(control_path.clone());
         unsafe {
             signal(SIGTERM, handle_stop);
             signal(SIGINT, handle_stop);
@@ -614,6 +656,9 @@ impl Session {
         children.append(&mut self.tasks);
         stop_all(children);
         stop_all(vec![wm]);
+        for handle in self.stop_threads.drain(..) {
+            let _ = handle.join();
+        }
 
         if self.stopping || STOP_REQUESTED.load(Ordering::SeqCst) {
             return ExitCode::SUCCESS;

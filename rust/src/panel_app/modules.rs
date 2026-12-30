@@ -1,7 +1,7 @@
 //! Native GTK4 module widgets for `plume-panel`.
 
 use crate::{mpris::MprisClient, tray::{TrayHost, item_image}};
-use gtk::{Align, Orientation, gdk, gio, glib, pango, prelude::*};
+use gtk::{Align, Orientation, gio, glib, pango, prelude::*};
 use plume::{
     json::Value,
     panel::{PanelConfig, separator_glyph, truncate_chars},
@@ -293,6 +293,14 @@ impl SharedData {
                 free_gib: free / gib,
                 path,
             };
+        } else {
+            *self.disk.borrow_mut() = DiskSnapshot {
+                pct: 0,
+                used_gib: 0.0,
+                total_gib: 0.0,
+                free_gib: 0.0,
+                path,
+            };
         }
     }
 
@@ -304,6 +312,12 @@ impl SharedData {
             let p = entry.path();
             let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
             if kind.trim() != "Battery" {
+                continue;
+            }
+            if fs::read_to_string(p.join("scope"))
+                .ok()
+                .is_some_and(|s| s.trim() == "Device")
+            {
                 continue;
             }
             let cap = fs::read_to_string(p.join("capacity"))
@@ -814,13 +828,38 @@ pub fn format_clock_tooltip() -> String {
 }
 
 pub fn clock_needs_seconds(cfg: &PanelConfig) -> bool {
-    matches!(cfg.clock_style.as_str(), "seconds" | "full")
-        || (cfg.clock_style == "custom"
-            && (cfg.clock_format.contains("%S")
-                || cfg.clock_format.contains("%T")
-                || cfg.clock_format.contains("%X")
-                || cfg.clock_format.contains("%r")
-                || cfg.clock_format.contains("%c")))
+    if matches!(cfg.clock_style.as_str(), "seconds" | "full") {
+        return true;
+    }
+    if cfg.clock_style != "custom" {
+        return false;
+    }
+    let bytes = cfg.clock_format.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'%' {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || matches!(bytes[i], b'-' | b'_' | b'0' | b'^' | b'#' | b'E' | b'O'))
+            {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'S' | b's' | b'T' | b'X' | b'r' | b'c' | b'+')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn spawn_cmd(argv: &[&str]) {
@@ -841,7 +880,7 @@ fn load_logo_widget(cfg: &PanelConfig, mode: &str, size: i32) -> gtk::Image {
     };
     if let Some(src) = direct_src.as_deref()
         && safe_logo_extension(src).is_some()
-        && let Ok(tex) = gdk::Texture::from_file(&gio::File::for_path(src))
+        && let Some(tex) = plume::thumbnail_texture(&src.to_string_lossy(), size)
     {
         let img = gtk::Image::from_paintable(Some(&tex));
         img.set_pixel_size(size);
@@ -1602,8 +1641,8 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
                 mid.set_button(2);
                 let tray_m = shared.tray.clone();
                 let it_m = item.clone();
-                mid.connect_pressed(move |_, _, x, y| {
-                    tray_m.secondary_activate(&it_m, x as i32, y as i32);
+                mid.connect_pressed(move |_, _, _, _| {
+                    tray_m.secondary_activate(&it_m, 0, 0);
                 });
                 btn.add_controller(mid);
                 let right = gtk::GestureClick::new();
@@ -1611,9 +1650,9 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
                 let tray_r = shared.tray.clone();
                 let it_r = item.clone();
                 let btn_w = btn.downgrade();
-                right.connect_pressed(move |_, _, x, y| {
+                right.connect_pressed(move |_, _, _, _| {
                     if let Some(b) = btn_w.upgrade() {
-                        tray_r.context_menu(&it_r, b.upcast_ref(), x as i32, y as i32);
+                        tray_r.context_menu(&it_r, b.upcast_ref(), 0, 0);
                     }
                 });
                 btn.add_controller(right);

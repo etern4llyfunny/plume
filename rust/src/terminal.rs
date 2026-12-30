@@ -11,8 +11,6 @@ use gtk::{
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_char, c_double, c_int, c_long, c_uint, c_void},
-    fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     ptr,
     rc::Rc,
@@ -658,7 +656,9 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
         );
         if !pattern.is_null() {
             let tag = vte_terminal_match_add_regex(ptr, pattern, 0);
-            vte_terminal_match_set_cursor_name(ptr, tag, c"pointer".as_ptr());
+            if tag >= 0 {
+                vte_terminal_match_set_cursor_name(ptr, tag, c"pointer".as_ptr());
+            }
             vte_regex_unref(pattern);
         }
     }
@@ -776,7 +776,7 @@ fn init_input(terminal: &gtk::Widget, menu: &gio::Menu) {
 // --- Preferences dialog (replaces terminal_prefs_show in plume-terminal-settings.c) ---
 
 struct Form {
-    window: gtk::Window,
+    window: glib::WeakRef<gtk::Window>,
     pages: gtk::Stack,
     preview: gtk::Widget,
     error: gtk::Label,
@@ -871,18 +871,22 @@ impl Form {
         self.custom_fg.set(prefs.foreground);
         self.custom_bg.set(prefs.background);
         self.custom_cursor.set(prefs.cursor);
-        let mut selected = 0u32;
+        let mut selected = None;
         if let Some(names) = self.family.model().and_downcast::<gtk::StringList>() {
             for i in 0..names.n_items() {
                 if names
                     .string(i)
                     .is_some_and(|s| s.eq_ignore_ascii_case(&prefs.family))
                 {
-                    selected = i;
+                    selected = Some(i);
                 }
             }
+            if selected.is_none() && !prefs.family.is_empty() {
+                names.append(&prefs.family);
+                selected = Some(names.n_items().saturating_sub(1));
+            }
         }
-        self.family.set_selected(selected);
+        self.family.set_selected(selected.unwrap_or(0));
         self.scheme.set_selected(prefs.scheme as u32);
         self.set_colors(prefs);
         self.size.set_value(f64::from(prefs.size));
@@ -910,8 +914,7 @@ impl Form {
             let p = Path::new(&prefs.shell);
             !p.is_absolute()
                 || !p.is_file()
-                || fs::metadata(p).is_err_and(|_| true)
-                || fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 == 0)
+                || rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_err()
         } {
             self.pages.set_visible_child_name("startup");
             self.shell.grab_focus();
@@ -929,7 +932,9 @@ impl Form {
         } else if let Err(err) = save_prefs(&prefs) {
             Some(err.message().to_owned())
         } else {
-            self.window.destroy();
+            if let Some(win) = self.window.upgrade() {
+                win.destroy();
+            }
             return;
         };
 
@@ -1124,8 +1129,10 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
     actions.append(&save);
     bx.append(&actions);
 
+    let win_weak = glib::WeakRef::new();
+    win_weak.set(Some(&window));
     let form = Rc::new(Form {
-        window: window.clone(),
+        window: win_weak,
         pages,
         preview,
         error,
@@ -1156,8 +1163,12 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
 
     macro_rules! on_preview {
         ($widget:expr, $method:ident, $is_color:expr) => {{
-            let f = form.clone();
-            $widget.$method(move |_| f.refresh_preview($is_color));
+            let f = Rc::downgrade(&form);
+            $widget.$method(move |_| {
+                if let Some(f) = f.upgrade() {
+                    f.refresh_preview($is_color);
+                }
+            });
         }};
     }
     on_preview!(scheme, connect_selected_notify, false);
@@ -1170,15 +1181,25 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
     on_preview!(shape, connect_selected_notify, false);
     on_preview!(blink, connect_active_notify, false);
 
-    let f_reset = form.clone();
+    let f_reset = Rc::downgrade(&form);
     reset.connect_clicked(move |_| {
-        let empty = glib::KeyFile::new();
-        f_reset.fill(&read_prefs(&empty));
+        if let Some(f_reset) = f_reset.upgrade() {
+            let empty = glib::KeyFile::new();
+            f_reset.fill(&read_prefs(&empty));
+        }
     });
-    let win_cancel = window.clone();
-    cancel.connect_clicked(move |_| win_cancel.destroy());
-    let f_save = form.clone();
-    save.connect_clicked(move |_| f_save.save());
+    let win_cancel = window.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(win) = win_cancel.upgrade() {
+            win.destroy();
+        }
+    });
+    let f_save = Rc::downgrade(&form);
+    save.connect_clicked(move |_| {
+        if let Some(f_save) = f_save.upgrade() {
+            f_save.save();
+        }
+    });
 
     let file = glib::KeyFile::new();
     let _ = file.load_from_file(settings_path(), glib::KeyFileFlags::NONE);
@@ -1195,10 +1216,9 @@ pub fn show_prefs(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow
     form.custom_cursor.set(ccur);
 
     unsafe { window.set_data("terminal-form", form) };
-    let win_destroy = window.clone();
-    window.connect_destroy(move |_| {
+    window.connect_destroy(|win| {
         unsafe {
-            let _ = win_destroy.steal_data::<Rc<Form>>("terminal-form");
+            let _ = win.steal_data::<Rc<Form>>("terminal-form");
         }
     });
     window.present();
@@ -1256,17 +1276,23 @@ pub fn set_input_enabled(terminal: &gtk::Widget, enabled: bool) {
 }
 
 pub fn search_clear(terminal: &gtk::Widget) {
-    unsafe { vte_terminal_search_set_regex(terminal.to_glib_none().0, ptr::null_mut(), 0) };
+    unsafe {
+        vte_terminal_search_set_regex(terminal.to_glib_none().0, ptr::null_mut(), 0);
+        let _ = terminal.steal_data::<String>("plume-search-query");
+    }
 }
 
 pub fn search(terminal: &gtk::Widget, text: &str, backwards: bool) -> bool {
     let ptr = terminal.to_glib_none().0;
     if text.is_empty() {
-        unsafe { vte_terminal_search_set_regex(ptr, ptr::null_mut(), 0) };
+        search_clear(terminal);
         return false;
     }
     unsafe {
-        if vte_terminal_search_get_regex(ptr).is_null() {
+        let same = terminal
+            .data::<String>("plume-search-query")
+            .is_some_and(|p| p.as_ref().as_str() == text);
+        if !same || vte_terminal_search_get_regex(ptr).is_null() {
             let escaped = glib::Regex::escape_string(text);
             let regex = vte_regex_new_for_search(
                 escaped.to_glib_none().0,
@@ -1279,6 +1305,7 @@ pub fn search(terminal: &gtk::Widget, text: &str, backwards: bool) -> bool {
             }
             vte_terminal_search_set_regex(ptr, regex, 0);
             vte_regex_unref(regex);
+            terminal.set_data("plume-search-query", text.to_owned());
         }
         let found = if backwards {
             vte_terminal_search_find_previous(ptr)
@@ -1320,26 +1347,36 @@ pub fn connect_exit(terminal: &gtk::Widget, callback: impl Fn(i32) + 'static) {
 
 pub fn connect_title(terminal: &gtk::Widget, callback: impl Fn(&str) + 'static) {
     let term = terminal.downgrade();
+    let cb = Rc::new(callback);
     terminal.connect_local("termprop-changed::xterm.title", false, move |values| {
-        let term = term.upgrade()?;
-        term.root()?;
+        let term_obj = term.upgrade()?;
         let prop = values
             .get(1)
             .and_then(|v| v.get::<String>().ok())
             .unwrap_or_else(|| "xterm.title".to_owned());
+        // Per VTE docs, only `vte_terminal_get_termprop_*` may be called inside `termprop-changed`.
         let ptr = unsafe {
             vte_terminal_get_termprop_string(
-                term.to_glib_none().0,
+                term_obj.to_glib_none().0,
                 prop.to_glib_none().0,
                 ptr::null_mut(),
             )
         };
         let title = if ptr.is_null() {
-            ""
+            String::new()
         } else {
-            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+            unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .unwrap_or("")
+                .to_owned()
         };
-        callback(title);
+        let term_idle = term.clone();
+        let cb_idle = cb.clone();
+        glib::idle_add_local_once(move || {
+            if term_idle.upgrade().is_some_and(|w| w.root().is_some()) {
+                cb_idle(&title);
+            }
+        });
         None
     });
 }
@@ -1374,6 +1411,10 @@ pub fn spawn(
         }
     }
 
+    if argv.is_empty() {
+        callback(Err("Не указана команда для запуска".to_owned()));
+        return;
+    }
     let mut ptrs: Vec<*const c_char> = argv.iter().map(|s| s.as_ptr()).collect();
     ptrs.push(ptr::null());
     let data: Box<Cb> = Box::new(Box::new(callback));

@@ -97,18 +97,19 @@ pub fn save_overrides(overrides: &HashMap<String, String>) -> Result<(), String>
     let mut out = String::new();
     for def in SHORTCUTS {
         if let Some(val) = overrides.get(def.id)
-            && val != def.default_binding
             && let Some(clean) = sanitize_binding(val)
+            && clean != def.default_binding
         {
             out.push_str(&format!("{}={clean}\n", def.id));
         }
     }
     let path = config_dir().join("keybindings.ini");
     if out.is_empty() {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        return Ok(());
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
     }
     crate::runtime::write_changed(&path, &out)
         .map(|_| ())
@@ -131,6 +132,7 @@ fn format_single(binding: &str) -> String {
             "<alt>" => "Alt".to_owned(),
             "<shift>" => "Shift".to_owned(),
             "KEY_ENTER" => "Enter".to_owned(),
+            "KEY_KPENTER" => "Num Enter".to_owned(),
             "KEY_ESC" => "Esc".to_owned(),
             "KEY_TAB" => "Tab".to_owned(),
             "KEY_SPACE" => "Пробел".to_owned(),
@@ -181,7 +183,10 @@ fn format_mods_and_key(
     if shift {
         mods.push("<shift>");
     }
-    if mods.is_empty() && key != "KEY_SYSRQ" && !key.starts_with("KEY_F") {
+    let is_fkey = key
+        .strip_prefix("KEY_F")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if mods.is_empty() && key != "KEY_SYSRQ" && !is_fkey {
         // Avoid stealing plain typing keys.
         return None;
     }
@@ -229,7 +234,8 @@ pub fn evdev_keycode_to_wayfire(
             25 => Some("KEY_P"),
             26 => Some("KEY_LEFTBRACE"),
             27 => Some("KEY_RIGHTBRACE"),
-            28 | 96 => Some("KEY_ENTER"),
+            28 => Some("KEY_ENTER"),
+            96 => Some("KEY_KPENTER"),
             30 => Some("KEY_A"),
             31 => Some("KEY_S"),
             32 => Some("KEY_D"),
@@ -295,7 +301,8 @@ pub fn gdk_key_to_wayfire(key_name: &str, ctrl: bool, alt: bool, shift: bool, su
         | "Super_R" | "Meta_L" | "Meta_R" | "ISO_Level3_Shift" | "Caps_Lock" | "Num_Lock" => {
             return None;
         }
-        "Return" | "KP_Enter" => "KEY_ENTER".to_owned(),
+        "Return" => "KEY_ENTER".to_owned(),
+        "KP_Enter" => "KEY_KPENTER".to_owned(),
         "Escape" => "KEY_ESC".to_owned(),
         "Tab" | "ISO_Left_Tab" => "KEY_TAB".to_owned(),
         "space" => "KEY_SPACE".to_owned(),
@@ -326,8 +333,14 @@ pub fn gdk_key_to_wayfire(key_name: &str, ctrl: bool, alt: bool, shift: bool, su
             format!("KEY_{}", other.to_ascii_uppercase())
         }
         other
-            if other.starts_with('F')
-                && other[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) =>
+            if other
+                .strip_prefix('F')
+                .is_some_and(|n| {
+                    !n.is_empty()
+                        && !n.starts_with('0')
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                        && n.parse::<u8>().is_ok_and(|v| (1..=12).contains(&v))
+                }) =>
         {
             format!("KEY_{other}")
         }
@@ -366,5 +379,9 @@ mod tests {
         );
         assert_eq!(gdk_key_to_wayfire("a", false, false, false, false), None);
         assert_eq!(gdk_key_to_wayfire("Print", false, false, false, false).as_deref(), Some("KEY_SYSRQ"));
+        assert_eq!(gdk_key_to_wayfire("KP_Enter", false, false, false, true).as_deref(), Some("<super> KEY_KPENTER"));
+        assert_eq!(format_binding("<super> KEY_KPENTER"), "Super + Num Enter");
+        assert_eq!(gdk_key_to_wayfire("F01", false, false, false, false), None);
+        assert_eq!(gdk_key_to_wayfire("F+1", false, false, false, false), None);
     }
 }

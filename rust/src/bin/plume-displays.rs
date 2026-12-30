@@ -50,7 +50,7 @@ fn randr(args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("wlr-randr");
     cmd.args(args).env("LC_ALL", "C");
     let out = run_command_timeout(&mut cmd, Duration::from_secs(4), true)
-        .map_err(|_| "Превышено время ожидания wlr-randr".to_owned())?;
+        .map_err(|e| format!("wlr-randr: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
@@ -107,19 +107,22 @@ fn modes_list(output: &Value) -> Result<Vec<(ModeKey, bool)>, String> {
         let w = m
             .get("width")
             .and_then(Value::as_f64)
-            .ok_or_else(|| "Нет width".to_owned())? as i64;
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 65535.0)
+            .ok_or_else(|| "Некорректный width".to_owned())? as i64;
         let h = m
             .get("height")
             .and_then(Value::as_f64)
-            .ok_or_else(|| "Нет height".to_owned())? as i64;
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 65535.0)
+            .ok_or_else(|| "Некорректный height".to_owned())? as i64;
         let refresh = m
             .get("refresh")
             .and_then(Value::as_f64)
-            .ok_or_else(|| "Нет refresh".to_owned())?;
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1000.0)
+            .ok_or_else(|| "Некорректный refresh".to_owned())?;
         let mhz = (refresh * 1000.0).round() as i64;
         let current = m.get("current").and_then(Value::as_bool).unwrap_or(false);
         if let Some(existing) = out.iter_mut().find(|(k, _)| *k == (w, h, mhz)) {
-            existing.1 = current;
+            existing.1 |= current;
         } else {
             out.push(((w, h, mhz), current));
         }
@@ -400,6 +403,34 @@ fn save(devices: &BTreeMap<String, Value>) -> Result<(), String> {
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| Value::Object(Vec::new()));
+        let mut new_set: Vec<String> = ids
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(_, v)| v.to_python_ascii())
+            .collect();
+        new_set.sort();
+        let stale_fps: Vec<String> = meta
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| {
+                if k == &fp {
+                    return None;
+                }
+                let mut other: Vec<String> = v
+                    .as_object()?
+                    .iter()
+                    .map(|(_, val)| val.to_python_ascii())
+                    .collect();
+                other.sort();
+                (other == new_set).then(|| k.clone())
+            })
+            .collect();
+        for old_fp in stale_fps {
+            meta.remove(&old_fp);
+            profiles.remove(&old_fp);
+        }
         meta.insert(fp, ids);
         profiles.insert("_meta".to_owned(), meta);
     }
@@ -449,8 +480,8 @@ fn layout_args(profile: &Value, devices: &BTreeMap<String, Value>) -> Result<Vec
                     available
                         .iter()
                         .copied()
-                        .filter(|&(aw, ah, amhz)| aw == w && ah == h && (amhz - mhz).abs() <= 500)
-                        .min_by_key(|&(_, _, amhz)| (amhz - mhz).abs())
+                        .filter(|&(aw, ah, amhz)| aw == w && ah == h && amhz.abs_diff(mhz) <= 500)
+                        .min_by_key(|&(_, _, amhz)| amhz.abs_diff(mhz))
                 }
             }
             Some(_) => return Ok(Vec::new()),
@@ -472,8 +503,8 @@ fn layout_args(profile: &Value, devices: &BTreeMap<String, Value>) -> Result<Vec
         };
         if !(0.5..=4.0).contains(&scale)
             || !TRANSFORMS.contains(&transform)
-            || x.abs() > 65535
-            || y.abs() > 65535
+            || !(-65535..=65535).contains(&x)
+            || !(-65535..=65535).contains(&y)
         {
             return Ok(Vec::new());
         }
@@ -490,7 +521,7 @@ fn layout_args(profile: &Value, devices: &BTreeMap<String, Value>) -> Result<Vec
             transform.to_owned(),
         ]);
         if let Some(m) = parsed_mode
-            && m.2 != 0
+            && m.2 > 0
             && !available.is_empty()
             && Some(m) != current_mode(output)?
         {
@@ -566,13 +597,23 @@ fn rollback(before: &BTreeMap<String, Value>, name: &str) -> Result<(), String> 
     if fingerprint(&single_now) != fingerprint(&single_old) {
         return Ok(());
     }
+    if fingerprint(&devices) == fingerprint(before) {
+        let orig_all = snapshot(before)?;
+        let args = layout_args(&orig_all, &devices)?;
+        if !args.is_empty() {
+            randr_owned(&args)?;
+            return Ok(());
+        }
+    }
     let original = snapshot(before)?
         .get(name)
         .cloned()
         .ok_or_else(|| "Нет исходного состояния".to_owned())?;
-    let mut current = snapshot(&devices)?;
-    current.insert(name.to_owned(), original);
-    let args = layout_args(&current, &devices)?;
+    let mut single_dev = BTreeMap::new();
+    single_dev.insert(name.to_owned(), now_out.clone());
+    let mut single_prof = Value::Object(Vec::new());
+    single_prof.insert(name.to_owned(), original);
+    let args = layout_args(&single_prof, &single_dev)?;
     if !args.is_empty() {
         randr_owned(&args)?;
     }
@@ -719,7 +760,14 @@ fn preview(name: &str, option: &str, value: &str) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<String> = match env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect()
+    {
+        Ok(args) => args,
+        Err(_) => return ExitCode::from(2),
+    };
     let result = match args.as_slice() {
         [cmd] if cmd == "list" => outputs().and_then(|d| list_outputs(&d)),
         [cmd] if cmd == "restore" => restore(false),

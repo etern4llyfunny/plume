@@ -165,11 +165,13 @@ impl MprisClient {
                 let Some(client) = weak.upgrade() else { return };
                 let Ok(val) = res else { return };
                 if let Some(names) = child_at(&val, 0).and_then(|v| v.get::<Vec<String>>()) {
-                    let players: Vec<String> = names
-                        .into_iter()
-                        .filter(|n| n.starts_with(MPRIS_PREFIX))
-                        .collect();
-                    client.inner.borrow_mut().players = players;
+                    let mut inner = client.inner.borrow_mut();
+                    for name in names {
+                        if name.starts_with(MPRIS_PREFIX) && !inner.players.contains(&name) {
+                            inner.players.push(name);
+                        }
+                    }
+                    drop(inner);
                     client.refresh_all(&conn_cb);
                 }
             },
@@ -232,11 +234,20 @@ impl MprisClient {
                                         };
                                         let inner = raw_inner.as_variant().unwrap_or(raw_inner);
                                         if mk == "xesam:title" {
-                                            st.title = inner.get::<String>().unwrap_or_default();
+                                            st.title = inner
+                                                .get::<String>()
+                                                .unwrap_or_default()
+                                                .chars()
+                                                .take(256)
+                                                .collect();
                                         } else if mk == "xesam:artist"
                                             && let Some(list) = inner.get::<Vec<String>>()
                                         {
-                                            st.artist = list.join(", ");
+                                            st.artist = list
+                                                .join(", ")
+                                                .chars()
+                                                .take(256)
+                                                .collect();
                                         }
                                     }
                                 }
@@ -246,16 +257,20 @@ impl MprisClient {
                     }
                     let changed = {
                         let mut inner = client.inner.borrow_mut();
-                        let should_replace = match &inner.state {
-                            None => true,
-                            Some(cur) if cur.bus_name == st.bus_name => true,
-                            Some(cur) => st.playing && !cur.playing,
-                        };
-                        if should_replace && inner.state.as_ref() != Some(&st) {
-                            inner.state = Some(st);
-                            true
-                        } else {
+                        if !inner.players.contains(&st.bus_name) {
                             false
+                        } else {
+                            let should_replace = match &inner.state {
+                                None => true,
+                                Some(cur) if cur.bus_name == st.bus_name => true,
+                                Some(cur) => st.playing && !cur.playing,
+                            };
+                            if should_replace && inner.state.as_ref() != Some(&st) {
+                                inner.state = Some(st);
+                                true
+                            } else {
+                                false
+                            }
                         }
                     };
                     if changed {

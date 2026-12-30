@@ -398,19 +398,34 @@ impl PanelConfig {
             show_memory: get("show_memory") != Some("false"),
             launcher_scale: sanitize_percent_strict(get("launcher_scale"), 75, 150),
             launcher_opacity: sanitize_percent_strict(get("launcher_opacity"), 20, 100),
-            popup_mode: if get("popup_mode") == Some("individual") {
-                "individual".into()
-            } else {
-                "global".into()
+            popup_mode: match get("popup_mode") {
+                Some("individual") => "individual".into(),
+                Some("global") => "global".into(),
+                _ => {
+                    let has_override = ["net", "audio", "control", "power"].iter().any(|id| {
+                        map.contains_key(&format!("{id}_scale"))
+                            || map.contains_key(&format!("{id}_opacity"))
+                    });
+                    if has_override { "individual" } else { "global" }.into()
+                }
             },
             popup_scale: sanitize_percent_strict(get("popup_scale"), 75, 150),
             popup_opacity: sanitize_percent_strict(get("popup_opacity"), 20, 100),
             ..Self::default()
         };
         for (i, id) in ["net", "audio", "control", "power"].iter().enumerate() {
-            cfg.popup_scales[i] = sanitize_int(get(&format!("{id}_scale")), cfg.popup_scale, 75, 150);
-            cfg.popup_opacities[i] =
-                sanitize_int(get(&format!("{id}_opacity")), cfg.popup_opacity, 20, 100);
+            let s_key = format!("{id}_scale");
+            let o_key = format!("{id}_opacity");
+            cfg.popup_scales[i] = get(&s_key)
+                .filter(|v| !v.is_empty() && v.len() <= 9 && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|v| v.clamp(75, 150))
+                .unwrap_or(cfg.popup_scale);
+            cfg.popup_opacities[i] = get(&o_key)
+                .filter(|v| !v.is_empty() && v.len() <= 9 && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|v| v.clamp(20, 100))
+                .unwrap_or(cfg.popup_opacity);
         }
 
         cfg.style = sanitize_choice(get("style"), PANEL_STYLES, "flat");
@@ -573,6 +588,8 @@ impl PanelConfig {
         }
         if id == "memory" {
             self.show_memory = present;
+        } else {
+            self.custom_layout = true;
         }
     }
 
@@ -657,7 +674,10 @@ impl PanelConfig {
             self.memory_style,
             self.memory_interval.clamp(1, 30),
             self.memory_warn.clamp(30, 95),
-            self.memory_crit.clamp(50, 100),
+            self.memory_crit
+                .clamp(50, 100)
+                .max(self.memory_warn.clamp(30, 95) + 1)
+                .min(100),
             self.cpu_style,
             self.cpu_interval.clamp(1, 30),
             self.clock_style,
@@ -691,7 +711,10 @@ impl PanelConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        write_changed(&config_dir().join("panel.ini"), &self.to_ini())
+        let dir = config_dir();
+        let _lock = crate::runtime::open_lock_file(&dir.join(".panel.ini.lock"))
+            .map_err(|e| e.to_string())?;
+        write_changed(&dir.join("panel.ini"), &self.to_ini())
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -702,11 +725,19 @@ pub fn load_custom_css() -> String {
     let Ok(bytes) = fs::read(path) else {
         return String::new();
     };
-    let slice = if bytes.len() > MAX_CUSTOM_CSS_BYTES {
+    let mut slice = if bytes.len() > MAX_CUSTOM_CSS_BYTES {
         &bytes[..MAX_CUSTOM_CSS_BYTES]
     } else {
         &bytes
     };
+    if let Err(err) = std::str::from_utf8(slice)
+        && slice.len() == MAX_CUSTOM_CSS_BYTES
+    {
+        let valid = err.valid_up_to();
+        if slice.len() - valid < 4 {
+            slice = &slice[..valid];
+        }
+    }
     String::from_utf8_lossy(slice).into_owned()
 }
 
@@ -714,10 +745,11 @@ pub fn save_custom_css(css: &str) -> Result<(), String> {
     let path = config_dir().join(CUSTOM_CSS_FILE);
     let trimmed = css.trim();
     if trimmed.is_empty() {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        return Ok(());
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
     }
     if css.len() > MAX_CUSTOM_CSS_BYTES {
         return Err("Свой CSS превышает 32 КиБ".into());
@@ -966,9 +998,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub fn hex_with_alpha(hex: &str, opacity_pct: i64) -> String {
-    if !valid_hex(hex) {
-        return "#16181c".to_owned();
-    }
+    let hex = if valid_hex(hex) { hex } else { "#16181c" };
     let alpha_byte = ((255.0 * (opacity_pct.clamp(0, 100) as f64) / 100.0).round() as i64).clamp(0, 255);
     if alpha_byte >= 255 {
         return hex.to_owned();

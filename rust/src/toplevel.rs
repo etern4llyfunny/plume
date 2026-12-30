@@ -256,7 +256,7 @@ unsafe extern "C" fn reg_global(
     version: u32,
 ) {
     let sub = unsafe { &mut *data.cast::<Subscription>() };
-    if !sub.manager.is_null() {
+    if !sub.manager.is_null() || interface.is_null() {
         return;
     }
     let iface = unsafe { CStr::from_ptr(interface) };
@@ -514,6 +514,7 @@ impl Drop for Tracker {
                 }
                 wl_proxy_destroy(sub.registry);
             }
+            self.display.flush();
         }
     }
 }
@@ -540,6 +541,9 @@ unsafe fn reset(data: Data) {
 }
 
 unsafe extern "C" fn title(data: Data, handle: Handle, text: *const c_char) {
+    if text.is_null() {
+        return;
+    }
     let state = unsafe { &*data.cast::<State>() };
     if let Some(entry) = state.windows.borrow_mut().find(handle) {
         entry.pending.title = unsafe { CStr::from_ptr(text) }
@@ -549,6 +553,9 @@ unsafe extern "C" fn title(data: Data, handle: Handle, text: *const c_char) {
 }
 
 unsafe extern "C" fn app_id(data: Data, handle: Handle, text: *const c_char) {
+    if text.is_null() {
+        return;
+    }
     let state = unsafe { &*data.cast::<State>() };
     if let Some(entry) = state.windows.borrow_mut().find(handle) {
         entry.pending.app_id = unsafe { CStr::from_ptr(text) }

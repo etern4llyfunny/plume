@@ -73,7 +73,9 @@ fn build_picker(app: &gtk::Application) {
                     launch(mode);
                     window.destroy();
                 });
-                pending.set(Some(id));
+                if let Some(old) = pending.replace(Some(id)) {
+                    old.remove();
+                }
             }
         ));
         card.append(&button);

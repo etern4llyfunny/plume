@@ -62,7 +62,7 @@ impl History {
                 continue;
             };
             let age = last.time.duration_since(point.time).as_secs_f64();
-            let x = 4.0 + f64::from(width - 8) * (1.0 - age / HISTORY.as_secs_f64());
+            let x = 4.0 + f64::from((width - 8).max(0)) * (1.0 - age / HISTORY.as_secs_f64());
             let y = graph_y(height, percent);
             // Do not interpolate across a pause or a missed series of samples.
             if previous.is_some_and(|t| point.time.duration_since(t) <= INTERVAL * 3) {

@@ -6,8 +6,8 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 pub const STATIC_IMAGE_EXTS: &[&str] = &[
@@ -278,7 +278,7 @@ fn poster_cache_key(src: &Path, cfg: &WallpaperConfig) -> String {
         })
         .unwrap_or((0, 0));
     format!(
-        "{}|{size}|{mtime}|{:.2}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{size}|{mtime}|{:.2}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         src.display(),
         cfg.start_offset_secs,
         cfg.rotation,
@@ -293,12 +293,15 @@ fn poster_cache_key(src: &Path, cfg: &WallpaperConfig) -> String {
         cfg.sepia as u8,
         cfg.invert as u8,
         cfg.blur,
+        cfg.sharpen,
         cfg.vignette,
     )
 }
 
 fn ffmpeg_input_arg(src: &Path) -> std::ffi::OsString {
-    if src.to_string_lossy().contains(':') {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = src.as_os_str().as_bytes();
+    if bytes.contains(&b':') || bytes.starts_with(b"-") {
         let mut prefixed = std::ffi::OsString::from("file:");
         prefixed.push(src.as_os_str());
         prefixed
@@ -307,13 +310,29 @@ fn ffmpeg_input_arg(src: &Path) -> std::ffi::OsString {
     }
 }
 
-pub fn poster_for_source(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
+fn poster_lock_path() -> PathBuf {
+    glib::user_cache_dir()
+        .join("plume")
+        .join(".wallpaper-poster.lock")
+}
+
+/// Return an already-cached poster frame matching `(src, cfg)` without invoking `ffmpeg`/`ffprobe`.
+pub fn cached_poster_for_source(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
+    let _lock = crate::runtime::open_lock_file(&poster_lock_path()).ok()?;
     let dest = poster_path();
     let expected = poster_cache_key(src, cfg);
     if dest.is_file()
         && fs::read_to_string(poster_key_path()).ok().as_deref() == Some(expected.as_str())
     {
-        return Some(dest);
+        Some(dest)
+    } else {
+        None
+    }
+}
+
+pub fn poster_for_source(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
+    if let Some(cached) = cached_poster_for_source(src, cfg) {
+        return Some(cached);
     }
     extract_poster(src, cfg)
 }
@@ -410,13 +429,12 @@ pub fn parse_wallpaper_ini(text: &str) -> WallpaperConfig {
             continue;
         };
         let key = k.trim();
-        let val = v.trim();
         if section == "Playlist" {
-            if key.starts_with("item") && !val.is_empty() && !val.contains('\0') {
-                playlist.push(val.to_owned());
+            if key.starts_with("item") && !v.is_empty() && !v.contains(['\0', '\n', '\r']) {
+                playlist.push(v.to_owned());
             }
-        } else {
-            map.insert(key.to_owned(), val.to_owned());
+        } else if section == "Wallpaper" || section.is_empty() {
+            map.insert(key.to_owned(), v.trim().to_owned());
         }
     }
     let get = |k: &str| map.get(k).map(String::as_str);
@@ -544,8 +562,13 @@ impl WallpaperConfig {
         );
         if !self.playlist.is_empty() {
             out.push_str("\n[Playlist]\n");
-            for (idx, item) in self.playlist.iter().enumerate() {
+            let mut idx = 0usize;
+            for item in &self.playlist {
+                if item.is_empty() || item.contains(['\0', '\n', '\r']) {
+                    continue;
+                }
                 out.push_str(&format!("item{idx}={item}\n"));
+                idx += 1;
             }
         }
         out
@@ -646,9 +669,21 @@ impl WallpaperConfig {
         let max_w = (max_h * 16.0 / 9.0).round();
         let fw = rw as f64;
         let fh = rh as f64;
-        let factor = (max_w / fw).min(max_h / fh).min(1.0);
-        let out_w = (((fw * factor).round() as u32).max(2) / 2) * 2;
-        let out_h = (((fh * factor).round() as u32).max(2) / 2) * 2;
+        let mut factor = (max_w / fw).min(max_h / fh).min(1.0);
+        // Keep decoded RGBA frames within the 64 MiB player cap (e.g. 8K with max_resolution=0).
+        const MAX_RGBA_PIXELS: f64 = (64 * 1024 * 1024 / 4) as f64;
+        if fw * fh * factor * factor > MAX_RGBA_PIXELS {
+            factor = (MAX_RGBA_PIXELS / (fw * fh)).sqrt();
+        }
+        let mut out_w = (((fw * factor).floor() as u32).max(2) / 2) * 2;
+        let mut out_h = (((fh * factor).floor() as u32).max(2) / 2) * 2;
+        while (out_w as usize).saturating_mul(out_h as usize).saturating_mul(4) > 64 * 1024 * 1024
+            && out_w > 2
+            && out_h > 2
+        {
+            out_w = (out_w - 2).max(2);
+            out_h = (out_h - 2).max(2);
+        }
         (out_w.max(2), out_h.max(2))
     }
 
@@ -715,7 +750,7 @@ impl WallpaperConfig {
     }
 
     pub fn build_audio_filter(&self) -> Option<String> {
-        if self.muted || self.volume <= 0 || self.speed < 0.25 || self.speed > 4.0 {
+        if self.muted || self.volume <= 0 || self.speed < 0.1 || self.speed > 4.0 {
             return None;
         }
         let mut parts: Vec<String> = Vec::new();
@@ -764,7 +799,7 @@ pub fn probe_media(path: &Path) -> Option<MediaInfo> {
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration:stream_disposition=attached_pic",
         "-show_entries",
         "format=duration",
         "-of",
@@ -780,12 +815,30 @@ pub fn probe_media(path: &Path) -> Option<MediaInfo> {
     let mut info = MediaInfo::default();
     if let Some(streams) = parsed.get("streams").and_then(Value::as_array) {
         for st in streams {
+            let is_attached_pic = st
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(Value::as_i64)
+                == Some(1);
             match st.get("codec_type").and_then(Value::as_str) {
-                Some("video") if info.width == 0 => {
-                    info.width = st.get("width").and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
-                    info.height = st.get("height").and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                Some("video") if info.width == 0 && !is_attached_pic => {
+                    info.width = st
+                        .get("width")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .clamp(0, u32::MAX as i64) as u32;
+                    info.height = st
+                        .get("height")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .clamp(0, u32::MAX as i64) as u32;
                     if let Some(fr) = st.get("r_frame_rate").and_then(Value::as_str) {
-                        info.fps = parse_ratio(fr).clamp(0.0, 240.0);
+                        let fps = parse_ratio(fr);
+                        info.fps = if fps.is_finite() {
+                            fps.clamp(0.0, 240.0)
+                        } else {
+                            0.0
+                        };
                     }
                     if let Some(nf) = st
                         .get("nb_frames")
@@ -845,87 +898,67 @@ pub fn extract_poster(src: &Path, cfg: &WallpaperConfig) -> Option<PathBuf> {
     }
     cmd.arg("-i").arg(ffmpeg_input_arg(src));
     cmd.args(["-frames:v", "1"]);
-    let vf = format!(
-        "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease{}",
-        if cfg.brightness != 0
-            || cfg.contrast != 0
-            || cfg.saturation != 0
-            || cfg.gamma != 100
-            || cfg.hue != 0
-            || cfg.grayscale
-            || cfg.sepia
-            || cfg.invert
-            || cfg.blur > 0
-            || cfg.vignette > 0
-            || cfg.rotation != 0
-            || cfg.flip_h
-            || cfg.flip_v
-        {
-            let mut extra = Vec::new();
-            match cfg.rotation {
-                90 => extra.push("transpose=1".into()),
-                180 => extra.push("hflip,vflip".into()),
-                270 => extra.push("transpose=2".into()),
-                _ => {}
-            }
-            if cfg.flip_h {
-                extra.push("hflip".into());
-            }
-            if cfg.flip_v {
-                extra.push("vflip".into());
-            }
-            if cfg.brightness != 0 || cfg.contrast != 0 || cfg.saturation != 0 || cfg.gamma != 100 {
-                let b = (cfg.brightness as f64 / 100.0 * 0.6).clamp(-0.6, 0.6);
-                let c = (1.0 + cfg.contrast as f64 / 100.0).clamp(0.1, 2.5);
-                let s = (1.0 + cfg.saturation as f64 / 100.0).clamp(0.0, 3.0);
-                let g = (cfg.gamma as f64 / 100.0).clamp(0.5, 2.0);
-                extra.push(format!("eq=brightness={b:.3}:contrast={c:.3}:saturation={s:.3}:gamma={g:.3}"));
-            }
-            if cfg.hue != 0 {
-                extra.push(format!("hue=h={}", cfg.hue.clamp(-180, 180)));
-            }
-            if cfg.grayscale {
-                extra.push("hue=s=0".into());
-            }
-            if cfg.sepia {
-                extra.push("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0".into());
-            }
-            if cfg.blur > 0 {
-                extra.push(format!("gblur=sigma={:.2}", (cfg.blur as f64 * 0.65).clamp(0.4, 26.0)));
-            }
-            if cfg.vignette > 0 {
-                extra.push(format!("vignette=angle={:.3}", (cfg.vignette as f64 / 100.0 * 1.15).clamp(0.12, 1.25)));
-            }
-            if cfg.invert {
-                extra.push("negate".into());
-            }
-            format!(",{}", extra.join(","))
-        } else {
-            String::new()
+    let mut vf_parts: Vec<String> = Vec::new();
+    match cfg.rotation {
+        90 => vf_parts.push("transpose=1".into()),
+        180 => {
+            vf_parts.push("hflip".into());
+            vf_parts.push("vflip".into());
         }
-    );
+        270 => vf_parts.push("transpose=2".into()),
+        _ => {}
+    }
+    if cfg.flip_h {
+        vf_parts.push("hflip".into());
+    }
+    if cfg.flip_v {
+        vf_parts.push("vflip".into());
+    }
+    vf_parts.push("scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease".into());
+    if cfg.brightness != 0 || cfg.contrast != 0 || cfg.saturation != 0 || cfg.gamma != 100 {
+        let b = (cfg.brightness as f64 / 100.0 * 0.6).clamp(-0.6, 0.6);
+        let c = (1.0 + cfg.contrast as f64 / 100.0).clamp(0.1, 2.5);
+        let s = (1.0 + cfg.saturation as f64 / 100.0).clamp(0.0, 3.0);
+        let g = (cfg.gamma as f64 / 100.0).clamp(0.5, 2.0);
+        vf_parts.push(format!(
+            "eq=brightness={b:.3}:contrast={c:.3}:saturation={s:.3}:gamma={g:.3}"
+        ));
+    }
+    if cfg.hue != 0 {
+        vf_parts.push(format!("hue=h={}", cfg.hue.clamp(-180, 180)));
+    }
+    if cfg.grayscale {
+        vf_parts.push("hue=s=0".into());
+    }
+    if cfg.sepia {
+        vf_parts.push(
+            "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:0".into(),
+        );
+    }
+    if cfg.sharpen > 0 {
+        let amt = (cfg.sharpen as f64 / 100.0 * 2.2).clamp(0.1, 2.5);
+        vf_parts.push(format!("unsharp=5:5:{amt:.2}:5:5:0.0"));
+    }
+    if cfg.blur > 0 {
+        vf_parts.push(format!(
+            "gblur=sigma={:.2}",
+            (cfg.blur as f64 * 0.65).clamp(0.4, 26.0)
+        ));
+    }
+    if cfg.vignette > 0 {
+        vf_parts.push(format!(
+            "vignette=angle={:.3}",
+            (cfg.vignette as f64 / 100.0 * 1.15).clamp(0.12, 1.25)
+        ));
+    }
+    if cfg.invert {
+        vf_parts.push("negate".into());
+    }
+    let vf = vf_parts.join(",");
     cmd.args(["-vf", &vf, "-f", "image2"]).arg(&tmp);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let ok = match cmd.spawn() {
-        Ok(mut child) => {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break st.success(),
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break false;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                    Err(_) => break false,
-                }
-            }
-        }
-        Err(_) => false,
-    };
+    let ok = crate::runtime::run_command_timeout(&mut cmd, Duration::from_secs(10), false)
+        .is_ok_and(|out| out.status.success());
+    let _lock = crate::runtime::open_lock_file(&poster_lock_path()).ok();
     if ok && fs::rename(&tmp, &dest).is_ok() {
         let key = poster_cache_key(src, cfg);
         let _ = write_changed(&poster_key_path(), &key);
@@ -1013,5 +1046,17 @@ mod tests {
         assert_eq!(hostile.tint_color, "#000000");
         assert_eq!(hostile.end_offset_secs, 0.0);
         assert_eq!(hostile.hwaccel, "auto");
+
+        let injected = parse_wallpaper_ini(
+            "[Wallpaper]\nmuted=true\n[Playlist]\nitem0=/ok.mp4\nitem1=/bad\n[Wallpaper]\nmuted=false\n",
+        );
+        assert_eq!(injected.playlist, vec!["/ok.mp4", "/bad"]);
+        let clean = WallpaperConfig {
+            playlist: vec!["/good.mp4".into(), "/bad\n[Wallpaper]\nmuted=false".into()],
+            ..WallpaperConfig::default()
+        };
+        let serialized = clean.to_ini();
+        assert!(!serialized.contains("muted=false\n"));
+        assert!(serialized.contains("item0=/good.mp4\n"));
     }
 }

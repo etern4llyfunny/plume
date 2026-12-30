@@ -61,19 +61,23 @@ pub fn init(window: &gtk::ApplicationWindow, card: &gtk::Box, name: &'static CSt
 
     let click = gtk::GestureClick::new();
     click.set_button(0);
-    let win_click = window.clone();
+    let win_click = window.downgrade();
     click.connect_released(move |_, _, _, _| {
-        win_click.close();
+        if let Some(win) = win_click.upgrade() {
+            win.close();
+        }
     });
     backdrop.add_controller(click);
 
     let keys = gtk::EventControllerKey::new();
-    let win_key = window.clone();
+    let win_key = window.downgrade();
     keys.connect_key_pressed(move |_, keyval, _, _| {
         if keyval != gdk::Key::Escape {
             return glib::Propagation::Proceed;
         }
-        win_key.close();
+        if let Some(win) = win_key.upgrade() {
+            win.close();
+        }
         glib::Propagation::Stop
     });
     window.add_controller(keys);
@@ -128,8 +132,9 @@ pub fn setup(
 ) {
     init(window, card, name);
     match anchor {
-        PopupAnchor::Center | PopupAnchor::Clock => place(card, anchor),
-        PopupAnchor::Status | PopupAnchor::Apps => {
+        PopupAnchor::Center => place(card, anchor),
+        PopupAnchor::Clock | PopupAnchor::Status | PopupAnchor::Apps => {
+            place(card, anchor);
             let card = card.clone();
             window.connect_show(move |_| place(&card, anchor));
         }

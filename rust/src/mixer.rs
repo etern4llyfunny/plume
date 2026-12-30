@@ -43,7 +43,9 @@ impl Mixer {
 
     fn show_error(&self) {
         self.set_status(Some("Не удалось изменить звук"), true);
-        if let Some(sound) = self.sound.borrow().as_ref() {
+        if let Some(sound) = self.sound.borrow().as_ref()
+            && !sound.is_online()
+        {
             sound.connect();
         }
     }
@@ -123,9 +125,9 @@ impl Mixer {
             boost.set_active(true);
         }
         let max = if channel.boost.as_ref().is_some_and(|b| b.is_active()) {
-            150
+            device.percent.max(150)
         } else {
-            device.percent.clamp(100, 150)
+            device.percent.max(100)
         };
         channel.scale.set_range(0.0, f64::from(max));
         channel.scale.set_value(f64::from(device.percent));
@@ -297,6 +299,8 @@ fn wire_channel(mixer: &Rc<Mixer>, input: bool) {
                 sound.select(&dev)
             };
             if !selected {
+                let ch = if input { m.input.as_ref().unwrap() } else { &m.output };
+                ch.bx.set_sensitive(true);
                 m.show_error();
             }
         });
@@ -317,6 +321,7 @@ fn wire_channel(mixer: &Rc<Mixer>, input: bool) {
             sound.set_mute(&dev, !dev.muted)
         };
         if !ok {
+            btn.set_sensitive(true);
             m.show_error();
         }
     });

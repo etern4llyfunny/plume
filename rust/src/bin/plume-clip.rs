@@ -58,6 +58,9 @@ impl ClipState {
 
     fn copy_item(self: &Rc<Self>, item: &ClipItem) {
         let Some(bytes) = history::bytes(item) else {
+            self.confirm.set(false);
+            self.clear.set_label("Очистить");
+            self.clear.remove_css_class("destructive");
             self.set_status("Запись больше недоступна");
             return;
         };
@@ -72,9 +75,22 @@ impl ClipState {
             return;
         };
         self.card.set_sensitive(false);
+        let cancel = gio::Cancellable::new();
+        let cancel_timeout = cancel.clone();
+        let proc_timeout = copy.clone();
+        let timer = std::rc::Rc::new(std::cell::Cell::new(Some(
+            glib::timeout_add_seconds_local_once(5, move || {
+                cancel_timeout.cancel();
+                proc_timeout.force_exit();
+            }),
+        )));
+        let timer_done = timer.clone();
         let state = Rc::downgrade(self);
         let process = copy.clone();
-        copy.communicate_async(Some(&bytes), gio::Cancellable::NONE, move |result| {
+        copy.communicate_async(Some(&bytes), Some(&cancel), move |result| {
+            if let Some(id) = timer_done.take() {
+                id.remove();
+            }
             let ok = result.is_ok() && process.is_successful();
             let Some(state) = state.upgrade() else { return };
             let Some(window) = state.window.upgrade() else {
@@ -239,7 +255,7 @@ impl ClipState {
 }
 
 fn activate(app: &gtk::Application) {
-    if let Some(window) = app.active_window() {
+    if let Some(window) = app.windows().first() {
         window.close();
         return;
     }

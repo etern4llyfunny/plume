@@ -278,11 +278,13 @@ pub fn query(
     };
     let weak = owner.downgrade();
     let timed = process.clone();
-    let timeout = std::rc::Rc::new(std::cell::Cell::new(Some(
-        glib::timeout_add_seconds_local_once(5, move || {
-            timed.force_exit();
-        }),
-    )));
+    let timeout: std::rc::Rc<std::cell::Cell<Option<glib::SourceId>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let timeout_fire = timeout.clone();
+    timeout.set(Some(glib::timeout_add_seconds_local_once(5, move || {
+        timeout_fire.take();
+        timed.force_exit();
+    })));
     let timer = timeout.clone();
     let done_proc = process.clone();
     process.communicate_utf8_async(None, gio::Cancellable::NONE, move |result| {
@@ -297,6 +299,53 @@ pub fn query(
         if weak.upgrade().is_some_and(|w| w.root().is_some()) {
             complete(output);
         }
+    });
+}
+
+/// Like `query`, but always invokes `complete` even if `owner` was unrooted while the
+/// subprocess ran so callers can reliably reset in-flight state flags.
+pub fn query_always(
+    owner: &impl IsA<gtk::Widget>,
+    argv: &[&str],
+    complete: impl FnOnce(Option<String>, bool) + 'static,
+) {
+    let Some(&program) = argv.first() else {
+        complete(None, owner.root().is_some());
+        return;
+    };
+    let launcher = gio::SubprocessLauncher::new(
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+    );
+    if !program.starts_with("plume-") {
+        launcher.setenv("LC_ALL", "C", true);
+    }
+    let os_args: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+    let Ok(process) = launcher.spawn(&os_args) else {
+        complete(None, owner.root().is_some());
+        return;
+    };
+    let weak = owner.downgrade();
+    let timed = process.clone();
+    let timeout: std::rc::Rc<std::cell::Cell<Option<glib::SourceId>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let timeout_fire = timeout.clone();
+    timeout.set(Some(glib::timeout_add_seconds_local_once(5, move || {
+        timeout_fire.take();
+        timed.force_exit();
+    })));
+    let timer = timeout.clone();
+    let done_proc = process.clone();
+    process.communicate_utf8_async(None, gio::Cancellable::NONE, move |result| {
+        if let Some(id) = timer.take() {
+            id.remove();
+        }
+        let output = result
+            .ok()
+            .filter(|_| done_proc.is_successful())
+            .and_then(|(stdout, _)| stdout)
+            .map(|text| text.trim().to_owned());
+        let rooted = weak.upgrade().is_some_and(|w| w.root().is_some());
+        complete(output, rooted);
     });
 }
 
@@ -480,9 +529,14 @@ pub fn parse_popup_appearance(text: &str, name: &str) -> PopupAppearance {
                 global_opacity = parsed;
             }
         } else if use_individual && key == scale_key {
-            specific_scale = parse_percent(val, 75, 150);
-        } else if use_individual && key == opacity_key {
-            specific_opacity = parse_percent(val, 20, 100);
+            if let Some(parsed) = parse_percent(val, 75, 150) {
+                specific_scale = Some(parsed);
+            }
+        } else if use_individual
+            && key == opacity_key
+            && let Some(parsed) = parse_percent(val, 20, 100)
+        {
+            specific_opacity = Some(parsed);
         }
     }
     PopupAppearance {
@@ -506,13 +560,20 @@ pub fn watch_popup_style(
     on_scale: impl Fn(u32) + 'static,
 ) {
     let provider = gtk::CssProvider::new();
-    if let Some(display) = gdk::Display::default() {
+    let display_weak = gdk::Display::default().map(|display| {
         gtk::style_context_add_provider_for_display(
             &display,
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 5,
         );
-    }
+        display.downgrade()
+    });
+    let provider_rm = provider.clone();
+    window.connect_destroy(move |_| {
+        if let Some(display) = display_weak.as_ref().and_then(glib::WeakRef::upgrade) {
+            gtk::style_context_remove_provider_for_display(&display, &provider_rm);
+        }
+    });
     let apply = std::rc::Rc::new(move || {
         let cfg = load_popup_appearance(name);
         let alpha = format!("{}.{:02}", cfg.opacity / 100, cfg.opacity % 100);

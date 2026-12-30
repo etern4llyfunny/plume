@@ -159,20 +159,23 @@ fn path_to_cstring(path: &Path) -> CString {
     CString::new(path.as_os_str().as_bytes()).unwrap_or_else(|_| c"/".to_owned())
 }
 
+fn executable_shell(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
 fn default_shell(prefs: &Prefs) -> String {
     if let Some(shell) = prefs.shell()
-        && Path::new(&shell).is_absolute()
+        && executable_shell(Path::new(&shell))
     {
         return shell;
     }
-    if let Some(shell) = env::var_os("SHELL") {
-        let path = Path::new(&shell);
-        if path.is_absolute() && path.is_file() && let Ok(text) = shell.into_string() {
-            use std::os::unix::fs::PermissionsExt;
-            if std::fs::metadata(&text).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0) {
-                return text;
-            }
-        }
+    if let Some(shell) = env::var_os("SHELL")
+        && executable_shell(Path::new(&shell))
+        && let Ok(text) = shell.into_string()
+    {
+        return text;
     }
     terminal::user_shell().unwrap_or_else(|| "/bin/sh".to_owned())
 }
@@ -270,8 +273,10 @@ impl TermState {
 
     fn stop_search(&self) {
         self.find_bar.set_visible(false);
-        if let Some(tab) = self.current_tab() {
+        for tab in self.tabs.borrow().iter() {
             terminal::search_clear(&tab.terminal);
+        }
+        if let Some(tab) = self.current_tab() {
             tab.terminal.grab_focus();
         }
     }
@@ -499,10 +504,18 @@ impl TermState {
         });
 
         let argv: Vec<CString> = match command {
-            Some(cmd) => cmd
+            Some(cmd) => match cmd
                 .iter()
-                .map(|part| CString::new(part.as_bytes()).unwrap_or_default())
-                .collect(),
+                .map(|part| CString::new(part.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    terminal::feed(&term, "Ошибка: аргумент содержит нулевой байт.\r\n");
+                    terminal::set_input_enabled(&term, false);
+                    return;
+                }
+            },
             None => vec![
                 CString::new(default_shell(&self.prefs.borrow())).unwrap_or_else(|_| c"/bin/sh".to_owned()),
             ],
@@ -616,11 +629,31 @@ impl TermState {
             self.window.add_action(&action);
             let id = format!("win.{name}");
             self.app.set_accels_for_action(&id, accels);
-            // Handle terminal shortcuts before VTE sends keystrokes to the PTY.
-            for &accel in accels {
-                let trigger = gtk::ShortcutTrigger::parse_string(accel);
-                let shortcut = gtk::Shortcut::new(trigger, Some(gtk::NamedAction::new(&id)));
-                keys.add_shortcut(shortcut);
+            // Handle terminal shortcuts before VTE sends keystrokes to the PTY,
+            // without hijacking edit shortcuts (e.g. Shift+Insert) from the Find entry.
+            let is_edit_shortcut = matches!(name, "copy" | "paste" | "select-all");
+            if is_edit_shortcut {
+                let entry_weak = self.entry.downgrade();
+                let id_owned = id.clone();
+                for &accel in accels {
+                    let trigger = gtk::ShortcutTrigger::parse_string(accel);
+                    let id_cb = id_owned.clone();
+                    let entry_cb = entry_weak.clone();
+                    let action = gtk::CallbackAction::new(move |win, _| {
+                        if entry_cb.upgrade().is_some_and(|e| e.has_focus()) {
+                            return glib::Propagation::Proceed;
+                        }
+                        let _ = gtk::prelude::WidgetExt::activate_action(win, &id_cb, None);
+                        glib::Propagation::Stop
+                    });
+                    keys.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
+                }
+            } else {
+                for &accel in accels {
+                    let trigger = gtk::ShortcutTrigger::parse_string(accel);
+                    let shortcut = gtk::Shortcut::new(trigger, Some(gtk::NamedAction::new(&id)));
+                    keys.add_shortcut(shortcut);
+                }
             }
             let Some(label) = label else { continue };
             if section.is_none() || matches!(name, "copy" | "zoom-in" | "preferences") {

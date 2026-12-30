@@ -50,7 +50,7 @@ pub struct FileTab {
     tab_button: gtk::Button,
     tab_holder: gtk::Box,
     tab_label: gtk::Label,
-    pub item_positions: RefCell<HashMap<gtk::Widget, u32>>,
+    pub item_positions: RefCell<HashMap<gtk::Widget, glib::WeakRef<gtk::ListItem>>>,
     pub context_popovers: RefCell<HashMap<gtk::Widget, gtk::PopoverMenu>>,
     dir_monitor: RefCell<Option<gio::FileMonitor>>,
     reload_timer: RefCell<Option<glib::SourceId>>,
@@ -90,8 +90,8 @@ impl FileTab {
                 let Some(tab) = weak.upgrade() else {
                     return;
                 };
-                if let Some(id) = tab.reload_timer.borrow_mut().take() {
-                    id.remove();
+                if tab.reload_timer.borrow().is_some() {
+                    return;
                 }
                 let weak_inner = Rc::downgrade(&tab);
                 let reload_dir = watch_dir.clone();
@@ -143,7 +143,7 @@ impl FileTab {
     }
 
     fn update_empty_state(&self, count: u32, error: Option<&glib::Error>) {
-        let visible = !self.directory.is_loading() && (count == 0 || error.is_some());
+        let visible = !self.directory.is_loading() && count == 0;
         self.empty.set_visible(visible);
         if !visible {
             return;
@@ -1128,7 +1128,11 @@ impl FileApp {
             } else {
                 home
             }
-        } else if text.starts_with('/') || glib::Uri::peek_scheme(text).is_some() {
+        } else if text.starts_with('/')
+            || text.contains("://")
+            || text == "trash:"
+            || text == "network:"
+        {
             gio::File::for_parse_name(text)
         } else {
             active.location.borrow().resolve_relative_path(text)
@@ -1144,6 +1148,7 @@ impl FileApp {
         } else {
             let app_weak = Rc::downgrade(self);
             let tab_weak = Rc::downgrade(&active);
+            let origin = active.location.borrow().clone();
             let file_clone = file.clone();
             file.query_info_async(
                 "standard::type",
@@ -1154,6 +1159,9 @@ impl FileApp {
                     let (Some(app), Some(tab)) = (app_weak.upgrade(), tab_weak.upgrade()) else {
                         return;
                     };
+                    if !tab.location.borrow().equal(&origin) {
+                        return;
+                    }
                     if res.is_ok_and(|info| info.file_type() == gio::FileType::Regular) {
                         app.open_file_typed(&tab, &file_clone, gio::FileType::Regular, false);
                     } else {
@@ -1214,7 +1222,6 @@ impl FileApp {
             };
             tab.history_index.set(idx - 1);
             self.navigate(&tab, &target, false);
-            self.update_location();
         }
     }
 
@@ -1230,7 +1237,6 @@ impl FileApp {
         if let Some(target) = target {
             tab.history_index.set(idx + 1);
             self.navigate(&tab, &target, false);
-            self.update_location();
         }
     }
 
@@ -1559,7 +1565,14 @@ impl FileApp {
             self.show_message("Не удалось создать каталог настроек закладок.");
             return;
         }
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                self.show_message(&format!("Не удалось прочитать закладки: {err}"));
+                return;
+            }
+        };
         let uri = active.location.borrow().uri();
         let mut updated = String::new();
         let mut found = false;
@@ -1602,8 +1615,8 @@ impl FileApp {
         let Some(active) = self.active.borrow().clone() else {
             return;
         };
-        for file in active.selected_files() {
-            self.open_file(&active, &file, in_new_tab);
+        for (idx, file) in active.selected_files().into_iter().enumerate() {
+            self.open_file(&active, &file, in_new_tab || idx > 0);
         }
     }
 
@@ -1806,11 +1819,39 @@ impl FileApp {
             ("app.zoom-reset", "<Control>0"),
         ];
         for (action, accel) in bindings {
-            app.set_accels_for_action(action, &[accel]);
+            if action == "app.zoom-in" {
+                app.set_accels_for_action(action, &[accel, "<Control>equal"]);
+            } else {
+                app.set_accels_for_action(action, &[accel]);
+            }
         }
     }
 
     fn handle_action(self: &Rc<Self>, name: &str) {
+        let is_virtual = self
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|tab| {
+                let loc = tab.location.borrow();
+                loc.has_uri_scheme("trash") || loc.has_uri_scheme("network")
+            });
+        let is_native = self
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|tab| tab.location.borrow().is_native());
+        if is_virtual
+            && matches!(
+                name,
+                "new-folder" | "rename" | "cut" | "paste" | "duplicate" | "bookmark"
+            )
+        {
+            return;
+        }
+        if !is_native && matches!(name, "archive" | "archive-tar" | "extract") {
+            return;
+        }
         match name {
             "new-tab" => self.on_add_tab(),
             "close-tab" => {

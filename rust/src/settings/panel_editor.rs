@@ -186,13 +186,83 @@ fn build_preview_module(id: &str, cfg: &PanelConfig) -> gtk::Widget {
     btn.upcast()
 }
 
+fn scope_preview_css(raw: &str) -> String {
+    // Prefix user selectors with `.plume-panel-preview` so unsaved preview CSS
+    // cannot restyle or hide the settings editor window itself.
+    let mut out = String::with_capacity(raw.len());
+    let mut in_comment = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut buf = String::new();
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            in_comment = true;
+            i += 2;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if depth == 0 && ch == '{' {
+            let trimmed = buf.trim();
+            if trimmed.starts_with('@') {
+                out.push_str(trimmed);
+                out.push_str(" {\n");
+            } else {
+                let scoped: Vec<String> = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|sel| {
+                        let base = match sel {
+                            ":root" | "window" => ".plume-panel-preview",
+                            other => other,
+                        };
+                        if base.starts_with(".plume-panel-preview") {
+                            base.to_owned()
+                        } else {
+                            format!(".plume-panel-preview {base}")
+                        }
+                    })
+                    .collect();
+                out.push_str(&scoped.join(", "));
+                out.push_str(" {");
+            }
+            buf.clear();
+            depth = 1;
+        } else if depth > 0 {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+            out.push(ch);
+        } else if ch == ';' {
+            // Drop top-level @import / stray statements from live preview.
+            buf.clear();
+        } else {
+            buf.push(ch);
+        }
+    }
+    out
+}
+
 fn refresh_preview(state: &EditorState) {
     let cfg = state.cfg.borrow().clone();
     let css = build_panel_css(&cfg, &state.palette, false);
     state.preview_css.load_from_string(&css);
     let (start, end) = state.css_buf.bounds();
     let custom = state.css_buf.text(&start, &end, false);
-    state.preview_custom_css.load_from_string(&custom);
+    state.preview_custom_css.load_from_string(&scope_preview_css(&custom));
 
     while let Some(child) = state.preview.first_child() {
         state.preview.remove(&child);
@@ -274,7 +344,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                 let b = plume::icon_button(c"go-previous-symbolic", c"Переместить влево");
                 let id_c = id.clone();
                 b.connect_clicked(glib::clone!(
-                    #[strong]
+                    #[weak]
                     state,
                     move |_| {
                         {
@@ -292,7 +362,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
             if idx > 0 {
                 let b = plume::icon_button(c"go-up-symbolic", c"Переместить выше");
                 b.connect_clicked(glib::clone!(
-                    #[strong]
+                    #[weak]
                     state,
                     move |_| {
                         {
@@ -312,7 +382,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
             if idx + 1 < items.len() {
                 let b = plume::icon_button(c"go-down-symbolic", c"Переместить ниже");
                 b.connect_clicked(glib::clone!(
-                    #[strong]
+                    #[weak]
                     state,
                     move |_| {
                         {
@@ -333,7 +403,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
                 let b = plume::icon_button(c"go-next-symbolic", c"Переместить вправо");
                 let id_c = id.clone();
                 b.connect_clicked(glib::clone!(
-                    #[strong]
+                    #[weak]
                     state,
                     move |_| {
                         {
@@ -353,7 +423,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
             del.set_halign(gtk::Align::End);
             let id_c = id.clone();
             del.connect_clicked(glib::clone!(
-                #[strong]
+                #[weak]
                 state,
                 move |_| {
                     {
@@ -400,7 +470,7 @@ fn rebuild_modules_ui(state: &Rc<EditorState>) {
         btn.add_css_class("ps-btn");
         let id = meta.id;
         btn.connect_clicked(glib::clone!(
-            #[strong]
+            #[weak]
             state,
             move |_| {
                 {
@@ -450,6 +520,16 @@ fn keep_editor_alive(dialog: &gtk::Window, state: &Rc<EditorState>) {
         gtk::style_context_remove_provider_for_display(&display, &holder.preview_custom_css);
         glib::Propagation::Proceed
     });
+    let holder_destroy = state.clone();
+    dialog.connect_destroy(move |win| {
+        let display = WidgetExt::display(win);
+        gtk::style_context_remove_provider_for_display(&display, &holder_destroy.preview_css);
+        gtk::style_context_remove_provider_for_display(&display, &holder_destroy.preview_custom_css);
+        holder_destroy.refresh_controls.borrow_mut().take();
+        while let Some(child) = holder_destroy.modules_box.first_child() {
+            holder_destroy.modules_box.remove(&child);
+        }
+    });
 }
 
 pub fn open_panel_editor(
@@ -459,12 +539,19 @@ pub fn open_panel_editor(
     let parent = app.window.borrow().clone();
     let cfg = PanelConfig::load();
     let mut palette = load_panel_palette();
-    palette.insert("mode".into(), app.mode.borrow().clone());
+    let mode_now = app.mode.borrow().clone();
+    let effective_mode = if mode_now == "custom" && plume::palette::is_light_tint(&app.tint.borrow()) {
+        "light".to_owned()
+    } else {
+        mode_now
+    };
+    palette.insert("mode".into(), effective_mode);
     palette.insert("accent".into(), app.accent.borrow().clone());
 
     let dialog = gtk::Window::builder()
         .title("Конструктор панели")
         .modal(true)
+        .destroy_with_parent(true)
         .default_width(920)
         .default_height(700)
         .build();
@@ -479,6 +566,7 @@ pub fn open_panel_editor(
     dialog.set_child(Some(&root));
 
     let preview = gtk::Box::new(Orientation::Vertical, 0);
+    preview.add_css_class("plume-panel-preview");
     preview.set_hexpand(true);
     preview.set_vexpand(true);
     let preview_css = gtk::CssProvider::new();
@@ -558,7 +646,7 @@ pub fn open_panel_editor(
     keep_editor_alive(&dialog, &state);
     refresh_preview(&state);
     state.css_buf.connect_changed(glib::clone!(
-        #[strong]
+        #[weak]
         state,
         move |_| {
             if !state.syncing.get() {
@@ -587,7 +675,7 @@ pub fn open_panel_editor(
         btn.add_css_class("ps-btn");
         let pid = preset.id;
         btn.connect_clicked(glib::clone!(
-            #[strong]
+            #[weak]
             state,
             move |_| {
                 apply_preset(&mut state.cfg.borrow_mut(), pid);
@@ -1084,7 +1172,22 @@ pub fn open_panel_editor(
     bind_scale!(sc_pad, module_padding);
     bind_scale!(sc_border, border_width);
     bind_dd!(dd_sep, SEPARATOR_STYLES, separator_style);
-    bind_scale!(sc_fsize, font_size);
+    sc_fsize.connect_value_changed(glib::clone!(
+        #[strong]
+        state,
+        move |s| {
+            if state.syncing.get() { return; }
+            let raw = s.value().round() as i64;
+            let snapped = if raw < 5 { 0 } else { raw.clamp(10, 22) };
+            if snapped != raw {
+                state.syncing.set(true);
+                s.set_value(snapped as f64);
+                state.syncing.set(false);
+            }
+            state.cfg.borrow_mut().font_size = snapped;
+            refresh_preview(&state);
+        }
+    ));
     dd_weight.connect_selected_notify(glib::clone!(
         #[strong]
         state,
@@ -1159,8 +1262,50 @@ pub fn open_panel_editor(
         }
     ));
     bind_scale!(sc_mem_int, memory_interval);
-    bind_scale!(sc_mem_warn, memory_warn);
-    bind_scale!(sc_mem_crit, memory_crit);
+    sc_mem_warn.connect_value_changed(glib::clone!(
+        #[strong]
+        state,
+        #[weak]
+        sc_mem_crit,
+        move |s| {
+            if state.syncing.get() { return; }
+            let warn = s.value().round() as i64;
+            let mut crit = state.cfg.borrow().memory_crit;
+            if warn >= crit {
+                crit = (warn + 5).min(100);
+                state.syncing.set(true);
+                sc_mem_crit.set_value(crit as f64);
+                state.syncing.set(false);
+            }
+            let mut cfg = state.cfg.borrow_mut();
+            cfg.memory_warn = warn;
+            cfg.memory_crit = crit;
+            drop(cfg);
+            refresh_preview(&state);
+        }
+    ));
+    sc_mem_crit.connect_value_changed(glib::clone!(
+        #[strong]
+        state,
+        #[weak]
+        sc_mem_warn,
+        move |s| {
+            if state.syncing.get() { return; }
+            let crit = s.value().round() as i64;
+            let mut warn = state.cfg.borrow().memory_warn;
+            if warn >= crit {
+                warn = (crit - 5).max(30);
+                state.syncing.set(true);
+                sc_mem_warn.set_value(warn as f64);
+                state.syncing.set(false);
+            }
+            let mut cfg = state.cfg.borrow_mut();
+            cfg.memory_warn = warn;
+            cfg.memory_crit = crit;
+            drop(cfg);
+            refresh_preview(&state);
+        }
+    ));
     bind_dd!(dd_cpu_style, CPU_STYLES, cpu_style);
     bind_scale!(sc_cpu_int, cpu_interval);
     ent_disk.connect_changed(glib::clone!(
@@ -1290,10 +1435,6 @@ pub fn open_panel_editor(
         move |_| {
             let (start, end) = state.css_buf.bounds();
             let css_text = state.css_buf.text(&start, &end, false).to_string();
-            if let Err(err) = save_custom_css(&css_text) {
-                state.status_lbl.set_text(&err);
-                return;
-            }
             let cfg_snap = {
                 let mut c = state.cfg.borrow_mut();
                 if c.memory_crit <= c.memory_warn {
@@ -1306,8 +1447,15 @@ pub fn open_panel_editor(
                 state.status_lbl.set_text(&format!("Ошибка сохранения: {err}"));
                 return;
             }
-            let _ = std::env::var_os("PLUME_RUNTIME").is_some()
-                && plume::start(c"plume-apply-theme", Some(c"--panel"));
+            if let Err(err) = save_custom_css(&css_text) {
+                state.status_lbl.set_text(&err);
+                return;
+            }
+            if std::env::var_os("PLUME_RUNTIME").is_some()
+                && !plume::start(c"plume-apply-theme", Some(c"--panel"))
+            {
+                state.status_lbl.set_text("Сохранено, но не удалось перезагрузить панель");
+            }
             (state.on_saved)(&cfg_snap);
             dialog.close();
         }

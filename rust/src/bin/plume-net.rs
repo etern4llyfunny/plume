@@ -3,7 +3,7 @@
 use gtk::{Orientation, PolicyType, gio, glib, prelude::*};
 
 fn activate(app: &gtk::Application) {
-    if let Some(window) = app.active_window() {
+    if let Some(window) = app.windows().first() {
         window.close();
         return;
     }

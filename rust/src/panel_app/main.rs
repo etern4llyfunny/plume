@@ -12,7 +12,7 @@ use modules::{PanelWidgets, SharedData, build_module, clock_needs_seconds, init_
 use plume::{
     json::Value,
     panel::{PanelConfig, build_panel_css, load_custom_css, load_dock_hidden, load_panel_palette},
-    runtime::{receive_message, send_message, wayfire_socket},
+    runtime::{receive_event, receive_message, send_message, wayfire_socket},
 };
 use std::{
     cell::{OnceCell, RefCell},
@@ -401,9 +401,26 @@ impl PanelHost {
                     std::thread::sleep(Duration::from_secs(2));
                     continue;
                 }
+                // Discard the initial acknowledgement reply so it doesn't trigger a spurious refresh.
+                match receive_message(&mut stream) {
+                    Ok(reply)
+                        if reply
+                            .get("error")
+                            .is_none_or(|e| matches!(e, Value::Null | Value::Bool(false))) => {}
+                    _ => {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
+                let mut err_sleep = false;
                 while !stop.load(Ordering::Relaxed) {
-                    if receive_message(&mut stream).is_err() {
-                        break;
+                    match receive_event(&mut stream) {
+                        Ok(None) => continue,
+                        Ok(Some(_)) => {}
+                        Err(_) => {
+                            err_sleep = true;
+                            break;
+                        }
                     }
                     if !dirty.swap(true, Ordering::AcqRel) {
                         let dirty_cb = dirty.clone();
@@ -416,6 +433,9 @@ impl PanelHost {
                             }
                         });
                     }
+                }
+                if err_sleep && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }
         });

@@ -116,19 +116,32 @@ pub fn add_drop_target(widget: &impl IsA<gtk::Widget>, tab: &Rc<FileTab>) {
     target.connect_motion(move |target, _, _| {
         let action = target
             .current_drop()
-            .map(|drop| drop.actions())
-            .map(|actions| {
+            .map(|drop| {
+                let actions = drop.actions();
                 if actions.contains(gdk::DragAction::MOVE)
                     && !actions.contains(gdk::DragAction::COPY)
                 {
                     gdk::DragAction::MOVE
-                } else {
+                } else if actions.contains(gdk::DragAction::COPY)
+                    && !actions.contains(gdk::DragAction::MOVE)
+                {
                     gdk::DragAction::COPY
+                } else {
+                    let mods = drop.device().modifier_state();
+                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                        gdk::DragAction::MOVE
+                    } else {
+                        gdk::DragAction::COPY
+                    }
                 }
             })
             .unwrap_or(gdk::DragAction::COPY);
         action_motion.set(action);
         action
+    });
+    let action_leave = chosen_action.clone();
+    target.connect_leave(move |_| {
+        action_leave.set(gdk::DragAction::COPY);
     });
     target.connect_drop(glib::clone!(
         #[weak]
@@ -139,11 +152,30 @@ pub fn add_drop_target(widget: &impl IsA<gtk::Widget>, tab: &Rc<FileTab>) {
             let Ok(file_list) = value.get::<gdk::FileList>() else {
                 return false;
             };
-            let files: Vec<gio::File> = file_list.files();
+            let destination = tab.location.borrow().clone();
+            let files: Vec<gio::File> = file_list
+                .files()
+                .into_iter()
+                .filter(|f| {
+                    f.parent().is_none_or(|p| {
+                        if p.equal(&destination) {
+                            return false;
+                        }
+                        if p.is_native()
+                            && destination.is_native()
+                            && let (Some(pp), Some(dp)) = (p.path(), destination.path())
+                            && let (Ok(pc), Ok(dc)) = (std::fs::canonicalize(pp), std::fs::canonicalize(dp))
+                        {
+                            return pc != dc;
+                        }
+                        true
+                    })
+                })
+                .collect();
             if files.is_empty() {
                 return false;
             }
-            let is_move = chosen_action.get() == gdk::DragAction::MOVE
+            let is_move = chosen_action.replace(gdk::DragAction::COPY) == gdk::DragAction::MOVE
                 || target
                     .current_drop()
                     .is_some_and(|drop| {
@@ -153,7 +185,6 @@ pub fn add_drop_target(widget: &impl IsA<gtk::Widget>, tab: &Rc<FileTab>) {
             let Some(app) = tab.app.upgrade() else {
                 return false;
             };
-            let destination = tab.location.borrow().clone();
             start_job(
                 &app,
                 if is_move {
@@ -205,9 +236,14 @@ pub fn add_context_menu(view: &impl IsA<gtk::Widget>, tab: &Rc<FileTab>) {
                 if widget.is::<gtk::Popover>() {
                     return;
                 }
-                if let Some(pos) = tab.item_positions.borrow().get(&widget).copied() {
-                    found_pos = Some(pos);
-                    break;
+                if let Some(weak_item) = tab.item_positions.borrow().get(&widget)
+                    && let Some(list_item) = weak_item.upgrade()
+                {
+                    let pos = list_item.position();
+                    if pos != gtk::INVALID_LIST_POSITION {
+                        found_pos = Some(pos);
+                        break;
+                    }
                 }
                 cursor = widget.parent();
             }
@@ -264,6 +300,7 @@ fn load_scaled_thumb(tab: &Rc<FileTab>, image: &gtk::Image, info: &gio::FileInfo
         return;
     };
     if !ctype.starts_with("image/")
+        || ctype == "image/svg+xml"
         || info.file_type() != gio::FileType::Regular
         || info.size() > 25 * 1024 * 1024
     {
@@ -347,9 +384,11 @@ pub fn list_factory(tab: &Rc<FileTab>, date_head: &gtk::Button) -> gtk::SignalLi
             let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
                 return;
             };
+            let weak_item = glib::WeakRef::new();
+            weak_item.set(Some(item));
             tab.item_positions
                 .borrow_mut()
-                .insert(row.clone().upcast(), item.position());
+                .insert(row.clone().upcast(), weak_item);
             let icon = row.first_child().and_downcast::<gtk::Image>().unwrap();
             let name = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
             let size = name.next_sibling().and_downcast::<gtk::Label>().unwrap();
@@ -421,9 +460,11 @@ pub fn grid_factory(tab: &Rc<FileTab>, app: &Rc<FileApp>) -> gtk::SignalListItem
             let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
                 return;
             };
+            let weak_item = glib::WeakRef::new();
+            weak_item.set(Some(item));
             tab.item_positions
                 .borrow_mut()
-                .insert(cell.clone().upcast(), item.position());
+                .insert(cell.clone().upcast(), weak_item);
             let icon = cell.first_child().and_downcast::<gtk::Image>().unwrap();
             let name = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
             load_scaled_thumb(&tab, &icon, &info);
@@ -479,9 +520,11 @@ pub fn compact_factory(tab: &Rc<FileTab>) -> gtk::SignalListItemFactory {
             let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
                 return;
             };
+            let weak_item = glib::WeakRef::new();
+            weak_item.set(Some(item));
             tab.item_positions
                 .borrow_mut()
-                .insert(cell.clone().upcast(), item.position());
+                .insert(cell.clone().upcast(), weak_item);
             let icon = cell.first_child().and_downcast::<gtk::Image>().unwrap();
             let name = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
             load_scaled_thumb(&tab, &icon, &info);

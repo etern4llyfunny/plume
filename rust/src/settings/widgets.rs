@@ -1,6 +1,6 @@
 use super::SettingsApp;
 use gtk::{Align, Orientation, pango, prelude::*};
-use std::{ffi::CString, process::Command};
+use std::{ffi::CString, process::Command, time::Duration};
 
 pub fn show_error(app: &SettingsApp, message: &str) {
     if let Some(win) = app.window.borrow().as_ref() {
@@ -202,9 +202,9 @@ pub fn run_command_capture(argv: &[&str]) -> String {
     let Some((prog, args)) = argv.split_first() else {
         return String::new();
     };
-    Command::new(prog)
-        .args(args)
-        .output()
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    plume::runtime::run_command_timeout(&mut cmd, Duration::from_secs(10), false)
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -215,9 +215,9 @@ pub fn run_command_success(argv: &[&str]) -> bool {
     let Some((prog, args)) = argv.split_first() else {
         return false;
     };
-    Command::new(prog)
-        .args(args)
-        .output()
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    plume::runtime::run_command_timeout(&mut cmd, Duration::from_secs(10), false)
         .is_ok_and(|out| out.status.success())
 }
 

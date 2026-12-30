@@ -132,10 +132,14 @@ impl Edge {
             if gtk_layer_is_supported() != 0 {
                 for edge in [Self::Left, Self::Right, Self::Top, Self::Bottom] {
                     gtk_layer_set_anchor(win, edge, (self == edge).into());
-                    gtk_layer_set_margin(win, edge, if self == edge { 12 } else { 0 });
+                    gtk_layer_set_margin(win, edge, 0);
                 }
             }
         }
+        bar.set_margin_start(if self == Self::Left { 12 } else { 0 });
+        bar.set_margin_end(if self == Self::Right { 12 } else { 0 });
+        bar.set_margin_top(if self == Self::Top { 12 } else { 0 });
+        bar.set_margin_bottom(if self == Self::Bottom { 12 } else { 0 });
         let vertical = self.vertical();
         let orientation = if vertical {
             Orientation::Vertical
@@ -195,16 +199,17 @@ impl Edge {
             let area = monitor.geometry();
             (area.width(), area.height())
         });
+        let has_layer_shell = unsafe { gtk_layer_is_supported() != 0 };
         if self.vertical() {
             strip.set_hexpand(false);
             strip.set_vexpand(true);
-            strip.set_size_request(6, height.max(128));
-            window.set_default_size(6, height.max(128));
+            strip.set_size_request(6, if has_layer_shell { -1 } else { height.max(128) });
+            window.set_default_size(6, if has_layer_shell { 0 } else { height.max(128) });
         } else {
             strip.set_hexpand(true);
             strip.set_vexpand(false);
-            strip.set_size_request(width.max(128), 6);
-            window.set_default_size(width.max(128), 6);
+            strip.set_size_request(if has_layer_shell { -1 } else { width.max(128) }, 6);
+            window.set_default_size(if has_layer_shell { 0 } else { width.max(128) }, 6);
         }
     }
 }

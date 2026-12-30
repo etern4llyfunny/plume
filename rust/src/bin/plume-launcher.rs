@@ -104,9 +104,15 @@ fn unique_desktop_target(dir: &Path, filename: &str) -> Option<PathBuf> {
     if fs::symlink_metadata(&candidate).is_err() {
         return Some(candidate);
     }
-    let path = Path::new(filename);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
-    let ext = path.extension().and_then(|e| e.to_str());
+    let (stem, ext) = if let Some(base) = filename.strip_suffix(".desktop") {
+        (base, Some("desktop"))
+    } else {
+        let path = Path::new(filename);
+        (
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename),
+            path.extension().and_then(|e| e.to_str()),
+        )
+    };
     for i in 1..1000 {
         let name = match ext {
             Some(ext) => format!("{stem}-{i}.{ext}"),
@@ -139,7 +145,10 @@ fn copy_shortcut_file_to_desktop(src: &Path) -> Result<PathBuf, String> {
         .mode(0o644)
         .open(&dest)
         .map_err(|e| e.to_string())?;
-    out.write_all(&bytes).map_err(|e| e.to_string())?;
+    if let Err(err) = out.write_all(&bytes) {
+        let _ = fs::remove_file(&dest);
+        return Err(err.to_string());
+    }
     let _ = out.sync_all();
     Ok(dest)
 }
@@ -156,28 +165,16 @@ fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
         return;
     }
     let lock_path = dir.join(".desktop-drop.lock");
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .ok();
-    if let Some(ref f) = lock_file {
-        loop {
-            match rustix::fs::flock(f, rustix::fs::FlockOperation::LockExclusive) {
-                Ok(()) => break,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => break,
-            }
-        }
-    }
+    let Ok(_lock_file) = plume::runtime::open_lock_file(&lock_path) else {
+        return;
+    };
     let path = dir.join("desktop-drop.ini");
     let mut content = fs::read_to_string(&path).unwrap_or_default();
     let uri = gio::File::for_path(dest).uri();
     content.push_str(&format!("{uri}={x:.0},{y:.0}\n"));
-    let _ = plume::runtime::write_changed(&path, &content);
+    if let Err(err) = plume::runtime::write_changed(&path, &content) {
+        eprintln!("plume-launcher: desktop-drop.ini: {err}");
+    }
 }
 
 fn attach_shortcut_controllers(
@@ -268,6 +265,15 @@ fn attach_shortcut_controllers(
             }
         ));
         pop.set_child(Some(&add_btn));
+        let pop_destroy = pop.downgrade();
+        anchor.connect_destroy(move |_| {
+            if let Some(p) = pop_destroy.upgrade() {
+                p.popdown();
+                if p.parent().is_some() {
+                    p.unparent();
+                }
+            }
+        });
         pop.connect_closed(|popover| {
             if popover.parent().is_some() {
                 popover.unparent();

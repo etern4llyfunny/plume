@@ -55,8 +55,22 @@ fn parse_status(kind: TileKind, output: Option<&str>, is_light: bool) -> TileVie
             (available, active, icon, blocked)
         }
         TileKind::Bluetooth => {
-            let available = output.is_some_and(|text| text.contains("Powered: "));
-            let active = available && output.is_some_and(|text| text.contains("Powered: yes"));
+            let block = output.and_then(|text| {
+                let mut chunks: Vec<&str> = Vec::new();
+                let mut start = 0usize;
+                for (idx, _) in text.match_indices("\nController ") {
+                    chunks.push(&text[start..idx]);
+                    start = idx + 1;
+                }
+                chunks.push(&text[start..]);
+                chunks
+                    .iter()
+                    .copied()
+                    .find(|c| c.contains("(default)"))
+                    .or_else(|| chunks.iter().copied().find(|c| c.contains("Powered: ")))
+            });
+            let available = block.is_some_and(|text| text.contains("Powered: "));
+            let active = available && block.is_some_and(|text| text.contains("Powered: yes"));
             let icon = if active {
                 "bluetooth-active-symbolic"
             } else {
@@ -187,6 +201,10 @@ impl Tile {
         if self.kind == TileKind::Dark {
             let prev = plume::theme_mode();
             let next = next_theme_mode(&prev);
+            let prev_wall = std::fs::read_to_string(
+                glib::user_config_dir().join("plume/wallpaper"),
+            )
+            .ok();
             let prev_c = std::ffi::CString::new(prev.as_str()).unwrap_or_else(|_| c"dark".into());
             let next_c = std::ffi::CString::new(next).unwrap_or_else(|_| c"light".into());
             if plume::set_pref(c"theme.ini", c"mode", &next_c).is_err() {
@@ -199,7 +217,15 @@ impl Tile {
                 return;
             }
             self.button.set_sensitive(false);
-            let prev_is_light = prev == "light";
+            let restore_wall = move || {
+                if let Some(raw) = prev_wall.as_deref() {
+                    let _ = plume::set_wallpaper(raw.trim());
+                } else {
+                    let _ = std::fs::remove_file(
+                        glib::user_config_dir().join("plume/wallpaper"),
+                    );
+                }
+            };
             let weak = Rc::downgrade(self);
             if let Ok(proc) = gio::Subprocess::newv(
                 &[std::ffi::OsStr::new("plume-apply-theme")],
@@ -208,7 +234,7 @@ impl Tile {
                 proc.wait_check_async(gio::Cancellable::NONE, move |res| {
                     if res.is_err() {
                         let _ = plume::set_pref(c"theme.ini", c"mode", &prev_c);
-                        let _ = plume::sync_wallpaper_for_mode(prev_is_light);
+                        restore_wall();
                     }
                     if let Some(tile) = weak.upgrade() {
                         tile.error.set_visible(res.is_err());
@@ -217,7 +243,7 @@ impl Tile {
                 });
             } else {
                 let _ = plume::set_pref(c"theme.ini", c"mode", &prev_c);
-                let _ = plume::sync_wallpaper_for_mode(prev_is_light);
+                restore_wall();
                 self.error.set_visible(true);
                 self.refresh();
             }
@@ -385,9 +411,8 @@ fn activate(app: &gtk::Application) {
     dock_btn.connect_clicked(move |btn| {
         let mut cfg = plume::panel::PanelConfig::load();
         cfg.dock_enabled = !cfg.dock_enabled;
-        if cfg.save().is_ok() {
+        if cfg.save().is_ok() && plume::start(c"plume-apply-theme", Some(c"--panel")) {
             sync_dock_btn(btn, cfg.dock_enabled);
-            plume::start(c"plume-apply-theme", Some(c"--panel"));
         }
     });
     links.append(&dock_btn);
@@ -435,6 +460,12 @@ mod tests {
     fn bluetooth_quiet_and_theme_tiles_parse_correctly() {
         let bt = parse_status(TileKind::Bluetooth, Some("Controller\n\tPowered: yes"), false);
         assert!(bt.available && bt.active);
+        let bt_multi = parse_status(
+            TileKind::Bluetooth,
+            Some("Controller AA:00 (default)\n\tPowered: no\nController BB:11\n\tPowered: yes"),
+            false,
+        );
+        assert!(bt_multi.available && !bt_multi.active);
         let bt_missing = parse_status(TileKind::Bluetooth, None, false);
         assert!(!bt_missing.available && bt_missing.hint == "Недоступно");
         let quiet = parse_status(TileKind::Quiet, Some("default\ndo-not-disturb"), false);

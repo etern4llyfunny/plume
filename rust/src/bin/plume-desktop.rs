@@ -280,7 +280,7 @@ fn parse_clipboard_uris(text: &str, gnome_files: bool) -> (bool, Vec<gio::File>)
     };
     let files = lines
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.contains('\0'))
         .map(gio::File::for_uri)
         .collect();
     (cut, files)
@@ -516,12 +516,12 @@ fn find_new_trash_item(
         if trashinfo_original_path(&text).as_deref() != Some(orig_path) {
             continue;
         }
-        let name_str = name.to_string_lossy();
-        let Some(stem) = name_str.strip_suffix(".trashinfo") else {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(stem) = name.as_bytes().strip_suffix(b".trashinfo") else {
             continue;
         };
         return Some(TrashedItem {
-            trash_file: files_dir.join(stem),
+            trash_file: files_dir.join(std::ffi::OsStr::from_bytes(stem)),
             trash_info: info_path,
             orig_path: orig_path.to_path_buf(),
             key,
@@ -547,9 +547,17 @@ fn transfer_into_desktop(
         let src_path = source.path();
         let is_shortcut = src_path.as_deref().is_some_and(is_desktop_file);
         let dest_path = if is_move
-            && source
-                .parent()
-                .is_some_and(|p| p.equal(&gio::File::for_path(&dir)))
+            && source.parent().is_some_and(|p| {
+                if p.equal(&gio::File::for_path(&dir)) {
+                    return true;
+                }
+                if let (Some(pp), Ok(dc)) = (p.path(), fs::canonicalize(&dir))
+                    && let Ok(pc) = fs::canonicalize(pp)
+                {
+                    return pc == dc;
+                }
+                false
+            })
         {
             continue;
         } else {
@@ -1041,13 +1049,17 @@ fn start_media_player(
                 animated,
                 single_frame,
             }) else {
-                if try_hw.is_some() || try_audio {
+                if try_hw.is_some() {
                     try_hw = None;
+                    continue;
+                }
+                if try_audio {
                     try_audio = false;
                     continue;
                 }
                 break;
             };
+            let attempt_started = Instant::now();
             {
                 let mut guard = pid_w.lock().unwrap_or_else(|e| e.into_inner());
                 if stop_w.load(Ordering::Acquire) {
@@ -1091,7 +1103,10 @@ fn start_media_player(
                                 let Some(desktop) = MEDIA_TARGETS.with(|targets| {
                                     let mut map = targets.borrow_mut();
                                     let upgraded = map.get(&target_id).and_then(|w| w.upgrade());
-                                    if upgraded.is_none() {
+                                    if upgraded
+                                        .as_ref()
+                                        .is_none_or(|d| d.media_gen.get() != generation)
+                                    {
                                         map.remove(&target_id);
                                     }
                                     upgraded
@@ -1137,18 +1152,34 @@ fn start_media_player(
             if stop_w.load(Ordering::Acquire) {
                 break;
             }
-            if !decoded_any && (try_hw.is_some() || try_audio) {
-                try_hw = None;
-                try_audio = false;
-                continue;
+            if !decoded_any {
+                if try_hw.is_some() {
+                    try_hw = None;
+                    continue;
+                }
+                if try_audio {
+                    try_audio = false;
+                    continue;
+                }
+                break;
             }
             if single_frame || cfg.loop_mode != "loop" {
                 break;
             }
-            if !decoded_any {
-                break;
+            if attempt_started.elapsed() < Duration::from_secs(1) {
+                for _ in 0..10 {
+                    if stop_w.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
+        main_ctx.invoke(move || {
+            MEDIA_TARGETS.with(|targets| {
+                targets.borrow_mut().remove(&target_id);
+            });
+        });
     });
 
     MediaPlayer { stop, child_pid }
@@ -1615,7 +1646,12 @@ impl Output {
             glib::Propagation::Proceed,
             move |_, key, _, modifiers| {
                 if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
-                    && !modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                    && !modifiers.intersects(
+                        gdk::ModifierType::SHIFT_MASK
+                            | gdk::ModifierType::ALT_MASK
+                            | gdk::ModifierType::SUPER_MASK
+                            | gdk::ModifierType::META_MASK,
+                    )
                     && matches!(
                         key,
                         gdk::Key::z
@@ -1754,6 +1790,12 @@ impl Output {
         y: f64,
         entry: IconEntry,
     ) {
+        if let Some(prev) = self.popover.borrow_mut().take()
+            && prev.parent().is_some()
+        {
+            prev.popdown();
+            prev.unparent();
+        }
         let pop = gtk::Popover::new();
         pop.add_css_class("plume-dmenu");
         pop.set_parent(anchor);
@@ -1857,6 +1899,7 @@ impl Output {
             }
         });
         pop.popup();
+        self.popover.replace(Some(pop));
     }
 
     fn show_menu(&self, desktop: &Rc<Desktop>, anchor: &gtk::Overlay, x: f64, y: f64) {
@@ -1981,7 +2024,17 @@ impl Output {
             ));
             menu.append(&btn);
         }
-        if desktop.wall_cfg.borrow().playlist.len() >= 2 {
+        let has_playlist = {
+            let cfg = desktop.wall_cfg.borrow();
+            cfg.playlist_enabled
+                && cfg
+                    .playlist
+                    .iter()
+                    .filter(|p| Path::new(p).is_file())
+                    .count()
+                    >= 2
+        };
+        if has_playlist {
             let btn = gtk::Button::new();
             btn.add_css_class("plume-action");
             let row = gtk::Box::new(Orientation::Horizontal, 10);
@@ -2055,6 +2108,7 @@ impl Output {
 
 struct Desktop {
     app: gtk::Application,
+    _hold: gio::ApplicationHoldGuard,
     outputs: RefCell<Vec<Rc<Output>>>,
     files: gtk::DirectoryList,
     background: RefCell<Option<gdk::Texture>>,
@@ -2323,7 +2377,35 @@ impl Desktop {
                 self.refresh_icons();
             }
             UndoAction::RestoreDesktopEntry { path, old_content } => {
-                if let Err(err) = fs::write(&path, old_content) {
+                let res = (|| -> std::io::Result<()> {
+                    let meta = fs::symlink_metadata(&path)?;
+                    if !meta.file_type().is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Файл ярлыка был заменён.",
+                        ));
+                    }
+                    let mode = meta.permissions().mode() & 0o777;
+                    let tmp = path.with_file_name(format!(
+                        ".plume-desktop-{}.tmp",
+                        glib::uuid_string_random()
+                    ));
+                    let wr = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode)
+                        .open(&tmp)
+                        .and_then(|mut f| {
+                            f.write_all(old_content.as_bytes())?;
+                            f.sync_all()
+                        })
+                        .and_then(|_| fs::rename(&tmp, &path));
+                    if wr.is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    wr
+                })();
+                if let Err(err) = res {
                     self.show_error(&err.to_string());
                 } else {
                     self.schedule_icons();
@@ -2335,12 +2417,20 @@ impl Desktop {
                 old_key,
                 old_placement,
             } => {
-                if fs::symlink_metadata(&old_path).is_ok() {
-                    self.show_error("Не удалось отменить переименование: исходное имя уже занято.");
-                    return;
-                }
-                if let Err(err) = fs::rename(&new_path, &old_path) {
-                    self.show_error(&err.to_string());
+                if let Err(err) = rustix::fs::renameat_with(
+                    rustix::fs::CWD,
+                    &new_path,
+                    rustix::fs::CWD,
+                    &old_path,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                ) {
+                    if err == rustix::io::Errno::EXIST {
+                        self.show_error(
+                            "Не удалось отменить переименование: исходное имя уже занято.",
+                        );
+                    } else {
+                        self.show_error(&std::io::Error::from_raw_os_error(err.raw_os_error()).to_string());
+                    }
                     return;
                 }
                 let new_uri = gio::File::for_path(&new_path).uri().to_string();
@@ -2393,7 +2483,18 @@ impl Desktop {
                         }
                         continue;
                     }
-                    let res = fs::rename(&dest_path, &orig_path).or_else(|_| {
+                    let res = rustix::fs::renameat_with(
+                        rustix::fs::CWD,
+                        &dest_path,
+                        rustix::fs::CWD,
+                        &orig_path,
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    )
+                    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+                    .or_else(|e| {
+                        if e.raw_os_error() != Some(18) {
+                            return Err(e);
+                        }
                         plume::transfer_file(
                             &gio::File::for_path(&dest_path),
                             &gio::File::for_path(&orig_path),
@@ -2401,7 +2502,7 @@ impl Desktop {
                             &cancel,
                             |_, _| {},
                         )
-                        .map_err(|e| std::io::Error::other(e.message().to_owned()))
+                        .map_err(|err| std::io::Error::other(err.message().to_owned()))
                     });
                     match res {
                         Ok(()) => {
@@ -2442,7 +2543,18 @@ impl Desktop {
                     if let Some(parent) = item.orig_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let res = fs::rename(&item.trash_file, &item.orig_path).or_else(|_| {
+                    let res = rustix::fs::renameat_with(
+                        rustix::fs::CWD,
+                        &item.trash_file,
+                        rustix::fs::CWD,
+                        &item.orig_path,
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    )
+                    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+                    .or_else(|e| {
+                        if e.raw_os_error() != Some(18) {
+                            return Err(e);
+                        }
                         plume::transfer_file(
                             &gio::File::for_path(&item.trash_file),
                             &gio::File::for_path(&item.orig_path),
@@ -2450,7 +2562,7 @@ impl Desktop {
                             &cancel,
                             |_, _| {},
                         )
-                        .map_err(|e| std::io::Error::other(e.message().to_owned()))
+                        .map_err(|err| std::io::Error::other(err.message().to_owned()))
                     });
                     match res {
                         Ok(()) => {
@@ -3043,8 +3155,22 @@ impl Desktop {
                     } else if fs::symlink_metadata(&new_path).is_ok() {
                         Err("Такой файл или папка уже существует.".to_owned())
                     } else {
-                        // fs::rename renames symlinks themselves without touching their target.
-                        fs::rename(&old_path, &new_path)
+                        // renameat2(RENAME_NOREPLACE) avoids overwriting a file created concurrently
+                        // and renames symlinks themselves without touching their target.
+                        rustix::fs::renameat_with(
+                            rustix::fs::CWD,
+                            &old_path,
+                            rustix::fs::CWD,
+                            &new_path,
+                            rustix::fs::RenameFlags::NOREPLACE,
+                        )
+                        .map_err(|e| {
+                            if e == rustix::io::Errno::EXIST {
+                                "Такой файл или папка уже существует.".to_owned()
+                            } else {
+                                std::io::Error::from_raw_os_error(e.raw_os_error()).to_string()
+                            }
+                        })
                             .map(|_| {
                                 let new_uri = gio::File::for_path(&new_path).uri().to_string();
                                 let mut positions = desktop.positions.borrow_mut();
@@ -3604,6 +3730,14 @@ impl Desktop {
         let battery_pause = cfg.pause_on_battery && is_battery_discharging();
         let check_fs = cfg.pause_on_fullscreen;
         let check_max = cfg.pause_on_maximized;
+        thread_local! {
+            static POLL_GEN: Cell<u64> = const { Cell::new(0) };
+        }
+        let my_gen = POLL_GEN.with(|g| {
+            let next = g.get().wrapping_add(1);
+            g.set(next);
+            next
+        });
         if battery_pause || (!check_fs && !check_max) {
             if self.smart_paused.replace(battery_pause) != battery_pause
                 && let Some(p) = self.path.borrow().clone()
@@ -3617,6 +3751,9 @@ impl Desktop {
             let window_pause = gio::spawn_blocking(move || has_window_state(check_fs, check_max))
                 .await
                 .unwrap_or(false);
+            if POLL_GEN.with(|g| g.get()) != my_gen {
+                return;
+            }
             let Some(desktop) = weak.upgrade() else {
                 return;
             };
@@ -3671,11 +3808,11 @@ fn install_desktop_css() {
     }
 }
 
-fn activate(app: &gtk::Application) {
-    if !app.windows().is_empty() {
+fn activate(app: &gtk::Application, slot: &Rc<std::cell::OnceCell<Rc<Desktop>>>) {
+    if slot.get().is_some() {
         return;
     }
-    std::mem::forget(app.hold());
+    let hold = app.hold();
     plume::install_style(app);
     install_desktop_css();
 
@@ -3690,6 +3827,7 @@ fn activate(app: &gtk::Application) {
     let files = gtk::DirectoryList::new(Some("standard::*"), gio::File::NONE);
     let desktop = Rc::new(Desktop {
         app: app.clone(),
+        _hold: hold,
         outputs: RefCell::default(),
         files,
         background: RefCell::default(),
@@ -3784,9 +3922,9 @@ fn activate(app: &gtk::Application) {
             move || desktop.consume_drop_hints()
         ),
     );
-    desktop.consume_drop_hints();
     desktop.update_wallpaper();
     desktop.update_icons();
+    desktop.consume_drop_hints();
 
     let weak_poll = Rc::downgrade(&desktop);
     glib::timeout_add_seconds_local(2, move || {
@@ -3797,16 +3935,23 @@ fn activate(app: &gtk::Application) {
         glib::ControlFlow::Continue
     });
 
-    // Keep the Desktop controller alive until application shutdown.
-    let keep = desktop.clone();
+    let _ = slot.set(desktop.clone());
+    let weak_shutdown = Rc::downgrade(&desktop);
     app.connect_shutdown(move |_| {
-        let _ = &keep;
+        if let Some(d) = weak_shutdown.upgrade() {
+            if let Some(mut mp) = d.media_player.borrow_mut().take() {
+                mp.stop_worker();
+            }
+            d.outputs.borrow_mut().clear();
+        }
     });
 }
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some("org.plume.Desktop"), gio::ApplicationFlags::empty());
-    app.connect_activate(activate);
+    let slot = Rc::new(std::cell::OnceCell::new());
+    let slot_act = slot.clone();
+    app.connect_activate(move |app| activate(app, &slot_act));
     app.run()
 }
 

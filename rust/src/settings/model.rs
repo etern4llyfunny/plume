@@ -303,27 +303,16 @@ pub fn is_valid_hex_color(hex: &str) -> bool {
 /// Match `plume_wayfire.keyboard()`: the last assignment in each file wins,
 /// and the user's file overrides `/etc/environment`.
 pub fn parse_env_for_kbd(content: &str, out_layout: &mut Option<String>, out_opts: &mut Option<String>) {
-    for line in content.lines().rev() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let mut value = v.trim();
-        let bytes = value.as_bytes();
-        if bytes.len() >= 2
-            && (bytes[0] == b'"' || bytes[0] == b'\'')
-            && bytes[bytes.len() - 1] == bytes[0]
-        {
-            value = &value[1..value.len() - 1];
-        }
-        if value.is_empty() {
-            continue;
-        }
-        if out_layout.is_none() && key == "XKB_DEFAULT_LAYOUT" {
-            *out_layout = Some(value.to_owned());
-        } else if out_opts.is_none() && key == "XKB_DEFAULT_OPTIONS" {
-            *out_opts = Some(value.to_owned());
-        }
+    let parsed = plume::runtime::parse_env_text(content);
+    if out_layout.is_none()
+        && let Some(v) = parsed.get("XKB_DEFAULT_LAYOUT").filter(|s| !s.is_empty())
+    {
+        *out_layout = Some(v.clone());
+    }
+    if out_opts.is_none()
+        && let Some(v) = parsed.get("XKB_DEFAULT_OPTIONS").filter(|s| !s.is_empty())
+    {
+        *out_opts = Some(v.clone());
     }
 }
 
@@ -343,7 +332,11 @@ pub fn parse_keyboard_selection(
         layouts.push("us".to_owned());
     }
     let toggle_idx = raw_opts
-        .and_then(|opts| TOGGLE_IDS.iter().position(|id| *id == opts))
+        .and_then(|opts| {
+            opts.split(',')
+                .map(str::trim)
+                .find_map(|tok| TOGGLE_IDS.iter().position(|id| *id == tok))
+        })
         .unwrap_or(0);
     (layouts, toggle_idx)
 }
@@ -407,7 +400,13 @@ pub fn read_battery_status() -> String {
         let Ok(kind) = fs::read_to_string(base.join("type")) else {
             continue;
         };
-        if !kind.starts_with("Battery") {
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        if fs::read_to_string(base.join("scope"))
+            .ok()
+            .is_some_and(|s| s.trim() == "Device")
+        {
             continue;
         }
         let capacity = fs::read_to_string(base.join("capacity"))

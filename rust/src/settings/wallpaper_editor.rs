@@ -150,20 +150,39 @@ fn rebuild_playlist_ui(state: &Rc<EditorState>, parent_win: &gtk::Window) {
 
         let use_btn = plume::icon_button(c"media-playback-start-symbolic", c"Поставить сейчас");
         let item_c = item.clone();
-        let st_u = state.clone();
+        let st_u = Rc::downgrade(state);
         use_btn.connect_clicked(move |_| {
-            if plume::set_wallpaper(&item_c).is_ok() {
-                st_u.status_lbl.set_text("Выбран файл из плейлиста");
-            }
+            let Some(st_u) = st_u.upgrade() else { return };
+            let st_done = Rc::downgrade(&st_u);
+            let path_bg = item_c.clone();
+            glib::spawn_future_local(async move {
+                let res = gio::spawn_blocking(move || {
+                    plume::set_wallpaper(&path_bg).map_err(|e| e.message().to_string())
+                })
+                .await;
+                let Some(st_u) = st_done.upgrade() else { return };
+                match res {
+                    Ok(Ok(())) => st_u.status_lbl.set_text("Выбран файл из плейлиста"),
+                    Ok(Err(err)) => st_u.status_lbl.set_text(&format!("Не удалось поставить: {err}")),
+                    Err(_) => st_u.status_lbl.set_text("Не удалось поставить обои"),
+                }
+            });
         });
         row.append(&use_btn);
 
         if idx > 0 {
             let up = plume::icon_button(c"go-up-symbolic", c"Выше");
-            let st_up = state.clone();
-            let pw = parent_win.clone();
+            let st_up = Rc::downgrade(state);
+            let pw = parent_win.downgrade();
             up.connect_clicked(move |_| {
-                st_up.cfg.borrow_mut().playlist.swap(idx, idx - 1);
+                let (Some(st_up), Some(pw)) = (st_up.upgrade(), pw.upgrade()) else { return };
+                {
+                    let mut cfg = st_up.cfg.borrow_mut();
+                    if idx >= cfg.playlist.len() {
+                        return;
+                    }
+                    cfg.playlist.swap(idx, idx - 1);
+                }
                 st_up.schedule_save(true);
                 rebuild_playlist_ui(&st_up, &pw);
             });
@@ -171,20 +190,34 @@ fn rebuild_playlist_ui(state: &Rc<EditorState>, parent_win: &gtk::Window) {
         }
         if idx + 1 < len {
             let down = plume::icon_button(c"go-down-symbolic", c"Ниже");
-            let st_dn = state.clone();
-            let pw = parent_win.clone();
+            let st_dn = Rc::downgrade(state);
+            let pw = parent_win.downgrade();
             down.connect_clicked(move |_| {
-                st_dn.cfg.borrow_mut().playlist.swap(idx, idx + 1);
+                let (Some(st_dn), Some(pw)) = (st_dn.upgrade(), pw.upgrade()) else { return };
+                {
+                    let mut cfg = st_dn.cfg.borrow_mut();
+                    if idx + 1 >= cfg.playlist.len() {
+                        return;
+                    }
+                    cfg.playlist.swap(idx, idx + 1);
+                }
                 st_dn.schedule_save(true);
                 rebuild_playlist_ui(&st_dn, &pw);
             });
             row.append(&down);
         }
         let del = plume::icon_button(c"user-trash-symbolic", c"Убрать");
-        let st_del = state.clone();
-        let pw = parent_win.clone();
+        let st_del = Rc::downgrade(state);
+        let pw = parent_win.downgrade();
         del.connect_clicked(move |_| {
-            st_del.cfg.borrow_mut().playlist.remove(idx);
+            let (Some(st_del), Some(pw)) = (st_del.upgrade(), pw.upgrade()) else { return };
+            {
+                let mut cfg = st_del.cfg.borrow_mut();
+                if idx >= cfg.playlist.len() {
+                    return;
+                }
+                cfg.playlist.remove(idx);
+            }
             st_del.schedule_save(true);
             rebuild_playlist_ui(&st_del, &pw);
         });
@@ -322,8 +355,10 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
     let dd_fps = gtk::DropDown::from_strings(FPS_LABELS);
     let dd_res = gtk::DropDown::from_strings(MAX_RES_LABELS);
     let dd_hw = gtk::DropDown::from_strings(HWACCEL_LABELS);
-    let sp_start = gtk::SpinButton::with_range(0.0, 86_400.0, 1.0);
-    let sp_end = gtk::SpinButton::with_range(0.0, 86_400.0, 1.0);
+    let sp_start = gtk::SpinButton::with_range(0.0, 86_400.0, 0.5);
+    sp_start.set_digits(1);
+    let sp_end = gtk::SpinButton::with_range(0.0, 86_400.0, 0.5);
+    sp_end.set_digits(1);
     setting_row(&pb_card, "Анимация включена", &sw_enabled);
     setting_row(&pb_card, "Пауза", &sw_paused);
     setting_row(&pb_card, "Скорость", &sc_speed);
@@ -522,24 +557,40 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
         add_btn.connect_clicked(move |_| {
             let dlg = gtk::FileDialog::builder().title("Добавить обои в плейлист").build();
             dlg.set_filters(Some(&build_wallpaper_filter()));
-            let st_cb = st_a.clone();
-            let pw_cb = pw.clone();
+            let st_cb = Rc::downgrade(&st_a);
+            let pw_cb = pw.downgrade();
             dlg.open_multiple(Some(&pw), gio::Cancellable::NONE, move |res| {
+                let (Some(st_cb), Some(pw_cb)) = (st_cb.upgrade(), pw_cb.upgrade()) else {
+                    return;
+                };
                 if let Ok(list) = res {
+                    let mut rejected = 0usize;
                     let mut cfg = st_cb.cfg.borrow_mut();
                     for i in 0..list.n_items() {
                         if let Some(file) = list.item(i).and_downcast::<gio::File>()
                             && let Some(path) = file.path()
                         {
-                            let s = path.to_string_lossy().into_owned();
-                            if !cfg.playlist.contains(&s) {
-                                cfg.playlist.push(s);
+                            let Some(s) = path.to_str() else {
+                                rejected += 1;
+                                continue;
+                            };
+                            if s.contains(['\n', '\r', '\0']) {
+                                rejected += 1;
+                                continue;
+                            }
+                            if !cfg.playlist.iter().any(|existing| existing == s) {
+                                cfg.playlist.push(s.to_owned());
                             }
                         }
                     }
                     drop(cfg);
                     st_cb.schedule_save(true);
                     rebuild_playlist_ui(&st_cb, &pw_cb);
+                    if rejected > 0 {
+                        st_cb
+                            .status_lbl
+                            .set_text("Некоторые файлы пропущены из-за недопустимых символов в имени");
+                    }
                 }
             });
         });
@@ -581,8 +632,8 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
 
     // --- Sync controls from state ---
     let sync_fn: Rc<dyn Fn()> = {
-        let st = state.clone();
-        let pw = win_ref.clone();
+        let st = Rc::downgrade(&state);
+        let pw = win_ref.downgrade();
         let sw_enabled = sw_enabled.clone();
         let sw_paused = sw_paused.clone();
         let sc_speed = sc_speed.clone();
@@ -623,6 +674,9 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
         let sp_pl_int = sp_pl_int.clone();
         let sw_pl_shuf = sw_pl_shuf.clone();
         Rc::new(move || {
+            let (Some(st), Some(pw)) = (st.upgrade(), pw.upgrade()) else {
+                return;
+            };
             st.syncing.set(true);
             let c = st.cfg.borrow();
             sw_enabled.set_active(c.enabled);
@@ -793,9 +847,23 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
     }
     {
         let st = state.clone();
+        let sp_end_w = sp_end.downgrade();
         sp_start.connect_value_changed(move |s| {
             if st.syncing.get() { return; }
-            st.cfg.borrow_mut().start_offset_secs = s.value();
+            let start = s.value().clamp(0.0, 86_400.0);
+            let mut end = st.cfg.borrow().end_offset_secs;
+            if end > 0.0 && end <= start {
+                end = 0.0;
+                if let Some(se) = sp_end_w.upgrade() {
+                    st.syncing.set(true);
+                    se.set_value(0.0);
+                    st.syncing.set(false);
+                }
+            }
+            let mut cfg = st.cfg.borrow_mut();
+            cfg.start_offset_secs = start;
+            cfg.end_offset_secs = end;
+            drop(cfg);
             st.schedule_save(false);
         });
     }
@@ -803,7 +871,15 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
         let st = state.clone();
         sp_end.connect_value_changed(move |s| {
             if st.syncing.get() { return; }
-            st.cfg.borrow_mut().end_offset_secs = s.value();
+            let start = st.cfg.borrow().start_offset_secs;
+            let raw = s.value().clamp(0.0, 86_400.0);
+            let end = if raw > 0.0 && raw <= start { 0.0 } else { raw };
+            if (end - raw).abs() > f64::EPSILON {
+                st.syncing.set(true);
+                s.set_value(end);
+                st.syncing.set(false);
+            }
+            st.cfg.borrow_mut().end_offset_secs = end;
             st.schedule_save(false);
         });
     }
@@ -832,8 +908,12 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
         }
     });
     close_btn.connect_clicked({
-        let d = dialog.clone();
-        move |_| d.close()
+        let d = dialog.downgrade();
+        move |_| {
+            if let Some(dlg) = d.upgrade() {
+                dlg.close();
+            }
+        }
     });
     dialog.connect_close_request({
         let st = state.clone();
@@ -846,8 +926,11 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
     });
     dialog.connect_destroy(move |_| {
         state.refresh_ui.borrow_mut().take();
-        if let Some(id) = state.save_timer.borrow_mut().take() {
-            id.remove();
+        if state.save_timer.borrow().is_some() {
+            state.save_now();
+        }
+        while let Some(child) = state.playlist_box.first_child() {
+            state.playlist_box.remove(&child);
         }
     });
 

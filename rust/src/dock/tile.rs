@@ -25,10 +25,16 @@ pub fn desktop_entry(id: &str) -> Option<gio::AppInfo> {
 }
 
 fn icon(theme: &gtk::IconTheme, id: &str) -> gtk::Image {
-    if let Some(icon) = desktop_entry(id).and_then(|info| info.icon())
-        && (icon.is::<gio::FileIcon>() || theme.has_gicon(&icon))
-    {
-        return gtk::Image::from_gicon(&icon);
+    if let Some(icon) = desktop_entry(id).and_then(|info| info.icon()) {
+        let valid = if let Some(file_icon) = icon.downcast_ref::<gio::FileIcon>() {
+            let file = file_icon.file();
+            !file.is_native() || file.query_exists(gio::Cancellable::NONE)
+        } else {
+            theme.has_gicon(&icon)
+        };
+        if valid {
+            return gtk::Image::from_gicon(&icon);
+        }
     }
     let mapped = match id {
         "org.plume.Calendar" => "x-office-calendar",

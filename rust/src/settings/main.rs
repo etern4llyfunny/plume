@@ -376,6 +376,7 @@ pub struct SettingsApp {
     pub input_timeout: Cell<Option<glib::SourceId>>,
     pub input_status: RefCell<Option<gtk::Label>>,
     pub input_typography: Cell<bool>,
+    pub capturing_shortcut: Cell<bool>,
 }
 
 impl SettingsApp {
@@ -521,6 +522,7 @@ impl SettingsApp {
             input_timeout: Cell::new(None),
             input_status: RefCell::new(None),
             input_typography: Cell::new(false),
+            capturing_shortcut: Cell::new(false),
         })
     }
 
@@ -920,6 +922,9 @@ impl SettingsApp {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, mods| {
+                if state.capturing_shortcut.get() {
+                    return glib::Propagation::Proceed;
+                }
                 let lower = key.to_lower();
                 if mods.contains(gdk::ModifierType::CONTROL_MASK)
                     && (lower == gdk::Key::f || lower == gdk::Key::Cyrillic_a)
@@ -952,7 +957,13 @@ impl SettingsApp {
 }
 
 fn schedule_reveal_selected(nav: &gtk::ListBox) {
-    nav.add_tick_callback(|nav, _| {
+    let tries = std::cell::Cell::new(0u8);
+    nav.add_tick_callback(move |nav, _| {
+        let attempt = tries.get().saturating_add(1);
+        tries.set(attempt);
+        if attempt > 10 {
+            return glib::ControlFlow::Break;
+        }
         let Some(row) = nav.selected_row() else {
             return glib::ControlFlow::Break;
         };

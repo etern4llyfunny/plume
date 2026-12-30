@@ -81,9 +81,11 @@ struct Widgets {
 
 struct OsdState {
     widgets: RefCell<Option<Widgets>>,
-    sound: RefCell<Option<Sound>>,
+    sound: RefCell<Option<Rc<Sound>>>,
     phase: Cell<Phase>,
     command: Cell<Option<Command>>,
+    command_gen: Cell<u64>,
+    audio_waiting: Cell<bool>,
     pending: RefCell<VecDeque<Command>>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     watchdog: RefCell<Option<glib::SourceId>>,
@@ -98,6 +100,8 @@ impl Default for OsdState {
             sound: RefCell::default(),
             phase: Cell::new(Phase::Idle),
             command: Cell::new(None),
+            command_gen: Cell::new(0),
+            audio_waiting: Cell::new(false),
             pending: RefCell::default(),
             hide_timer: RefCell::default(),
             watchdog: RefCell::default(),
@@ -177,6 +181,7 @@ impl OsdState {
             id.remove();
         }
         self.phase.set(Phase::Idle);
+        self.audio_waiting.set(false);
         let Some(widgets) = self.widgets.borrow().as_ref().map(|w| {
             (
                 w.window.clone(),
@@ -201,6 +206,12 @@ impl OsdState {
         }
         window.set_visible(true);
 
+        if let Some(id) = self.hide_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.next.borrow_mut().take() {
+            id.remove();
+        }
         if self.pending.borrow().is_empty() {
             let weak = Rc::downgrade(self);
             let id = glib::timeout_add_local_once(Duration::from_millis(1450), move || {
@@ -226,7 +237,7 @@ impl OsdState {
 
     fn audio_updated(self: &Rc<Self>, status: SoundStatus) {
         let phase = self.phase.get();
-        if !matches!(phase, Phase::Reading | Phase::Setting) {
+        if !matches!(phase, Phase::Reading | Phase::Setting) || !self.audio_waiting.get() {
             return;
         }
         let Some(command) = self.command.get() else {
@@ -240,7 +251,9 @@ impl OsdState {
             .and_then(|snd| snd.default_device(mic));
         let Some(device) = device.filter(|_| status == SoundStatus::Ready) else {
             let icon = sound::icon(mic, true, 0);
-            let title = if mic {
+            let title = if phase == Phase::Setting && status == SoundStatus::Failed {
+                "Не удалось изменить звук"
+            } else if mic {
                 "Микрофон недоступен"
             } else {
                 "Звук недоступен"
@@ -250,6 +263,7 @@ impl OsdState {
         };
         if phase == Phase::Reading && !matches!(command, Command::Volume | Command::Mic) {
             self.phase.set(Phase::Setting);
+            self.audio_waiting.set(true);
             let ok = if let Some(snd) = self.sound.borrow().as_ref() {
                 if matches!(command, Command::Mute | Command::MicMute) {
                     snd.set_default_mute(mic, !device.muted)
@@ -287,8 +301,14 @@ impl OsdState {
         let Some(command) = self.pending.borrow_mut().pop_front() else {
             return;
         };
+        if let Some(id) = self.watchdog.borrow_mut().take() {
+            id.remove();
+        }
+        let my_gen = self.command_gen.get().wrapping_add(1);
+        self.command_gen.set(my_gen);
         self.command.set(Some(command));
         if matches!(command, Command::CapsOn | Command::CapsOff) {
+            self.audio_waiting.set(false);
             let label = if command == Command::CapsOn {
                 "Включён"
             } else {
@@ -296,13 +316,18 @@ impl OsdState {
             };
             self.show("input-keyboard-symbolic", "Caps Lock", -1, Some(label));
         } else if command.is_brightness() {
+            self.audio_waiting.set(false);
             let Some(window) = self.widgets.borrow().as_ref().map(|w| w.window.clone()) else {
+                self.phase.set(Phase::Idle);
+                self.pending.borrow_mut().clear();
                 return;
             };
             self.phase.set(Phase::Backlight);
             let weak_wd = Rc::downgrade(self);
             let watchdog = glib::timeout_add_seconds_local_once(6, move || {
-                if let Some(state) = weak_wd.upgrade() {
+                if let Some(state) = weak_wd.upgrade()
+                    && state.command_gen.get() == my_gen
+                {
                     state.watchdog.borrow_mut().take();
                     state.show(
                         "display-brightness-symbolic",
@@ -313,19 +338,19 @@ impl OsdState {
                 }
             });
             self.watchdog.replace(Some(watchdog));
-            let delta = if command == Command::Lighter {
-                "+5%"
-            } else {
-                "5%-"
-            };
             let argv: &[&str] = if command == Command::Brightness {
                 &["brightnessctl", "-c", "backlight", "-m"]
+            } else if command == Command::Lighter {
+                &["brightnessctl", "-c", "backlight", "-m", "set", "+5%"]
             } else {
-                &["brightnessctl", "-c", "backlight", "-m", "set", delta]
+                &["brightnessctl", "-c", "backlight", "-m", "-n", "1", "set", "5%-"]
             };
             let weak = Rc::downgrade(self);
             plume::query(&window, argv, move |output| {
                 let Some(state) = weak.upgrade() else { return };
+                if state.command_gen.get() != my_gen {
+                    return;
+                }
                 if let Some(id) = state.watchdog.borrow_mut().take() {
                     id.remove();
                 }
@@ -347,7 +372,9 @@ impl OsdState {
             self.phase.set(Phase::Reading);
             let weak = Rc::downgrade(self);
             let watchdog = glib::timeout_add_seconds_local_once(5, move || {
-                if let Some(state) = weak.upgrade() {
+                if let Some(state) = weak.upgrade()
+                    && state.command_gen.get() == my_gen
+                {
                     state.watchdog.borrow_mut().take();
                     state.show(
                         "audio-volume-muted-symbolic",
@@ -358,15 +385,23 @@ impl OsdState {
                 }
             });
             self.watchdog.replace(Some(watchdog));
-            let mut slot = self.sound.borrow_mut();
-            let snd = slot.get_or_insert_with(|| {
-                let weak = Rc::downgrade(self);
-                Sound::new(move |status| {
-                    if let Some(state) = weak.upgrade() {
-                        state.audio_updated(status);
+            self.audio_waiting.set(true);
+            let snd = {
+                let existing = self.sound.borrow().clone();
+                match existing {
+                    Some(snd) => snd,
+                    None => {
+                        let weak = Rc::downgrade(self);
+                        let created = Rc::new(Sound::new(move |status| {
+                            if let Some(state) = weak.upgrade() {
+                                state.audio_updated(status);
+                            }
+                        }));
+                        self.sound.replace(Some(created.clone()));
+                        created
                     }
-                })
-            });
+                }
+            };
             snd.connect();
         }
     }

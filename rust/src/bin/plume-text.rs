@@ -175,14 +175,24 @@ impl TextApp {
     }
 
     fn open_file(self: &Rc<Self>, file: &gio::File) {
+        let ensure_not_empty = |app: &Rc<Self>| {
+            if app.tabs.borrow().is_empty() && IN_FLIGHT_OPENS.with(|s| s.borrow().is_empty()) {
+                app.add_tab(None, "");
+            }
+        };
         let Some(raw_path) = file.path() else {
             self.show_error(
                 "Не удалось открыть документ",
                 "Выберите файл на подключённом диске.",
             );
+            ensure_not_empty(self);
             return;
         };
         let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        thread_local! {
+            static IN_FLIGHT_OPENS: RefCell<std::collections::HashSet<PathBuf>> =
+                RefCell::new(std::collections::HashSet::new());
+        }
         let existing = {
             let tabs = self.tabs.borrow();
             tabs.iter()
@@ -201,43 +211,89 @@ impl TextApp {
             view.grab_focus();
             return;
         }
+        if !IN_FLIGHT_OPENS.with(|s| s.borrow_mut().insert(path.clone())) {
+            return;
+        }
         let info = match file.query_info(
-            "standard::type,standard::size",
+            "standard::type,standard::size,etag::value",
             gio::FileQueryInfoFlags::NONE,
             gio::Cancellable::NONE,
         ) {
             Ok(info) => info,
             Err(error) => {
+                IN_FLIGHT_OPENS.with(|s| s.borrow_mut().remove(&path));
                 self.show_error("Не удалось открыть документ", error.message());
+                ensure_not_empty(self);
                 return;
             }
         };
         const MAX_DOC_BYTES: i64 = 64 * 1024 * 1024;
         if info.file_type() != gio::FileType::Regular {
+            IN_FLIGHT_OPENS.with(|s| s.borrow_mut().remove(&path));
             self.show_error(
                 "Не удалось открыть документ",
                 "Выберите обычный текстовый файл.",
             );
+            ensure_not_empty(self);
             return;
         }
         if info.size() > MAX_DOC_BYTES {
+            IN_FLIGHT_OPENS.with(|s| s.borrow_mut().remove(&path));
             self.show_error(
                 "Файл слишком большой",
                 "Редактор поддерживает текстовые файлы размером до 64 МиБ.",
             );
+            ensure_not_empty(self);
             return;
         }
+        let etag = info.etag();
+        let path_bg = path.clone();
         let weak = Rc::downgrade(self);
-        file.load_contents_async(gio::Cancellable::NONE, move |res| {
+        glib::spawn_future_local(async move {
+            let read_res = gio::spawn_blocking(move || -> Result<Vec<u8>, std::io::Error> {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&path_bg)?;
+                let mut out = Vec::new();
+                let mut chunk = [0u8; 65536];
+                loop {
+                    match f.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if (out.len() + n) as i64 > MAX_DOC_BYTES {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::FileTooLarge,
+                                    "Размер файла превышает 64 МиБ.",
+                                ));
+                            }
+                            out.extend_from_slice(&chunk[..n]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(out)
+            })
+            .await;
+            IN_FLIGHT_OPENS.with(|s| s.borrow_mut().remove(&path));
             let Some(app) = weak.upgrade() else { return };
-            let (bytes, etag) = match res {
-                Ok(data) => data,
-                Err(error) => {
-                    app.show_error("Не удалось открыть документ", error.message());
+            let bytes = match read_res {
+                Ok(Ok(data)) => data,
+                Ok(Err(error)) => {
+                    app.show_error("Не удалось открыть документ", &error.to_string());
+                    if app.tabs.borrow().is_empty() && IN_FLIGHT_OPENS.with(|s| s.borrow().is_empty()) {
+                        app.add_tab(None, "");
+                    }
+                    return;
+                }
+                Err(_) => {
+                    app.show_error("Не удалось открыть документ", "Ошибка чтения файла.");
+                    if app.tabs.borrow().is_empty() && IN_FLIGHT_OPENS.with(|s| s.borrow().is_empty()) {
+                        app.add_tab(None, "");
+                    }
                     return;
                 }
             };
-            let text = if bytes.len() <= MAX_DOC_BYTES as usize && !bytes.contains(&0) {
+            let text = if !bytes.contains(&0) {
                 std::str::from_utf8(&bytes).ok()
             } else {
                 None
@@ -247,21 +303,37 @@ impl TextApp {
                     "Не удалось открыть документ",
                     "Нужен текстовый файл в кодировке UTF-8 без нулевых байтов.",
                 );
+                if app.tabs.borrow().is_empty() && IN_FLIGHT_OPENS.with(|s| s.borrow().is_empty()) {
+                    app.add_tab(None, "");
+                }
                 return;
             };
+            // Re-check tabs in case the same file finished opening concurrently.
+            let dup = {
+                let tabs = app.tabs.borrow();
+                tabs.iter()
+                    .position(|tab| tab.path.borrow().as_deref() == Some(path.as_path()))
+                    .map(|idx| (idx as u32, tabs[idx].view.clone()))
+            };
+            if let Some((idx, view)) = dup {
+                app.notebook.set_current_page(Some(idx));
+                view.grab_focus();
+                return;
+            }
             let tab = app.add_tab(Some(path), text);
             tab.etag.replace(etag);
         });
     }
 
     fn save_tab(&self, tab: &Rc<TextTab>, file: &gio::File) -> bool {
-        let Some(path) = file.path() else {
+        let Some(raw_path) = file.path() else {
             self.show_error(
                 "Не удалось сохранить документ",
                 "Выберите папку на подключённом диске.",
             );
             return false;
         };
+        let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
         let (start, end) = tab.buf.bounds();
         let text = tab.buf.text(&start, &end, true);
         let expected_owned = (tab.path.borrow().as_deref() == Some(path.as_path()))
@@ -665,6 +737,9 @@ fn ensure_window(gtk_app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<TextApp
         #[weak]
         app,
         move |_| {
+            if app.pending.borrow().is_some() || app.opening.get() {
+                return;
+            }
             app.add_tab(None, "");
         }
     ));
@@ -701,7 +776,12 @@ fn ensure_window(gtk_app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<TextApp
     b_rep.connect_clicked(glib::clone!(
         #[weak]
         app,
-        move |_| app.replace_one()
+        move |_| {
+            if app.pending.borrow().is_some() || app.opening.get() {
+                return;
+            }
+            app.replace_one();
+        }
     ));
     app.find_entry.connect_activate(glib::clone!(
         #[weak]
@@ -711,7 +791,12 @@ fn ensure_window(gtk_app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<TextApp
     app.replace_entry.connect_activate(glib::clone!(
         #[weak]
         app,
-        move |_| app.replace_one()
+        move |_| {
+            if app.pending.borrow().is_some() || app.opening.get() {
+                return;
+            }
+            app.replace_one();
+        }
     ));
     app.notebook.connect_switch_page(glib::clone!(
         #[weak]
@@ -785,7 +870,7 @@ fn main() -> glib::ExitCode {
             for file in files {
                 app.open_file(file);
             }
-            if app.tabs.borrow().is_empty() {
+            if files.is_empty() && app.tabs.borrow().is_empty() {
                 app.add_tab(None, "");
             }
             app.window.present();

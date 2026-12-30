@@ -21,6 +21,7 @@ fn read_kernel_release() -> String {
 
 fn running_process_names() -> HashSet<String> {
     let mut names = HashSet::new();
+    let my_uid = rustix::process::getuid().as_raw();
     let Ok(entries) = fs::read_dir("/proc") else {
         return names;
     };
@@ -32,7 +33,17 @@ fn running_process_names() -> HashSet<String> {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+        let path = entry.path();
+        if std::os::unix::fs::MetadataExt::uid(
+            &match fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
+        ) != my_uid
+        {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(path.join("comm")) {
             let trimmed = comm.trim();
             if !trimmed.is_empty() {
                 names.insert(trimmed.to_owned());
@@ -286,7 +297,19 @@ pub fn stop_system_check(app: &SettingsApp) {
     }
     if let Some(process) = app.system_process.borrow().clone() {
         plume::kill_group(&process);
+        let pid_opt = process
+            .identifier()
+            .and_then(|id| id.as_str().parse::<i32>().ok())
+            .filter(|&p| p > 1);
         glib::timeout_add_seconds_local_once(2, move || {
+            if process.has_exited() {
+                return;
+            }
+            if let Some(raw_pid) = pid_opt
+                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
             process.force_exit();
         });
     }
@@ -487,6 +510,8 @@ fn on_system_check_updates(app: &Rc<SettingsApp>, button: &gtk::Button) {
         let Some(lbl) = app.system_updates_label.borrow().clone() else {
             return;
         };
+        let stderr_t = stderr.trim();
+        let stdout_t = stdout.trim();
         if app.system_updates_cancelled.get() {
             lbl.set_text("Проверка отменена");
         } else if app.system_updates_timed_out.get() {
@@ -496,17 +521,17 @@ fn on_system_check_updates(app: &Rc<SettingsApp>, button: &gtk::Button) {
         } else if exit_status == 2 {
             lbl.set_text("Обновлений нет");
         } else if !received || exit_status != 0 {
-            lbl.set_text(if !stderr.is_empty() {
-                stderr.as_str()
+            lbl.set_text(if !stderr_t.is_empty() {
+                stderr_t
             } else {
                 "Не удалось проверить обновления"
             });
-        } else if stdout.is_empty() {
+        } else if stdout_t.is_empty() {
             lbl.set_text("Обновлений нет");
         } else {
             let mut count = 0usize;
             if let Some(list) = app.system_updates_list.borrow().as_ref() {
-                for raw in stdout.lines() {
+                for raw in stdout_t.lines() {
                     let text = raw.trim();
                     if text.is_empty() {
                         continue;
@@ -515,7 +540,11 @@ fn on_system_check_updates(app: &Rc<SettingsApp>, button: &gtk::Button) {
                     count += 1;
                 }
             }
-            lbl.set_text(&format!("Доступно обновлений: {count}"));
+            lbl.set_text(&if count == 0 {
+                "Обновлений нет".to_owned()
+            } else {
+                format!("Доступно обновлений: {count}")
+            });
             show_update_results(&app, count > 0);
             if let Some(c) = app.system_cancel_button.borrow().as_ref() {
                 c.set_sensitive(count > 0);

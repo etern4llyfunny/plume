@@ -25,25 +25,26 @@ struct ProgressState {
     item: usize,
 }
 
-fn name_available(file: &gio::File) -> bool {
+fn name_available(file: &gio::File) -> Result<bool, glib::Error> {
     match file.query_info(
         "standard::type",
         gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
         gio::Cancellable::NONE,
     ) {
-        Ok(_) => false,
-        Err(err) => err.matches(gio::IOErrorEnum::NotFound),
+        Ok(_) => Ok(false),
+        Err(err) if err.matches(gio::IOErrorEnum::NotFound) => Ok(true),
+        Err(err) => Err(err),
     }
 }
 
 fn unique_destination(directory: &gio::File, source: &gio::File) -> Option<gio::File> {
     let basename = source.basename()?;
     let name = basename.to_string_lossy();
-    if name.is_empty() || name.contains('/') {
+    if name.is_empty() || name.contains(['/', '\0']) {
         return None;
     }
     let candidate = directory.child(&basename);
-    if name_available(&candidate) {
+    if name_available(&candidate).ok()? {
         return Some(candidate);
     }
     let (stem, suffix) = match name.rfind('.') {
@@ -57,7 +58,7 @@ fn unique_destination(directory: &gio::File, source: &gio::File) -> Option<gio::
             format!("{stem} (копия {i}){suffix}")
         };
         let candidate = directory.child(next);
-        if name_available(&candidate) {
+        if name_available(&candidate).ok()? {
             return Some(candidate);
         }
     }
@@ -65,8 +66,9 @@ fn unique_destination(directory: &gio::File, source: &gio::File) -> Option<gio::
 }
 
 fn delete_recursive(file: &gio::File) -> Result<(), String> {
-    if file.query_file_type(gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS, gio::Cancellable::NONE)
-        == gio::FileType::Directory
+    if !file.has_uri_scheme("trash")
+        && file.query_file_type(gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS, gio::Cancellable::NONE)
+            == gio::FileType::Directory
     {
         let enumerator = file
             .enumerate_children(
@@ -261,10 +263,20 @@ fn run_job_worker(
             let enumerator = trash.enumerate_children(
                 "standard::name",
                 gio::FileQueryInfoFlags::NONE,
-                gio::Cancellable::NONE,
+                Some(cancel),
             )?;
-            while let Some(info) = enumerator.next_file(gio::Cancellable::NONE)? {
-                delete_recursive(&trash.child(info.name())).map_err(io_err)?;
+            let mut names = Vec::new();
+            while let Some(info) = enumerator.next_file(Some(cancel))? {
+                names.push(info.name());
+            }
+            for item_name in names {
+                if cancel.is_cancelled() {
+                    return Err(glib::Error::new(
+                        gio::IOErrorEnum::Cancelled,
+                        "Операция отменена.",
+                    ));
+                }
+                delete_recursive(&trash.child(item_name)).map_err(io_err)?;
             }
             return Ok(affected);
         }
@@ -303,26 +315,35 @@ fn run_job_worker(
                     ));
                 };
                 let orig_path = PathBuf::from(orig);
-                let resolved_orig = if orig_path.is_absolute() {
-                    orig_path
-                } else {
-                    glib::home_dir().join(orig_path)
-                };
-                if let Some(parent_dir) = resolved_orig.parent() {
-                    let _ = std::fs::create_dir_all(parent_dir);
+                if orig_path.as_os_str().is_empty()
+                    || orig_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || !orig_path.is_absolute()
+                {
+                    return Err(glib::Error::new(
+                        gio::IOErrorEnum::InvalidFilename,
+                        "Некорректное исходное расположение файла.",
+                    ));
                 }
-                let orig_file = gio::File::for_path(&resolved_orig);
+                if let Some(parent_dir) = orig_path.parent() {
+                    std::fs::create_dir_all(parent_dir).map_err(|e| io_err(e.to_string()))?;
+                }
+                let orig_file = gio::File::for_path(&orig_path);
                 if let Some(orig_parent) = orig_file.parent() {
                     record(&orig_parent);
                 }
-                let restore_target = if name_available(&orig_file) {
+                let restore_target = if name_available(&orig_file)? {
                     orig_file
                 } else if let Some(parent) = orig_file.parent()
                     && let Some(alt) = unique_destination(&parent, &orig_file)
                 {
                     alt
                 } else {
-                    orig_file
+                    return Err(glib::Error::new(
+                        gio::IOErrorEnum::Exists,
+                        "Не удалось подобрать свободное имя для восстановления.",
+                    ));
                 };
                 file.move_(
                     &restore_target,
@@ -338,7 +359,8 @@ fn run_job_worker(
                 if !file.equal(&target) {
                     file.move_(
                         &target,
-                        gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+                        gio::FileCopyFlags::NOFOLLOW_SYMLINKS
+                            | gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE,
                         gio::Cancellable::NONE,
                         None,
                     )?;
@@ -363,7 +385,22 @@ fn run_job_worker(
                         "Нельзя поместить папку внутрь неё самой.",
                     ));
                 }
-                if kind == JobKind::Move && file.parent().is_some_and(|p| p.equal(dest)) {
+                if kind == JobKind::Move
+                    && file.parent().is_some_and(|p| {
+                        if p.equal(dest) {
+                            return true;
+                        }
+                        if p.is_native()
+                            && dest.is_native()
+                            && let (Some(pp), Some(dp)) = (p.path(), dest.path())
+                            && let (Ok(pc), Ok(dc)) =
+                                (std::fs::canonicalize(pp), std::fs::canonicalize(dp))
+                        {
+                            return pc == dc;
+                        }
+                        false
+                    })
+                {
                     continue;
                 }
                 let target = unique_destination(dest, file).ok_or_else(|| {
@@ -694,16 +731,19 @@ pub fn paste_files(app: &Rc<FileApp>) {
     ];
     clipboard.read_async(&types, glib::Priority::DEFAULT, Some(&cancel), move |result| {
         let Some(app) = app_weak.upgrade() else { return };
-        let Ok((stream, mime)) = result else {
-            if app.pending_paste.borrow().as_ref() == Some(&cancel_check) {
-                app.pending_paste.borrow_mut().take();
-                if let Err(err) = result {
-                    app.show_message(err.message());
-                } else {
-                    app.show_message("Буфер обмена пуст.");
+        let (stream, mime) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                if app.pending_paste.borrow().as_ref() == Some(&cancel_check) {
+                    app.pending_paste.borrow_mut().take();
+                    if err.matches(gio::IOErrorEnum::NotFound) {
+                        app.show_message("В буфере обмена нет файлов.");
+                    } else {
+                        app.show_message(err.message());
+                    }
                 }
+                return;
             }
-            return;
         };
         let gnome_files = mime == "x-special/gnome-copied-files";
         let buf = vec![0u8; PASTE_LIMIT + 1];
@@ -929,13 +969,13 @@ fn count_dir_size_recursive(
             break;
         }
         if ci.file_type() == gio::FileType::Directory {
-            dirs += 1;
+            dirs = dirs.saturating_add(1);
             let (st, sf, sd) = count_dir_size_recursive(&dir.child(ci.name()), depth + 1, cancel);
             total = total.saturating_add(st);
-            files += sf;
-            dirs += sd;
+            files = files.saturating_add(sf);
+            dirs = dirs.saturating_add(sd);
         } else {
-            files += 1;
+            files = files.saturating_add(1);
             total = total.saturating_add(ci.size().max(0) as u64);
         }
     }
@@ -975,13 +1015,13 @@ pub fn show_properties(app: &Rc<FileApp>) {
             .filter_map(|f| {
                 f.query_info(
                     "standard::size",
-                    gio::FileQueryInfoFlags::NONE,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
                     gio::Cancellable::NONE,
                 )
                 .ok()
             })
             .map(|info| info.size().max(0) as u64)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         app.show_message(&format!(
             "Выбрано объектов: {}\nСуммарный размер файлов: {}",
             files.len(),
@@ -990,11 +1030,16 @@ pub fn show_properties(app: &Rc<FileApp>) {
         return;
     }
     let file = &files[0];
-    let info = match file.query_info(
-        "standard::display-name,standard::content-type,standard::size,standard::type,time::modified,unix::mode,standard::icon",
-        gio::FileQueryInfoFlags::NONE,
-        gio::Cancellable::NONE,
-    ) {
+    let attrs = "standard::display-name,standard::content-type,standard::size,standard::type,time::modified,unix::mode,standard::icon";
+    let info = match file
+        .query_info(attrs, gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+        .or_else(|_| {
+            file.query_info(
+                attrs,
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                gio::Cancellable::NONE,
+            )
+        }) {
         Ok(info) => info,
         Err(error) => {
             app.show_message(error.message());
@@ -1026,7 +1071,7 @@ pub fn show_properties(app: &Rc<FileApp>) {
     } else {
         0
     };
-    let perm_str = format!("{} ({:04o})", format_unix_mode(umode), umode & 0o777);
+    let perm_str = format!("{} ({:04o})", format_unix_mode(umode), umode & 0o7777);
 
     let win = plume::dialog_window(&parent, "Свойства", 460, -1);
     win.add_css_class("pf-dialog");
@@ -1103,22 +1148,47 @@ pub fn show_properties(app: &Rc<FileApp>) {
             if reverting.get() {
                 return;
             }
-            let Ok(meta) = std::fs::symlink_metadata(&local_path) else {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file_res = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::CLOEXEC.bits() as i32)
+                .open(&local_path);
+            let file = match file_res {
+                Ok(f) => f,
+                Err(err) => {
+                    reverting.set(true);
+                    cb.set_active(!cb.is_active());
+                    reverting.set(false);
+                    if let Some(a) = app_weak.upgrade() {
+                        if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                            a.show_message("Нельзя менять права символической ссылки.");
+                        } else {
+                            a.show_message("Файл больше недоступен.");
+                        }
+                    }
+                    return;
+                }
+            };
+            let Ok(meta) = file.metadata() else {
+                reverting.set(true);
+                cb.set_active(!cb.is_active());
+                reverting.set(false);
+                if let Some(a) = app_weak.upgrade() {
+                    a.show_message("Файл больше недоступен.");
+                }
                 return;
             };
-            if meta.file_type().is_symlink() {
-                return;
-            }
             let mut mode = meta.permissions().mode() & 0o7777;
             let want_exec = cb.is_active();
             if want_exec {
-                mode |= 0o111;
+                let mask = (mode & 0o444) >> 2;
+                mode |= if mask != 0 { mask } else { 0o100 };
             } else {
                 mode &= !0o111;
             }
-            match std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(mode)) {
+            match file.set_permissions(std::fs::Permissions::from_mode(mode)) {
                 Ok(()) => {
-                    pv.set_text(&format!("{} ({:04o})", format_unix_mode(mode), mode & 0o777));
+                    pv.set_text(&format!("{} ({:04o})", format_unix_mode(mode), mode & 0o7777));
                 }
                 Err(err) => {
                     reverting.set(true);
@@ -1210,8 +1280,13 @@ pub fn show_open_with(app: &Rc<FileApp>) {
             move |_| {
                 if set_default.is_active()
                     && let Some(ctype) = ctype.as_deref()
+                    && let Err(error) = info.set_as_default_for_type(ctype)
+                    && let Some(app) = app_weak.upgrade()
                 {
-                    let _ = info.set_as_default_for_type(ctype);
+                    app.show_message(&format!(
+                        "Не удалось назначить программу по умолчанию: {}",
+                        error.message()
+                    ));
                 }
                 if let Err(error) = info.launch(std::slice::from_ref(&file), gio::AppLaunchContext::NONE)
                     && let Some(app) = app_weak.upgrade()

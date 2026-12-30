@@ -173,7 +173,7 @@ pub fn items() -> Vec<StartupItem> {
 }
 
 fn user_file(filename: &str) -> Result<gio::File, glib::Error> {
-    if !filename.ends_with(".desktop") || filename.contains('/') {
+    if !filename.ends_with(".desktop") || filename.contains(['/', '\0', '\n', '\r']) {
         return Err(glib::Error::new(
             gio::IOErrorEnum::InvalidFilename,
             "Некорректное имя файла",
@@ -188,6 +188,7 @@ fn create_new(file: &gio::File, body: &str) -> Result<(), glib::Error> {
     let stream = file.create(gio::FileCreateFlags::PRIVATE, gio::Cancellable::NONE)?;
     if let Err(err) = stream
         .write_all(body.as_bytes(), gio::Cancellable::NONE)
+        .and_then(|(_, write_err)| write_err.map_or(Ok(()), Err))
         .and_then(|_| stream.close(gio::Cancellable::NONE))
     {
         let _ = file.delete(gio::Cancellable::NONE);

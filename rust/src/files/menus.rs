@@ -52,7 +52,33 @@ pub fn selection_menu(tab: &FileTab, selection: &gtk::Bitset, trash: bool) -> gi
         let archive = gio::Menu::new();
         archive.append(Some("Создать ZIP"), Some("app.archive"));
         archive.append(Some("Создать TAR.GZ"), Some("app.archive-tar"));
-        if !folder {
+        let has_non_dir = selection.size() > 0 && {
+            let mut found = false;
+            if let Some((it, first)) = gtk::BitsetIter::init_first(selection) {
+                if tab
+                    .sorted
+                    .item(first)
+                    .and_downcast::<gio::FileInfo>()
+                    .is_some_and(|i| i.file_type() != gio::FileType::Directory)
+                {
+                    found = true;
+                } else {
+                    for pos in it {
+                        if tab
+                            .sorted
+                            .item(pos)
+                            .and_downcast::<gio::FileInfo>()
+                            .is_some_and(|i| i.file_type() != gio::FileType::Directory)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if !folder && has_non_dir {
             archive.append(Some("Распаковать сюда"), Some("app.extract"));
         }
         menu.append_submenu(Some("Архив"), &archive);
@@ -128,7 +154,10 @@ pub fn create_menu(tab: &FileTab, header: bool) -> gio::Menu {
         }),
         Some("app.hidden"),
     );
-    bottom.append(Some("Добавить/убрать закладку"), Some("app.bookmark"));
+    let network = location.has_uri_scheme("network");
+    if !trash && !network {
+        bottom.append(Some("Добавить/убрать закладку"), Some("app.bookmark"));
+    }
     if location.is_native() {
         bottom.append(Some("Открыть терминал здесь"), Some("app.terminal"));
     }

@@ -90,7 +90,7 @@ fn notification_controls(window: &gtk::ApplicationWindow) -> gtk::Box {
 }
 
 fn activate(app: &gtk::Application) {
-    if let Some(previous) = app.active_window() {
+    if let Some(previous) = app.windows().first() {
         previous.close();
         return;
     }

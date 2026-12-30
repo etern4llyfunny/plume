@@ -9,7 +9,10 @@ use std::{
 
 fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"]
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".tiff", ".tif", ".avif", ".heic",
+        ".jxl", ".ico",
+    ]
         .iter()
         .any(|ext| lower.ends_with(ext))
 }
@@ -283,6 +286,7 @@ impl ImageApp {
                 }
                 Err(error) => {
                     app.render();
+                    app.status_bar.set_visible(true);
                     app.info_lbl.set_text("Не удалось открыть изображение");
                     app.info_lbl.set_tooltip_text(Some(error.message()));
                     show_alert(
@@ -309,6 +313,7 @@ impl ImageApp {
             (files[next].clone(), next)
         };
         self.load_path_at(target, false, Some(next));
+        self.cur_index.set(Some(next));
     }
 
     fn change_zoom(&self, factor: f64) {
@@ -320,9 +325,11 @@ impl ImageApp {
         if self.fit_mode.get() {
             let w = tex.width() as f64;
             let h = tex.height() as f64;
-            let fit = (self.pic.width() as f64 / w).min(self.pic.height() as f64 / h);
-            if fit > 0.0 {
-                self.zoom.set(fit);
+            if w > 0.0 && h > 0.0 {
+                let fit = (self.pic.width() as f64 / w).min(self.pic.height() as f64 / h);
+                if fit > 0.0 && fit.is_finite() {
+                    self.zoom.set(fit);
+                }
             }
         }
         self.fit_mode.set(false);
@@ -339,13 +346,13 @@ impl ImageApp {
         let Some(tex) = self.texture.borrow().clone() else {
             return;
         };
-        let expected_path = self.path.borrow().clone();
+        let expected_gen = self.generation.get();
         let weak = Rc::downgrade(self);
         rotate_texture_cw_async(&tex, move |rotated| {
             let (Some(app), Some(texture)) = (weak.upgrade(), rotated) else {
                 return;
             };
-            if *app.path.borrow() != expected_path {
+            if app.generation.get() != expected_gen {
                 return;
             }
             app.texture.replace(Some(texture));

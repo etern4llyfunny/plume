@@ -71,9 +71,13 @@ fn terminate_pid(raw_pid: i32, grace_ms: c_int) -> Result<(), String> {
     let pid = Pid::from_raw(raw_pid).ok_or_else(|| "Некорректный PID".to_owned())?;
     let fd = process::pidfd_open(pid, PidfdFlags::empty()).map_err(|e| e.to_string())?;
 
-    // Re-check comm after acquiring pidfd to close the race window with exec/exit.
-    let comm_after = fs::read_to_string(format!("{proc_dir}/comm")).unwrap_or_default();
-    if is_protected_comm(&comm_after) {
+    // Re-check uid and comm after acquiring pidfd to close the race window with exit/PID reuse/exec.
+    let meta_after = fs::metadata(&proc_dir).map_err(|e| e.to_string())?;
+    if meta_after.uid() != process::getuid().as_raw() {
+        return Err("Процесс принадлежит другому пользователю".to_owned());
+    }
+    let comm_after = fs::read_to_string(format!("{proc_dir}/comm")).map_err(|e| e.to_string())?;
+    if is_protected_comm(&comm_after) || comm_after.trim() != comm.trim() {
         return Err("Нельзя завершить системный процесс сессии".to_owned());
     }
 
@@ -113,6 +117,12 @@ fn main() -> ExitCode {
     let Ok(reply) = call("window-rules/get-focused-view", None) else {
         return ExitCode::from(1);
     };
+    if reply
+        .get("error")
+        .is_some_and(|e| !matches!(e, Value::Null | Value::Bool(false)))
+    {
+        return ExitCode::from(1);
+    }
     let Some(pid) = target_pid_from_view(&reply) else {
         return ExitCode::SUCCESS;
     };

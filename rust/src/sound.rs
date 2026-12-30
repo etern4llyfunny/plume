@@ -226,7 +226,7 @@ struct Route {
 }
 
 struct Inner {
-    loop_ptr: *mut PaGlibMainloop,
+    loop_ptr: Cell<*mut PaGlibMainloop>,
     context: Cell<*mut PaContext>,
     changed: Box<dyn Fn(SoundStatus)>,
     current: RefCell<Snapshot>,
@@ -240,6 +240,7 @@ struct Inner {
     reading: Cell<bool>,
     dirty: Cell<bool>,
     stale: Cell<bool>,
+    closed: Cell<bool>,
 }
 
 pub struct Sound {
@@ -317,7 +318,9 @@ impl Inner {
     fn disconnected(self: &Rc<Self>) {
         self.close_context();
         (self.changed)(SoundStatus::Offline);
-        self.schedule_reconnect();
+        if !self.closed.get() {
+            self.schedule_reconnect();
+        }
     }
 
     fn schedule_reconnect(self: &Rc<Self>) {
@@ -440,7 +443,7 @@ impl Inner {
         }
         self.close_context();
         let ctx = unsafe {
-            let api = pa_glib_mainloop_get_api(self.loop_ptr);
+            let api = pa_glib_mainloop_get_api(self.loop_ptr.get());
             pa_context_new(api, c"Plume".as_ptr())
         };
         self.context.set(ctx);
@@ -615,9 +618,10 @@ unsafe extern "C" fn saved_cb(_ctx: *mut PaContext, success: c_int, data: *mut c
             if !sound.online.get() {
                 return;
             }
-            sound.queue_update();
             if success == 0 {
                 (sound.changed)(SoundStatus::Failed);
+            } else {
+                sound.queue_update();
             }
         });
     }
@@ -717,7 +721,7 @@ impl Sound {
         assert!(!loop_ptr.is_null(), "pa_glib_mainloop_new failed");
         Self {
             inner: Rc::new(Inner {
-                loop_ptr,
+                loop_ptr: Cell::new(loop_ptr),
                 context: Cell::new(ptr::null_mut()),
                 changed: Box::new(on_change),
                 current: RefCell::new(Snapshot::default()),
@@ -731,8 +735,13 @@ impl Sound {
                 reading: Cell::new(false),
                 dirty: Cell::new(false),
                 stale: Cell::new(false),
+                closed: Cell::new(false),
             }),
         }
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.inner.online.get()
     }
 
     pub fn connect(&self) {
@@ -842,12 +851,12 @@ impl Sound {
         let prev = self.default_full(device.input);
         r.from = prev.map_or(PA_INVALID_INDEX, |d| d.index);
         r.to = device.index;
-        if self.inner.reading.get() {
-            self.inner.stale.set(true);
-        }
         let Ok(c_name) = CString::new(device.name.as_str()) else {
             return false;
         };
+        if self.inner.reading.get() {
+            self.inner.stale.set(true);
+        }
         r.busy = submitted(unsafe {
             if device.input {
                 pa_context_set_default_source(
@@ -884,10 +893,23 @@ impl Sound {
     }
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.close_context();
+        let loop_ptr = self.loop_ptr.replace(ptr::null_mut());
+        if !loop_ptr.is_null() {
+            glib::idle_add_local_once(move || {
+                // SAFETY: context is already closed and the active GSource dispatch has returned.
+                unsafe { pa_glib_mainloop_free(loop_ptr) };
+            });
+        }
+    }
+}
+
 impl Drop for Sound {
     fn drop(&mut self) {
+        self.inner.closed.set(true);
         self.inner.close_context();
-        unsafe { pa_glib_mainloop_free(self.inner.loop_ptr) };
     }
 }
 

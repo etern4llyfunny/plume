@@ -9,7 +9,7 @@ use std::{env, process::ExitCode};
 fn focused_output() -> Result<Value, String> {
     let reply = call("window-rules/get-focused-output", None)?;
     if let Some(info) = reply.get("info")
-        && info.is_object()
+        && info.as_object().is_some_and(|o| !o.is_empty())
     {
         return Ok(info.clone());
     }
@@ -17,7 +17,7 @@ fn focused_output() -> Result<Value, String> {
     if let Some(first) = outputs.as_array().and_then(|a| a.first()) {
         return Ok(first.clone());
     }
-    Ok(Value::Object(Vec::new()))
+    Err("No outputs".to_owned())
 }
 
 fn ws_label(idx: i64, active: bool, style: &str) -> String {
@@ -42,11 +42,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         let output = focused_output()?;
         let ws = output.get("workspace");
         let x = ws.and_then(|w| w.get("x")).and_then(Value::as_i64);
-        let y = ws
-            .and_then(|w| w.get("y"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let Some(x) = x.filter(|&v| (0..5).contains(&v) && y == 0) else {
+        let y = match ws.and_then(|w| w.get("y")) {
+            None => Some(0),
+            Some(v) => v.as_i64(),
+        };
+        let Some(x) = x.filter(|&v| (0..5).contains(&v) && y == Some(0)) else {
             return Ok(ExitCode::from(1));
         };
         println!("{}", x + 1);
@@ -79,9 +79,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 ("output-id", output_id),
             ])),
         )?;
-        if result
-            .get("error")
-            .is_some_and(|e| !matches!(e, Value::Null | Value::Bool(false)))
+        if !result.is_object()
+            || result
+                .get("error")
+                .is_some_and(|e| !matches!(e, Value::Null | Value::Bool(false)))
         {
             return Ok(ExitCode::from(1));
         }

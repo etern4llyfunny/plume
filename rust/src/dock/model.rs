@@ -80,12 +80,28 @@ pub fn layout(pins: &[Pin], windows: &[Window]) -> Vec<Item> {
             };
             id = parent;
         }
-        active.insert(id);
+        if windows.iter().any(|w| w.id == id && !w.minimized) {
+            active.insert(id);
+        }
     }
 
+    let is_cyclic_child = |start: Id| -> bool {
+        let mut cur = start;
+        let mut seen = HashSet::new();
+        while let Some(&p) = parents.get(&cur) {
+            if !seen.insert(cur) {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    };
     let mut remaining: Vec<_> = windows
         .iter()
-        .filter(|w| !parents.contains_key(&w.id) && w.app_id != "xdg-desktop-portal-gtk")
+        .filter(|w| {
+            (!parents.contains_key(&w.id) || is_cyclic_child(w.id))
+                && w.app_id != "xdg-desktop-portal-gtk"
+        })
         .collect();
     let mut items = Vec::with_capacity(pins.len() + remaining.len());
     let mut push = |icon: &str, pinned, window: Option<&Window>, fallback: &str| {

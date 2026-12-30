@@ -2,7 +2,7 @@
 
 use crate::ui;
 use gtk::glib;
-use rustix::fs::{FlockOperation, OFlags, flock};
+use rustix::fs::OFlags;
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -79,35 +79,52 @@ fn managed_image(dir: &Path, path_str: &str) -> bool {
 fn lock_cache(dir: &Path) -> Option<File> {
     ui::ensure_dir_0700(dir).ok()?;
     let lock_path = dir.join(".clipboard.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
-        .open(lock_path)
-        .ok()?;
-    flock(&file, FlockOperation::LockExclusive).ok()?;
-    Some(file)
+    crate::runtime::open_lock_file(&lock_path).ok()
 }
 
-pub fn read() -> Vec<ClipItem> {
+fn try_read_dir(dir: &Path) -> Option<Vec<ClipItem>> {
     let mut items = Vec::new();
-    let Some(dir) = cache_dir() else {
-        return items;
-    };
     let path = dir.join("clipboard.ini");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return items;
+    let file_handle = match OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(items),
+        Err(_) => return None,
     };
+    let meta = file_handle.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_HISTORY {
-        return items;
+        return None;
+    }
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let mut reader = file_handle;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if (raw.len() + n) as u64 > MAX_HISTORY {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
     let file = glib::KeyFile::new();
-    if file.load_from_file(&path, glib::KeyFileFlags::NONE).is_err() {
-        return items;
+    if file
+        .load_from_bytes(&glib::Bytes::from_owned(raw), glib::KeyFileFlags::NONE)
+        .is_err()
+    {
+        return None;
     }
-    let count = file.integer("History", "count").unwrap_or(0).clamp(0, MAX_CLIPS as i32) as usize;
+    let count = file
+        .integer("History", "count")
+        .unwrap_or(0)
+        .clamp(0, MAX_CLIPS as i32) as usize;
     for i in 0..count {
         let group = format!("Item{i}");
         let is_image = file.boolean(&group, "image").unwrap_or(false);
@@ -120,7 +137,7 @@ pub fn read() -> Vec<ClipItem> {
             continue;
         }
         if is_image {
-            if !managed_image(&dir, &value) {
+            if !managed_image(dir, &value) {
                 continue;
             }
         } else if value.len() > MAX_TEXT {
@@ -133,7 +150,11 @@ pub fn read() -> Vec<ClipItem> {
         });
     }
     items.sort_by_key(|it| !it.pinned);
-    items
+    Some(items)
+}
+
+pub fn read() -> Vec<ClipItem> {
+    cache_dir().and_then(|dir| try_read_dir(&dir)).unwrap_or_default()
 }
 
 fn save(dir: &Path, items: &[ClipItem]) -> bool {
@@ -168,7 +189,9 @@ pub fn toggle_pin(target: &ClipItem) -> bool {
     let Some(_lock) = lock_cache(&dir) else {
         return false;
     };
-    let mut items = read();
+    let Some(mut items) = try_read_dir(&dir) else {
+        return false;
+    };
     let mut changed = false;
     for entry in &mut items {
         if entry.same_content(target) {
@@ -191,7 +214,9 @@ pub fn remove(item: Option<&ClipItem>) -> bool {
     let Some(_lock) = lock_cache(&dir) else {
         return false;
     };
-    let mut items = read();
+    let Some(mut items) = try_read_dir(&dir) else {
+        return false;
+    };
     let mut removed = Vec::new();
     let mut kept = Vec::with_capacity(items.len());
     for entry in items.drain(..) {
@@ -297,7 +322,9 @@ pub fn store(image: bool) -> bool {
     if !enabled() {
         return true;
     }
-    let mut items = read();
+    let Some(mut items) = try_read_dir(&dir) else {
+        return false;
+    };
     let value = if image {
         let Some(mut sum) = glib::Checksum::new(glib::ChecksumType::Sha256) else {
             return false;

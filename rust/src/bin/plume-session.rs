@@ -8,14 +8,14 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
 
-static SUPERVISOR_PID: AtomicI32 = AtomicI32::new(0);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
@@ -23,10 +23,7 @@ unsafe extern "C" {
 }
 
 extern "C" fn forward_signal(_sig: c_int) {
-    let pid = SUPERVISOR_PID.load(Ordering::SeqCst);
-    if pid > 0 {
-        unsafe { kill(pid, SIGTERM) };
-    }
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -44,11 +41,12 @@ fn read_plume_pref(path: &Path, key: &str, fallback: &str) -> String {
     let Ok(content) = fs::read_to_string(path) else {
         return fallback.to_owned();
     };
-    let prefix = format!("{key}=");
     let mut found = None;
     for line in content.lines() {
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            found = Some(rest.replace(' ', ""));
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            found = Some(v.trim().replace(' ', ""));
         }
     }
     found.filter(|s| !s.is_empty()).unwrap_or_else(|| fallback.to_owned())
@@ -222,7 +220,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| PathBuf::from("/"));
     let host_cfg = env::var("XDG_CONFIG_HOME")
         .ok()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
     let _ = fs::create_dir_all(host_cfg.join("plume"));
@@ -251,7 +249,8 @@ fn main() -> ExitCode {
         && !Path::new("/usr/lib/wayfire/libplumedecor.so").is_file()
         && !Path::new("/usr/lib64/wayfire/libplumedecor.so").is_file()
     {
-        if Path::new("/usr/lib/wayfire/libgtkdecor.so").is_file()
+        if plugin_dir.join("libgtkdecor.so").is_file()
+            || Path::new("/usr/lib/wayfire/libgtkdecor.so").is_file()
             || Path::new("/usr/lib64/wayfire/libgtkdecor.so").is_file()
         {
             decorator = "gtkdecor";
@@ -393,6 +392,7 @@ fn main() -> ExitCode {
         .status()
         .is_ok_and(|s| s.success())
     {
+        eprintln!("plume: plume-apply-theme --no-reload failed");
         return ExitCode::from(1);
     }
     if !Command::new("plume-pinned")
@@ -400,6 +400,7 @@ fn main() -> ExitCode {
         .status()
         .is_ok_and(|s| s.success())
     {
+        eprintln!("plume: plume-pinned init failed");
         return ExitCode::from(1);
     }
 
@@ -416,9 +417,34 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    SUPERVISOR_PID.store(supervisor.id() as c_int, Ordering::SeqCst);
-    let status = supervisor.wait();
-    SUPERVISOR_PID.store(0, Ordering::SeqCst);
+    let pidfd = rustix::process::Pid::from_raw(supervisor.id() as i32)
+        .and_then(|pid| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok());
+    let mut sent_term = false;
+    let status = if let Some(fd) = pidfd {
+        loop {
+            if STOP_REQUESTED.load(Ordering::SeqCst) && !sent_term {
+                let _ = rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::TERM);
+                sent_term = true;
+            }
+            match supervisor.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(err) => break Err(err),
+            }
+        }
+    } else {
+        loop {
+            if STOP_REQUESTED.load(Ordering::SeqCst) && !sent_term {
+                unsafe { kill(supervisor.id() as c_int, SIGTERM) };
+                sent_term = true;
+            }
+            match supervisor.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(err) => break Err(err),
+            }
+        }
+    };
 
     match status {
         Ok(st) if st.success() => ExitCode::SUCCESS,

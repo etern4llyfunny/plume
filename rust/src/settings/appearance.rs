@@ -342,7 +342,9 @@ fn open_custom_shape_dialog(app: &Rc<SettingsApp>) {
         let next_rev = app.win_mask_rev.get().saturating_add(1).min(2_000_000_000);
         app.win_mask_rev.set(next_rev);
         if let Some(custom) = app.win_shape_custom.borrow().as_ref() {
+            app.win_loading.set(true);
             custom.set_active(true);
+            app.win_loading.set(false);
         }
         update_window_shape_rows(&app);
         refresh_window_mask_preview(&app, Some(&mask));
@@ -771,18 +773,22 @@ fn apply_windows_profile(
     app.win_loading.set(true);
     if let Some(mask_str) = shape_mask
         && let Some(src_mask) = valid_shape_mask_path(Some(mask_str))
+        && shape.is_none_or(|s| normalize_window_shape(Some(s)) == "custom")
     {
         let dest_mask = shape_editor::default_mask_path();
-        if src_mask != dest_mask
-            && let Some(parent) = dest_mask.parent()
-        {
-            let _ = fs::create_dir_all(parent);
-            let _ = fs::copy(&src_mask, &dest_mask);
+        let copied_ok = if src_mask != dest_mask {
+            fs::read(&src_mask)
+                .and_then(|bytes| plume::runtime::write_bytes_changed(&dest_mask, &bytes))
+                .is_ok()
+        } else {
+            true
+        };
+        if copied_ok {
+            let next_rev = shape_mask_rev
+                .unwrap_or_else(|| app.win_mask_rev.get().saturating_add(1))
+                .clamp(0, 2_000_000_000);
+            app.win_mask_rev.set(next_rev);
         }
-        let next_rev = shape_mask_rev
-            .unwrap_or_else(|| app.win_mask_rev.get().saturating_add(1))
-            .clamp(0, 2_000_000_000);
-        app.win_mask_rev.set(next_rev);
     } else if let Some(rev) = shape_mask_rev {
         app.win_mask_rev.set(rev.clamp(0, 2_000_000_000));
     }
@@ -822,6 +828,7 @@ fn apply_windows_profile(
     }
     app.win_loading.set(false);
     update_window_shape_rows(app);
+    refresh_window_mask_preview(app, None);
     schedule_windows_apply(app, true);
 }
 
@@ -916,6 +923,9 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                     return;
                 };
                 let data = parse_profile_ini(&content);
+                let prev_mode = app.mode.borrow().clone();
+                let prev_accent = app.accent.borrow().clone();
+                let prev_tint = app.tint.borrow().clone();
                 if let Some(mode) = data.mode {
                     app.mode.replace(mode);
                 }
@@ -925,24 +935,33 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                 if let Some(tint) = data.tint {
                     app.tint.replace(tint);
                 }
-                if let Some(logo) = data.logo {
-                    apply_panel_logo_pref(&app, &logo, data.logo_file.as_deref());
+                if !save_and_apply_theme(&app) {
+                    app.mode.replace(prev_mode);
+                    app.accent.replace(prev_accent);
+                    app.tint.replace(prev_tint);
+                    return;
                 }
                 if !data.panel_kv.is_empty() {
                     let map: std::collections::HashMap<String, String> =
                         data.panel_kv.into_iter().collect();
-                    let cfg = plume::panel::PanelConfig::from_map(&map);
+                    let mut cfg = plume::panel::PanelConfig::from_map(&map);
+                    if cfg.logo == "custom" && cfg.logo_file.is_none() {
+                        cfg.logo = "mono".into();
+                    }
                     if cfg.save().is_ok() {
                         sync_panel_widgets_from_cfg(&app, &cfg);
                         if std::env::var_os("PLUME_RUNTIME").is_some() {
                             plume::start(c"plume-apply-theme", Some(c"--panel"));
                         }
                     }
+                } else if let Some(logo) = data.logo {
+                    apply_panel_logo_pref(&app, &logo, data.logo_file.as_deref());
                 }
                 if !data.windows_kv.is_empty() {
                     let get = |key: &str| {
                         data.windows_kv
                             .iter()
+                            .rev()
                             .find(|(k, _)| k == key)
                             .map(|(_, v)| v.as_str())
                     };
@@ -956,9 +975,6 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                         get("shape_mask"),
                         num("shape_mask_rev"),
                     );
-                }
-                if !save_and_apply_theme(&app) {
-                    return;
                 }
                 if let Some(wall) = data.wallpaper
                     && !wall.is_empty()
@@ -1159,10 +1175,12 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         #[weak]
         app,
         move |_| {
-            let app_cb = app.clone();
+            let app_cb = Rc::downgrade(&app);
             super::wallpaper_editor::open_wallpaper_editor(&app, move |_| {
-                app_cb.cur_wall.replace(None);
-                update_wall_preview(&app_cb);
+                if let Some(app_cb) = app_cb.upgrade() {
+                    app_cb.cur_wall.replace(None);
+                    update_wall_preview(&app_cb);
+                }
             });
         }
     ));
@@ -1183,10 +1201,16 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         }));
     };
     sync_pause_btn(&pause_wall);
+    let app_pause = Rc::downgrade(app);
     pause_wall.connect_clicked(move |btn| {
         let mut cfg = plume::wallpaper::WallpaperConfig::load();
         cfg.paused = !cfg.paused;
-        let _ = cfg.save();
+        if let Err(err) = cfg.save() {
+            if let Some(app) = app_pause.upgrade() {
+                show_error(&app, &format!("Не удалось сохранить паузу обоев: {err}"));
+            }
+            return;
+        }
         sync_pause_btn(btn);
     });
     buttons.append(&pause_wall);
@@ -1447,6 +1471,7 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         win_ini
             .lines()
             .filter_map(|l| l.split_once('='))
+            .rev()
             .find(|(k, _)| k.trim() == key)
             .map(|(_, v)| v.trim().to_owned())
     };
@@ -1577,6 +1602,12 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             if has_mask {
                 schedule_windows_apply(&app, true);
             } else {
+                app.win_loading.set(true);
+                if let Some(rounded) = app.win_shape_rounded.borrow().as_ref() {
+                    rounded.set_active(true);
+                }
+                app.win_loading.set(false);
+                update_window_shape_rows(&app);
                 if let Some(lbl) = app.win_status_label.borrow().as_ref() {
                     lbl.set_text("Нарисуйте и сохраните форму окна");
                 }
@@ -1627,27 +1658,12 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         #[weak]
         app,
         move |_| {
-            let app_cb = app.clone();
+            let app_cb = Rc::downgrade(&app);
             super::panel_editor::open_panel_editor(&app, move |saved| {
-                const POS: &[&str] = &["top", "bottom", "left", "right"];
-                if let (Some(dd), Some(idx)) = (
-                    app_cb.panel_position.borrow().as_ref(),
-                    POS.iter().position(|p| *p == saved.position),
-                ) {
-                    dd.set_selected(idx as u32);
-                }
-                if let Some(sc) = app_cb.panel_scale.borrow().as_ref() {
-                    sc.set_value(saved.scale as f64);
-                }
-                if let Some(sc) = app_cb.panel_opacity.borrow().as_ref() {
-                    sc.set_value(saved.opacity as f64);
-                }
-                if let Some(sw) = app_cb.panel_memory.borrow().as_ref() {
-                    sw.set_active(saved.contains_module("memory"));
-                }
-                if let Some(sw) = app_cb.taskbar_when_dock_hidden.borrow().as_ref() {
-                    sw.set_active(saved.taskbar_only_when_dock_hidden);
-                }
+                let Some(app_cb) = app_cb.upgrade() else {
+                    return;
+                };
+                sync_panel_widgets_from_cfg(&app_cb, saved);
                 if let Some(lbl) = app_cb.panel_status_label.borrow().as_ref() {
                     lbl.set_text("Настройки панели сохранены");
                 }
@@ -1752,9 +1768,9 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     logo_custom_controls.append(&logo_choose);
     let panel_logo_custom_row = setting_row(&panel, "Файл логотипа", &logo_custom_controls);
 
+    let panel_cfg = plume::panel::PanelConfig::load();
     let panel_memory = gtk::Switch::new();
-    let memory = plume::pref(c"panel.ini", c"show_memory", c"true");
-    panel_memory.set_active(memory != "false");
+    panel_memory.set_active(panel_cfg.contains_module("memory"));
     panel_memory.connect_active_notify(glib::clone!(
         #[weak]
         app,
@@ -1764,7 +1780,6 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     let panel_scale = panel_slider(app, &panel, "Масштаб панели", "scale", 75.0, 150.0);
     let panel_opacity = panel_slider(app, &panel, "Непрозрачность панели", "opacity", 20.0, 100.0);
 
-    let panel_cfg = plume::panel::PanelConfig::load();
     panel.append(&gtk::Separator::new(Orientation::Horizontal));
     panel.append(&plume::label("Док", "ps-card-title"));
 
@@ -1837,17 +1852,8 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     panel.append(&plume::label("Быстрые настройки", "ps-card-title"));
     let ini_text = fs::read_to_string(config_dir().join("panel.ini")).unwrap_or_default();
     let individual_initial = plume::parse_popup_individual_mode(&ini_text);
-    let read_percent = |key: &str, min: f64, max: f64, fallback: f64| {
-        ini_text
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(k, _)| k.trim() == key)
-            .map(|(_, v)| parse_panel_number(v.trim()))
-            .unwrap_or(fallback)
-            .clamp(min, max)
-    };
-    let global_scale_val = read_percent("popup_scale", 75.0, 150.0, 100.0);
-    let global_opacity_val = read_percent("popup_opacity", 20.0, 100.0, 100.0);
+    let global_scale_val = panel_cfg.popup_scale as f64;
+    let global_opacity_val = panel_cfg.popup_opacity as f64;
 
     let mode_box = gtk::Box::new(Orientation::Horizontal, 8);
     mode_box.set_valign(Align::Center);
@@ -1882,21 +1888,13 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     ];
     let mut scales_arr = [const { None }; 4];
     let mut opacities_arr = [const { None }; 4];
-    for (i, (id, title)) in POPUPS.iter().enumerate() {
+    for (i, (_id, title)) in POPUPS.iter().enumerate() {
         if i > 0 {
             individual_box.append(&gtk::Separator::new(Orientation::Horizontal));
         }
         individual_box.append(&plume::label(title, "ps-muted"));
-        let sc = percent_scale(
-            75.0,
-            150.0,
-            read_percent(&format!("{id}_scale"), 75.0, 150.0, global_scale_val),
-        );
-        let op = percent_scale(
-            20.0,
-            100.0,
-            read_percent(&format!("{id}_opacity"), 20.0, 100.0, global_opacity_val),
-        );
+        let sc = percent_scale(75.0, 150.0, panel_cfg.popup_scales[i] as f64);
+        let op = percent_scale(20.0, 100.0, panel_cfg.popup_opacities[i] as f64);
         setting_row(&individual_box, "Масштаб", &sc);
         setting_row(&individual_box, "Непрозрачность", &op);
         sc.connect_value_changed(glib::clone!(
@@ -2023,7 +2021,15 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             }
             let stamp = glib::real_time();
             let fpath = themes_dir().join(format!("theme-{stamp}.ini"));
-            let wall = app.cur_wall.borrow().clone().unwrap_or_default();
+            let wall_raw = fs::read_to_string(config_dir().join("wallpaper"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            let wall = if wall_raw.contains(['\r', '\n', '\0']) {
+                String::new()
+            } else {
+                wall_raw
+            };
             let logo = current_panel_logo(&app);
             let mut body = format!(
                 "name={name}\nmode={}\naccent={}\ntint={}\nwallpaper={wall}\nlogo={logo}\n",

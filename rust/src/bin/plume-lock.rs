@@ -47,15 +47,22 @@ fn main() -> ExitCode {
     }
 
     let mut wall = plume::wallpaper::current_wallpaper_state_path()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .or_else(|| fs::read_to_string(&wall_file).ok())
-        .map(|s| s.trim().to_owned())
+        .and_then(|p| {
+            fs::read_to_string(p)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| fs::read_to_string(&wall_file).ok().map(|s| s.trim().to_owned()))
         .unwrap_or_default();
     if !wall.is_empty() && Path::new(&wall).is_absolute() && PathBuf::from(&wall).is_file() {
         let wp = PathBuf::from(&wall);
-        if plume::wallpaper::classify_wallpaper(&wp).is_animated() {
+        if plume::wallpaper::classify_by_extension(&wp)
+            .is_some_and(plume::wallpaper::WallpaperKind::is_animated)
+        {
+            // Only reuse an already-cached poster; never block swaylock on ffprobe/ffmpeg.
             let wcfg = plume::wallpaper::WallpaperConfig::load();
-            wall = plume::wallpaper::poster_for_source(&wp, &wcfg)
+            wall = plume::wallpaper::cached_poster_for_source(&wp, &wcfg)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
@@ -182,6 +189,10 @@ fn main() -> ExitCode {
             // image format); never re-lock if it ran and was terminated later.
             Ok(s) if s.signal().is_some() || started.elapsed() >= Duration::from_millis(1500) => {
                 return ExitCode::from(s.code().unwrap_or(1) as u8);
+            }
+            Err(err) => {
+                eprintln!("plume-lock: swaylock: {err}");
+                return ExitCode::from(1);
             }
             _ => {}
         }

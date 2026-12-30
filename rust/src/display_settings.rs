@@ -1,6 +1,6 @@
 //! Display settings page (pure Rust replacement for `plume-display-settings.c`).
 
-use crate::{label, query, ui};
+use crate::{label, query_always, ui};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -32,15 +32,25 @@ impl Mode {
 }
 
 struct Displays {
-    page: gtk::ScrolledWindow,
+    page: glib::WeakRef<gtk::ScrolledWindow>,
     bx: gtk::Box,
     list: gtk::Box,
     status: gtk::Label,
     save: gtk::Button,
     trial: RefCell<Option<gio::Subprocess>>,
     confirm: RefCell<Option<gio::Cancellable>>,
+    monitors_watch: RefCell<Option<(gio::ListModel, glib::SignalHandlerId)>>,
     loading: Cell<bool>,
     dirty: Cell<bool>,
+    preserve_status: Cell<bool>,
+}
+
+impl Drop for Displays {
+    fn drop(&mut self) {
+        if let Some((model, id)) = self.monitors_watch.borrow_mut().take() {
+            model.disconnect(id);
+        }
+    }
 }
 
 struct Selection {
@@ -50,9 +60,9 @@ struct Selection {
     modes: Vec<Mode>,
     resolutions: Vec<Mode>,
     rates: RefCell<Vec<Mode>>,
-    size: gtk::DropDown,
-    rate: gtk::DropDown,
-    apply: gtk::Button,
+    size: glib::WeakRef<gtk::DropDown>,
+    rate: glib::WeakRef<gtk::DropDown>,
+    apply: glib::WeakRef<gtk::Button>,
 }
 
 fn format_hz(mhz: i32) -> String {
@@ -85,20 +95,29 @@ impl Displays {
             self.set_status("Служба настройки дисплеев недоступна");
             return;
         };
+        let Some(stdout) = proc.stdout_pipe() else {
+            if let Some(pipe) = proc.stdin_pipe() {
+                let _ = pipe.close(gio::Cancellable::NONE);
+            }
+            proc.force_exit();
+            proc.wait_async(gio::Cancellable::NONE, |_| {});
+            self.set_status("Не удалось запустить проверку режима");
+            return;
+        };
         *self.trial.borrow_mut() = Some(proc.clone());
         self.bx.set_sensitive(false);
         self.set_status("Проверка нового режима…");
-
-        let Some(stdout) = proc.stdout_pipe() else {
-            return;
-        };
         let stream = gio::DataInputStream::new(&stdout);
         let this = self.clone();
         stream.read_line_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, move |res| {
             let line = res
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes?.to_vec()).ok());
-            let root = this.page.root().and_downcast::<gtk::Window>();
+            let root = this
+                .page
+                .upgrade()
+                .and_then(|p| p.root())
+                .and_downcast::<gtk::Window>();
             if let (Some(root), Some(line_text)) = (root, line.as_deref())
                 && line_text == "ready"
             {
@@ -152,7 +171,7 @@ impl Displays {
                         c.cancel();
                     }
                     this_wait.trial.borrow_mut().take();
-                    if this_wait.page.root().is_none() {
+                    if this_wait.page.upgrade().is_none_or(|p| p.root().is_none()) {
                         return;
                     }
                     this_wait.bx.set_sensitive(true);
@@ -178,14 +197,23 @@ impl Displays {
         self.loading.set(true);
         self.dirty.set(false);
         self.list.set_sensitive(false);
+        let Some(page) = self.page.upgrade() else {
+            self.loading.set(false);
+            return;
+        };
         let this = self.clone();
-        query(&self.page, &["plume-displays", "list"], move |output| {
-            this.listed(output.as_deref());
+        query_always(&page, &["plume-displays", "list"], move |output, rooted| {
+            this.listed(output.as_deref(), rooted);
         });
     }
 
-    fn listed(self: &Rc<Self>, output: Option<&str>) {
+    fn listed(self: &Rc<Self>, output: Option<&str>, rooted: bool) {
         self.loading.set(false);
+        if !rooted {
+            self.dirty.set(false);
+            self.list.set_sensitive(true);
+            return;
+        }
         if self.dirty.get() {
             self.refresh();
             return;
@@ -197,7 +225,11 @@ impl Displays {
         if let Some(output) = output {
             let info = glib::KeyFile::new();
             if info.load_from_data(output, glib::KeyFileFlags::NONE).is_ok() {
-                let groups = info.groups();
+                let groups: Vec<_> = info
+                    .groups()
+                    .into_iter()
+                    .filter(|g| info.string(g, "name").is_ok_and(|n| !n.is_empty()))
+                    .collect();
                 count = groups.len();
                 let active = groups
                     .iter()
@@ -208,6 +240,7 @@ impl Displays {
                 }
             }
         }
+        let preserve = self.preserve_status.replace(false);
         if self.list.first_child().is_none() {
             if let Some(display) = gdk::Display::default() {
                 let monitors = display.monitors();
@@ -224,6 +257,8 @@ impl Displays {
                 }
             }
             self.set_status("Не удалось получить режимы экрана. Проверьте установку wlr-randr.");
+        } else if !preserve {
+            self.set_status("");
         }
         let nested = std::env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref());
         self.save.set_visible(count > 1 && !nested);
@@ -319,6 +354,12 @@ impl Displays {
             row.append(&apply);
             card.append(&row);
 
+            let size_w = glib::WeakRef::new();
+            size_w.set(Some(&size));
+            let rate_w = glib::WeakRef::new();
+            rate_w.set(Some(&rate));
+            let apply_w = glib::WeakRef::new();
+            apply_w.set(Some(&apply));
             let sel = Rc::new(Selection {
                 displays: Rc::downgrade(self),
                 output: name.clone(),
@@ -326,9 +367,9 @@ impl Displays {
                 modes,
                 resolutions,
                 rates: RefCell::new(Vec::new()),
-                size: size.clone(),
-                rate: rate.clone(),
-                apply: apply.clone(),
+                size: size_w,
+                rate: rate_w,
+                apply: apply_w,
             });
 
             let sel_size = sel.clone();
@@ -337,7 +378,10 @@ impl Displays {
             rate.connect_selected_notify(move |_| update_apply_sensitive(&sel_rate));
             let sel_apply = sel.clone();
             apply.connect_clicked(move |_| {
-                let idx = sel_apply.rate.selected() as usize;
+                let Some(rate_dd) = sel_apply.rate.upgrade() else {
+                    return;
+                };
+                let idx = rate_dd.selected() as usize;
                 let mode = sel_apply.rates.borrow().get(idx).copied();
                 if let Some(mode) = mode
                     && let Some(displays) = sel_apply.displays.upgrade()
@@ -440,17 +484,23 @@ impl Displays {
 }
 
 fn update_apply_sensitive(s: &Selection) {
-    let idx = s.rate.selected() as usize;
+    let (Some(rate_dd), Some(apply_btn)) = (s.rate.upgrade(), s.apply.upgrade()) else {
+        return;
+    };
+    let idx = rate_dd.selected() as usize;
     let changed = s
         .rates
         .borrow()
         .get(idx)
         .is_some_and(|mode| !mode.same_size(s.current) || mode.mhz != s.current.mhz);
-    s.apply.set_sensitive(changed);
+    apply_btn.set_sensitive(changed);
 }
 
 fn update_rates(s: &Selection) {
-    let idx = s.size.selected() as usize;
+    let (Some(size_dd), Some(rate_dd)) = (s.size.upgrade(), s.rate.upgrade()) else {
+        return;
+    };
+    let idx = size_dd.selected() as usize;
     let Some(&size) = s.resolutions.get(idx) else {
         return;
     };
@@ -469,8 +519,8 @@ fn update_rates(s: &Selection) {
         rates.push(mode);
     }
     drop(rates);
-    s.rate.set_model(Some(&rates_list));
-    s.rate.set_selected(selected);
+    rate_dd.set_model(Some(&rates_list));
+    rate_dd.set_selected(selected);
     update_apply_sensitive(s);
 }
 
@@ -529,16 +579,20 @@ pub fn page() -> gtk::Widget {
     status.set_wrap(true);
     bx.append(&status);
 
+    let page_weak = glib::WeakRef::new();
+    page_weak.set(Some(&page));
     let displays = Rc::new(Displays {
-        page: page.clone(),
+        page: page_weak,
         bx,
         list,
         status,
         save: save.clone(),
         trial: RefCell::new(None),
         confirm: RefCell::new(None),
+        monitors_watch: RefCell::new(None),
         loading: Cell::new(false),
         dirty: Cell::new(false),
+        preserve_status: Cell::new(false),
     });
 
     let d_ref = Rc::downgrade(&displays);
@@ -549,7 +603,7 @@ pub fn page() -> gtk::Widget {
     });
 
     let d_layout = Rc::downgrade(&displays);
-    layout.connect_clicked(move |_| {
+    layout.connect_clicked(move |btn| {
         let Some(d_layout) = d_layout.upgrade() else {
             return;
         };
@@ -560,25 +614,39 @@ pub fn page() -> gtk::Widget {
             d_layout.set_status("Для расположения экранов установите wdisplays");
             return;
         };
+        btn.set_sensitive(false);
+        let btn_weak = btn.downgrade();
         let d_done = Rc::downgrade(&d_layout);
-        proc.wait_async(gio::Cancellable::NONE, move |_| {
+        proc.wait_check_async(gio::Cancellable::NONE, move |wait_res| {
+            if let Some(b) = btn_weak.upgrade() {
+                b.set_sensitive(true);
+            }
             let Some(d_done) = d_done.upgrade() else {
                 return;
             };
+            if wait_res.is_err() {
+                d_done.refresh();
+                return;
+            }
             let nested = std::env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref());
             if nested {
                 d_done.refresh();
                 return;
             }
-            let d_after = Rc::downgrade(&d_done);
-            query(&d_done.page, &["plume-displays", "save"], move |output| {
-                if let Some(d_after) = d_after.upgrade() {
-                    if output.is_some() {
-                        d_after.set_status("Расположение сохранено");
+            if let Some(page) = d_done.page.upgrade() {
+                let d_after = Rc::downgrade(&d_done);
+                query_always(&page, &["plume-displays", "save"], move |output, rooted| {
+                    if let Some(d_after) = d_after.upgrade()
+                        && rooted
+                    {
+                        if output.is_some() {
+                            d_after.set_status("Расположение сохранено");
+                            d_after.preserve_status.set(true);
+                        }
+                        d_after.refresh();
                     }
-                    d_after.refresh();
-                }
-            });
+                });
+            }
         });
     });
 
@@ -586,26 +654,32 @@ pub fn page() -> gtk::Widget {
     save.connect_clicked(move |btn| {
         btn.set_sensitive(false);
         let d_done = d_save.clone();
-        query(btn, &["plume-displays", "save"], move |output| {
+        query_always(btn, &["plume-displays", "save"], move |output, rooted| {
             if let Some(d_done) = d_done.upgrade() {
+                d_done.save.set_sensitive(true);
+                if !rooted {
+                    return;
+                }
                 d_done.set_status(if output.is_some() {
                     "Расположение сохранено"
                 } else {
                     "Не удалось сохранить расположение"
                 });
-                d_done.save.set_sensitive(true);
+                d_done.preserve_status.set(true);
                 d_done.refresh();
             }
         });
     });
 
     if let Some(display) = gdk::Display::default() {
+        let model = display.monitors();
         let weak = Rc::downgrade(&displays);
-        display.monitors().connect_items_changed(move |_, _, _, _| {
+        let id = model.connect_items_changed(move |_, _, _, _| {
             if let Some(d) = weak.upgrade() {
                 d.refresh();
             }
         });
+        *displays.monitors_watch.borrow_mut() = Some((model, id));
     }
 
     // SAFETY: store Rc<Displays> on `page` so `refresh_page` can borrow it; steal on destroy to break cycle.

@@ -17,7 +17,7 @@ const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
 
 struct Bluetooth {
-    root: gtk::Box,
+    root: glib::WeakRef<gtk::Box>,
     power: gtk::Switch,
     status: gtk::Label,
     list: gtk::Box,
@@ -31,6 +31,9 @@ struct Bluetooth {
     syncing: Cell<bool>,
     compact: bool,
     starting_scan: Cell<bool>,
+    scan_pending: Cell<bool>,
+    scan_gen: Cell<u64>,
+    connecting: Cell<bool>,
 }
 
 impl Drop for Bluetooth {
@@ -57,6 +60,7 @@ fn text_property(proxy: &gio::DBusProxy, name: &str) -> Option<String> {
 
 impl Bluetooth {
     fn stop_discovery(&self) {
+        self.scan_pending.set(false);
         self.scan_timeout.borrow_mut().take();
         if let Some(adapter) = self.adapter.borrow().as_ref() {
             adapter.call(
@@ -71,8 +75,14 @@ impl Bluetooth {
     }
 
     fn stop_scan(&self) {
-        if let Some(id) = self.scan_timeout.borrow_mut().take() {
+        self.scan_gen.set(self.scan_gen.get().wrapping_add(1));
+        let had_timer = self.scan_timeout.borrow_mut().take();
+        let was_pending = self.scan_pending.replace(false);
+        let discovering = flag(self.adapter.borrow().as_ref(), "Discovering");
+        if let Some(id) = had_timer {
             id.remove();
+            self.stop_discovery();
+        } else if was_pending || discovering {
             self.stop_discovery();
         }
     }
@@ -105,6 +115,8 @@ impl Bluetooth {
         self.status.set_text("Подождите…");
 
         let timeout = if method == "Pair" { 60000 } else { 15000 };
+        let req_scan = self.starting_scan.replace(false);
+        let req_gen = self.scan_gen.get();
         let bt = self.clone();
         let source_proxy = proxy.clone();
         proxy.call(
@@ -115,20 +127,26 @@ impl Bluetooth {
             gio::Cancellable::NONE,
             move |res| {
                 bt.busy.set(false);
-                if bt.starting_scan.get() && res.is_ok() {
+                if req_scan && res.is_ok() {
                     let same_adapter = bt
                         .adapter
                         .borrow()
                         .as_ref()
                         .is_some_and(|a| a == &source_proxy);
-                    if same_adapter && bt.root.is_mapped() {
+                    if same_adapter
+                        && bt.scan_gen.get() == req_gen
+                        && bt.root.upgrade().is_some_and(|r| r.is_mapped())
+                    {
+                        bt.scan_pending.set(true);
                         let weak = Rc::downgrade(&bt);
                         let id = glib::timeout_add_seconds_local_once(12, move || {
                             if let Some(bt) = weak.upgrade() {
                                 bt.stop_discovery();
                             }
                         });
-                        *bt.scan_timeout.borrow_mut() = Some(id);
+                        if let Some(old) = bt.scan_timeout.borrow_mut().replace(id) {
+                            old.remove();
+                        }
                     } else {
                         source_proxy.call(
                             "StopDiscovery",
@@ -140,7 +158,6 @@ impl Bluetooth {
                         );
                     }
                 }
-                bt.starting_scan.set(false);
                 if let Err(mut err) = res {
                     let msg = strip_remote_error(&mut err);
                     bt.error.set_text(&msg);
@@ -163,8 +180,9 @@ impl Bluetooth {
         let icon_name = text_property(device, "Icon")
             .map(|i| format!("{i}-symbolic"))
             .filter(|sym| {
-                let theme = gtk::IconTheme::for_display(&self.root.display());
-                theme.has_icon(sym)
+                self.root
+                    .upgrade()
+                    .is_some_and(|r| gtk::IconTheme::for_display(&r.display()).has_icon(sym))
             })
             .unwrap_or_else(|| "bluetooth-symbolic".to_owned());
 
@@ -175,9 +193,10 @@ impl Bluetooth {
         } else {
             "Создать пару"
         });
-        let bt = self.clone();
+        let bt = Rc::downgrade(self);
         let dev = device.clone();
         button.connect_clicked(move |_| {
+            let Some(bt) = bt.upgrade() else { return };
             if !bt.busy.get() {
                 let method = if flag(Some(&dev), "Connected") {
                     "Disconnect"
@@ -238,10 +257,14 @@ impl Bluetooth {
 
         let on = flag(adapter.as_ref(), "Powered");
         let scanning = flag(adapter.as_ref(), "Discovering");
-        if (!on || !scanning)
+        if scanning {
+            self.scan_pending.set(false);
+        }
+        if (!on || (!scanning && !self.scan_pending.get()))
             && !self.busy.get()
             && let Some(id) = self.scan_timeout.borrow_mut().take()
         {
+            self.scan_pending.set(false);
             id.remove();
         }
         self.syncing.set(true);
@@ -290,10 +313,11 @@ impl Bluetooth {
     }
 
     fn connect_bus(self: &Rc<Self>) {
-        if self.manager.borrow().is_some() {
+        if self.manager.borrow().is_some() || self.connecting.get() {
             return;
         }
-        let bt_ready = self.clone();
+        self.connecting.set(true);
+        let bt_ready = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             let res = gio::DBusObjectManagerClient::new_for_bus_future(
                 gio::BusType::System,
@@ -302,6 +326,10 @@ impl Bluetooth {
                 "/",
             )
             .await;
+            let Some(bt_ready) = bt_ready.upgrade() else {
+                return;
+            };
+            bt_ready.connecting.set(false);
             if let Ok(manager) = res {
                 let weak_prop = Rc::downgrade(&bt_ready);
                 manager.connect_local(
@@ -398,8 +426,10 @@ pub fn widget(compact: bool) -> gtk::Widget {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.append(&list);
 
+    let root_weak = glib::WeakRef::new();
+    root_weak.set(Some(&root));
     let bt = Rc::new(Bluetooth {
-        root: root.clone(),
+        root: root_weak,
         power: power.clone(),
         status,
         list,
@@ -413,6 +443,9 @@ pub fn widget(compact: bool) -> gtk::Widget {
         syncing: Cell::new(false),
         compact,
         starting_scan: Cell::new(false),
+        scan_pending: Cell::new(false),
+        scan_gen: Cell::new(0),
+        connecting: Cell::new(false),
     });
 
     let weak_unmap = Rc::downgrade(&bt);

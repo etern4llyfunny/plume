@@ -23,6 +23,7 @@ fn pictures_dir() -> PathBuf {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join("Pictures"));
     if from_xdg != home {
         from_xdg
@@ -96,7 +97,15 @@ fn main() -> ExitCode {
             }
         };
         if !out.status.success() {
-            return ExitCode::SUCCESS;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.code() == Some(1)
+                && (stderr.trim().is_empty() || stderr.contains("selection cancelled"))
+            {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("plume-screenshot: slurp: {}", stderr.trim());
+            notify("Не удалось выбрать область снимка");
+            return ExitCode::from(1);
         }
         let geom = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if geom.is_empty() {

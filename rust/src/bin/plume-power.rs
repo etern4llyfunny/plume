@@ -75,7 +75,7 @@ impl Action {
     fn run(
         self,
         window: &gtk::ApplicationWindow,
-        pending: Rc<Cell<u64>>,
+        pending: Rc<ActionPending>,
         status_label: &gtk::Label,
     ) {
         let argv: Vec<_> = self.command().iter().map(OsStr::new).collect();
@@ -83,33 +83,50 @@ impl Action {
             Ok(process) => process,
             Err(error) => return self.failed(error, Some(status_label)),
         };
-        let token = pending.get().wrapping_add(1).max(1);
-        pending.set(token);
-        let hold = window.application().unwrap().hold();
-        let pending_timeout = pending.clone();
-        let wait_secs = if matches!(self, Self::Lock | Self::Suspend) {
-            5
-        } else {
-            10
+        let Some(gtk_app) = window.application() else {
+            return;
         };
-        let watchdog = glib::timeout_add_seconds_local_once(wait_secs, move || {
-            if pending_timeout.get() == token {
-                pending_timeout.set(0);
-            }
-        });
+        let token = pending.begin();
+        let hold = gtk_app.hold();
         let status_weak = status_label.downgrade();
+        let win_weak = window.downgrade();
         process.wait_check_async(gio::Cancellable::NONE, move |result| {
-            if pending.get() == token {
-                watchdog.remove();
-                pending.set(0);
-            }
+            pending.finish(token);
             if let Err(error) = result {
                 let lbl = status_weak.upgrade();
-                self.failed(error, lbl.as_ref());
+                let visible = win_weak.upgrade().is_some_and(|w| w.is_visible());
+                if visible {
+                    self.failed(error, lbl.as_ref());
+                }
             }
             drop(hold);
         });
         window.close();
+    }
+}
+
+#[derive(Default)]
+struct ActionPending {
+    active: Cell<u64>,
+    next: Cell<u64>,
+}
+
+impl ActionPending {
+    fn is_busy(&self) -> bool {
+        self.active.get() != 0
+    }
+
+    fn begin(&self) -> u64 {
+        let token = self.next.get().wrapping_add(1).max(1);
+        self.next.set(token);
+        self.active.set(token);
+        token
+    }
+
+    fn finish(&self, token: u64) {
+        if self.active.get() == token {
+            self.active.set(0);
+        }
     }
 }
 
@@ -173,8 +190,8 @@ impl Confirmation {
     }
 }
 
-fn activate(app: &gtk::Application, pending: &Rc<Cell<u64>>, daemon: bool) {
-    if pending.get() != 0 {
+fn activate(app: &gtk::Application, pending: &Rc<ActionPending>, daemon: bool) {
+    if pending.is_busy() {
         return;
     }
     if let Some(window) = app.windows().first() {
@@ -219,7 +236,7 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<u64>>, daemon: bool) {
             #[strong]
             pending,
             move |button| {
-                if window.is_visible() && pending.get() == 0 && confirmation.confirmed(action, button) {
+                if window.is_visible() && !pending.is_busy() && confirmation.confirmed(action, button) {
                     status_click.set_visible(false);
                     action.run(&window, pending.clone(), &status_click);
                 }
@@ -239,15 +256,18 @@ fn activate(app: &gtk::Application, pending: &Rc<Cell<u64>>, daemon: bool) {
         glib::Propagation::Proceed
     });
     window.add_controller(keys);
+    let status_hide = status_label.clone();
     window.connect_hide(move |_| {
         confirmation.cancel();
+        status_hide.set_text("");
+        status_hide.set_visible(false);
     });
     plume::watch_popup_style(&window, "power", "power-menu", 224, 12, |_| {});
     window.set_visible(true);
 }
 
 fn main() -> glib::ExitCode {
-    let pending = Rc::new(Cell::new(0u64));
+    let pending = Rc::new(ActionPending::default());
     plume::run_popup(APP_ID, "plume-power", move |app, daemon| {
         activate(app, &pending, daemon);
     })

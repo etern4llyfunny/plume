@@ -1,6 +1,6 @@
 //! Mako notification center & Do Not Disturb switch (pure Rust replacement for `plume-notifications.c`).
 
-use crate::{label, query, ui};
+use crate::{label, query, query_always, ui};
 use gtk::{gio, glib, pango, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -65,7 +65,7 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
         let st_done = status_toggle.clone();
         let epoch_done = epoch_toggle.clone();
         let busy_done = busy_toggle.clone();
-        query(
+        query_always(
             sw,
             &[
                 "makoctl",
@@ -73,8 +73,18 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
                 if state { "-a" } else { "-r" },
                 "do-not-disturb",
             ],
-            move |_| {
+            move |output, rooted| {
                 busy_done.set(false);
+                if !rooted {
+                    return;
+                }
+                if output.is_none() {
+                    sw_done.set_sensitive(false);
+                    sw_done.set_active(!state);
+                    sw_done.set_sensitive(true);
+                    st_done.set_text("Не удалось переключить режим");
+                    return;
+                }
                 read_quiet(&sw_done, &st_done, &epoch_done, &busy_done);
             },
         );
@@ -83,9 +93,10 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
     let connected = Rc::new(Cell::new(false));
     let status_map = status.clone();
     toggle.connect_map(move |sw| {
-        if !connected.replace(true)
+        if !connected.get()
             && let Some(root) = sw.root().and_downcast::<gtk::Window>()
         {
+            connected.set(true);
             let sw_weak = sw.downgrade();
             let st_weak = status_map.downgrade();
             let epoch_win = epoch.clone();
@@ -106,7 +117,7 @@ pub fn quiet_switch(status: &gtk::Label) -> gtk::Widget {
 }
 
 struct Center {
-    view: gtk::Box,
+    view: glib::WeakRef<gtk::Box>,
     list: gtk::Box,
     empty: gtk::Label,
     restore: gtk::Button,
@@ -118,8 +129,8 @@ struct Center {
     again: Cell<bool>,
 }
 
-fn message_label(value: &str, style: &str, lines: i32) -> gtk::Label {
-    let plain = if value.len() < 65536 {
+fn message_label(value: &str, style: &str, lines: i32, allow_markup: bool) -> gtk::Label {
+    let plain = if allow_markup && value.len() < 65536 {
         pango::parse_markup(value, '\0')
             .ok()
             .map(|(_, text, _)| text.to_string())
@@ -158,13 +169,15 @@ fn action_button(
             args.push("-a");
         }
         let weak_done = Rc::downgrade(&center);
-        query(&center.view, &args, move |_| {
-            if let Some(center) = weak_done.upgrade() {
-                refresh(&center);
-            }
-        });
+        if let Some(view) = center.view.upgrade() {
+            query(&view, &args, move |_| {
+                if let Some(center) = weak_done.upgrade() {
+                    refresh(&center);
+                }
+            });
+        }
         if action == "invoke"
-            && let Some(root) = center.view.root().and_downcast::<gtk::Window>()
+            && let Some(root) = center.view.upgrade().and_then(|v| v.root()).and_downcast::<gtk::Window>()
         {
             root.close();
         }
@@ -199,7 +212,7 @@ fn append_message(center: &Rc<Center>, item: &glib::Variant, active: bool) {
     } else {
         app.as_str()
     };
-    head.append(&message_label(app_name, "plume-muted", 1));
+    head.append(&message_label(app_name, "plume-muted", 1, false));
     if active && id != 0 {
         let dict = glib::VariantDict::new(Some(item));
         if let Some(actions) = dict.lookup_value("actions", Some(glib::VariantTy::new("a{ss}").unwrap()))
@@ -229,10 +242,10 @@ fn append_message(center: &Rc<Center>, item: &glib::Variant, active: bool) {
     }
     card.append(&head);
     if !summary.is_empty() {
-        card.append(&message_label(&summary, "plume-title", 2));
+        card.append(&message_label(&summary, "plume-title", 2, false));
     }
     if !body.is_empty() {
-        card.append(&message_label(&body, "notice-body", 4));
+        card.append(&message_label(&body, "notice-body", 4, true));
     }
     center.list.append(&card);
 }
@@ -303,7 +316,7 @@ fn refresh(center: &Rc<Center>) {
                     let reply = hist_res.ok();
                     center_done.loading.set(false);
                     let active_var = center_done.active.borrow_mut().take();
-                    if center_done.view.root().is_none() {
+                    if center_done.view.upgrade().is_none_or(|v| v.root().is_none()) {
                         center_done.again.set(false);
                         return;
                     }
@@ -355,8 +368,10 @@ pub fn notification_list() -> gtk::Widget {
     restore.set_sensitive(false);
     dismiss.set_sensitive(false);
 
+    let view_weak = glib::WeakRef::new();
+    view_weak.set(Some(&view));
     let center = Rc::new(Center {
-        view: view.clone(),
+        view: view_weak,
         list: list.clone(),
         empty: empty.clone(),
         restore: restore.clone(),
@@ -370,9 +385,11 @@ pub fn notification_list() -> gtk::Widget {
 
     let weak_r = Rc::downgrade(&center);
     restore.connect_clicked(move |_| {
-        if let Some(c) = weak_r.upgrade() {
+        if let Some(c) = weak_r.upgrade()
+            && let Some(view) = c.view.upgrade()
+        {
             let weak_done = Rc::downgrade(&c);
-            query(&c.view, &["makoctl", "restore"], move |_| {
+            query(&view, &["makoctl", "restore"], move |_| {
                 if let Some(c) = weak_done.upgrade() {
                     refresh(&c);
                 }
@@ -381,9 +398,11 @@ pub fn notification_list() -> gtk::Widget {
     });
     let weak_d = Rc::downgrade(&center);
     dismiss.connect_clicked(move |_| {
-        if let Some(c) = weak_d.upgrade() {
+        if let Some(c) = weak_d.upgrade()
+            && let Some(view) = c.view.upgrade()
+        {
             let weak_done = Rc::downgrade(&c);
-            query(&c.view, &["makoctl", "dismiss", "-a"], move |_| {
+            query(&view, &["makoctl", "dismiss", "-a"], move |_| {
                 if let Some(c) = weak_done.upgrade() {
                     refresh(&c);
                 }
@@ -416,7 +435,7 @@ pub fn notification_list() -> gtk::Widget {
             gio::DBusSignalFlags::NONE,
             move |_| {
                 if let Some(c) = weak.upgrade()
-                    && c.view.is_mapped()
+                    && c.view.upgrade().is_some_and(|v| v.is_mapped())
                 {
                     refresh(&c);
                 }

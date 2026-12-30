@@ -25,6 +25,7 @@ const NM_802_11_AP_SEC_KEY_MGMT_802_1X: u32 = 512;
 const NM_802_11_AP_SEC_KEY_MGMT_SAE: u32 = 1024;
 const NM_802_11_AP_SEC_KEY_MGMT_OWE: u32 = 2048;
 const NM_802_11_AP_SEC_KEY_MGMT_OWE_TM: u32 = 4096;
+const NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192: u32 = 8192;
 
 const NM_DEVICE_STATE_UNKNOWN: i32 = 0;
 const NM_DEVICE_STATE_DISCONNECTED: i32 = 30;
@@ -195,6 +196,9 @@ unsafe fn ptr_array_objs(arr: *const GPtrArray) -> Vec<Obj> {
     }
     let len = unsafe { (*arr).len as usize };
     let pdata = unsafe { (*arr).pdata as *const *mut GObject };
+    if pdata.is_null() {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         if let Some(obj) = unsafe { Obj::from_none(*pdata.add(i)) } {
@@ -236,7 +240,7 @@ fn security_label(ap: &Obj) -> &'static str {
     let rsn = unsafe { nm_access_point_get_rsn_flags(ap.ptr()) };
     let wpa = unsafe { nm_access_point_get_wpa_flags(ap.ptr()) };
     let flags = rsn | wpa;
-    if flags & NM_802_11_AP_SEC_KEY_MGMT_802_1X != 0 {
+    if flags & (NM_802_11_AP_SEC_KEY_MGMT_802_1X | NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192) != 0 {
         return "Корпоративная";
     }
     if flags & NM_802_11_AP_SEC_KEY_MGMT_SAE != 0 {
@@ -256,7 +260,7 @@ fn security_label(ap: &Obj) -> &'static str {
 }
 
 struct Network {
-    root: gtk::Box,
+    root: glib::WeakRef<gtk::Box>,
     list: gtk::Box,
     power: Option<gtk::Switch>,
     refresh: gtk::Button,
@@ -268,6 +272,7 @@ struct Network {
     client: RefCell<Option<Obj>>,
     adapter: RefCell<Option<Obj>>,
     adapter_signals: RefCell<Vec<glib::SignalHandlerId>>,
+    device_signals: RefCell<Vec<(Obj, Vec<glib::SignalHandlerId>)>>,
     pending: RefCell<Option<Obj>>,
     wireless: bool,
     compact: bool,
@@ -280,6 +285,11 @@ impl Drop for Network {
     fn drop(&mut self) {
         if let Some(id) = self.refresh_id.borrow_mut().take() {
             id.remove();
+        }
+        for (obj, ids) in self.device_signals.borrow_mut().drain(..) {
+            for id in ids {
+                obj.0.disconnect(id);
+            }
         }
     }
 }
@@ -328,7 +338,7 @@ impl Network {
 
     fn finish(self: &Rc<Self>, error: Option<glib::Error>) {
         self.set_busy(false);
-        if self.root.root().is_some() {
+        if self.root.upgrade().is_some_and(|r| r.root().is_some()) {
             self.render();
             if let Some(err) = error {
                 self.set_message(Some(err.message()));
@@ -358,8 +368,9 @@ impl Network {
     fn disconnect_button(self: &Rc<Self>, active: Option<Obj>) -> Option<gtk::Button> {
         let active = active?;
         let button = gtk::Button::with_label("Отключить");
-        let net = self.clone();
+        let net = Rc::downgrade(self);
         button.connect_clicked(move |_| {
+            let Some(net) = net.upgrade() else { return };
             if net.busy.get() {
                 return;
             }
@@ -420,8 +431,13 @@ impl Network {
         let flags = unsafe {
             nm_access_point_get_rsn_flags(ap.ptr()) | nm_access_point_get_wpa_flags(ap.ptr())
         };
-        let personal = (flags & (NM_802_11_AP_SEC_KEY_MGMT_PSK | NM_802_11_AP_SEC_KEY_MGMT_SAE)) != 0;
-        let owe = (flags & (NM_802_11_AP_SEC_KEY_MGMT_OWE | NM_802_11_AP_SEC_KEY_MGMT_OWE_TM)) != 0;
+        let enterprise = (flags
+            & (NM_802_11_AP_SEC_KEY_MGMT_802_1X | NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192))
+            != 0;
+        let personal = !enterprise
+            && (flags & (NM_802_11_AP_SEC_KEY_MGMT_PSK | NM_802_11_AP_SEC_KEY_MGMT_SAE)) != 0;
+        let owe = !enterprise
+            && (flags & (NM_802_11_AP_SEC_KEY_MGMT_OWE | NM_802_11_AP_SEC_KEY_MGMT_OWE_TM)) != 0;
         let privacy = unsafe { nm_access_point_get_flags(ap.ptr()) } & NM_802_11_AP_FLAGS_PRIVACY != 0;
         if !personal && !owe && (flags != 0 || privacy) {
             self.set_message(Some(
@@ -449,6 +465,10 @@ impl Network {
             let connection = nm_simple_connection_new();
             let wireless = nm_setting_wireless_new();
             let ssid = nm_access_point_get_ssid(ap.ptr());
+            if ssid.is_null() {
+                glib::gobject_ffi::g_object_unref(connection);
+                return;
+            }
             let wireless_obj: glib::Object = from_glib_none(wireless);
             let ssid_bytes: glib::Bytes = from_glib_none(ssid);
             wireless_obj.set_property("ssid", ssid_bytes);
@@ -457,7 +477,12 @@ impl Network {
             if personal || owe {
                 let security = nm_setting_wireless_security_new();
                 let security_obj: glib::Object = from_glib_none(security);
-                let method = if flags & NM_802_11_AP_SEC_KEY_MGMT_SAE != 0 {
+                let has_psk = (flags & NM_802_11_AP_SEC_KEY_MGMT_PSK) != 0;
+                let has_sae = (flags & NM_802_11_AP_SEC_KEY_MGMT_SAE) != 0;
+                let raw_hex_psk = password.is_some_and(|pw| {
+                    pw.len() == 64 && pw.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                let method = if has_sae && !(has_psk && raw_hex_psk) {
                     "sae"
                 } else if personal {
                     "wpa-psk"
@@ -566,9 +591,13 @@ impl Network {
                 self.disconnect_button(active_conn)
             } else {
                 let btn = gtk::Button::with_label("Подключить");
-                let net = self.clone();
+                let net = Rc::downgrade(self);
                 let ap_c = ap.clone();
-                btn.connect_clicked(move |_| net.connect_network(&ap_c, None));
+                btn.connect_clicked(move |_| {
+                    if let Some(net) = net.upgrade() {
+                        net.connect_network(&ap_c, None);
+                    }
+                });
                 Some(btn)
             };
             let row = ui::device_row(icon, &name, Some(&detail), action.as_ref());
@@ -673,6 +702,11 @@ impl Network {
     }
 
     fn render_devices(self: &Rc<Self>, running: bool) {
+        for (obj, ids) in self.device_signals.borrow_mut().drain(..) {
+            for id in ids {
+                obj.0.disconnect(id);
+            }
+        }
         let wifi_type = unsafe { nm_device_wifi_get_type() };
         let eth_type = unsafe { nm_device_ethernet_get_type() };
         let devices = if running {
@@ -684,7 +718,13 @@ impl Network {
         } else {
             Vec::new()
         };
+        let mut watched = Vec::new();
         for dev in devices {
+            let mut dev_ids = Vec::new();
+            for prop in ["state", "active-connection", "ip4-config", "ip6-config"] {
+                dev_ids.push(self.watch_obj(&dev, prop));
+            }
+            watched.push((dev.clone(), dev_ids));
             let iface_ptr = unsafe { nm_device_get_iface(dev.ptr()) };
             if iface_ptr.is_null() {
                 continue;
@@ -707,16 +747,32 @@ impl Network {
                 }
                 let addrs = unsafe { nm_ip_config_get_addresses(ip) };
                 if !addrs.is_null() && unsafe { (*addrs).len } > 0 {
-                    let first = unsafe { *(*addrs).pdata };
+                    let pdata = unsafe { (*addrs).pdata };
+                    if pdata.is_null() {
+                        return None;
+                    }
+                    let first = unsafe { *pdata };
+                    if first.is_null() {
+                        return None;
+                    }
                     let p = unsafe { nm_ip_address_get_address(first) };
                     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
                 } else {
                     None
                 }
             };
-            let ip4 = unsafe { nm_device_get_ip4_config(dev.ptr()) };
-            let address = first_ip_addr(ip4)
-                .or_else(|| first_ip_addr(unsafe { nm_device_get_ip6_config(dev.ptr()) }));
+            let ip4 = unsafe { Obj::from_none(nm_device_get_ip4_config(dev.ptr())) };
+            let ip6 = unsafe { Obj::from_none(nm_device_get_ip6_config(dev.ptr())) };
+            if let Some(ref cfg) = ip4 {
+                watched.push((cfg.clone(), vec![self.watch_obj(cfg, "addresses")]));
+            }
+            if let Some(ref cfg) = ip6 {
+                watched.push((cfg.clone(), vec![self.watch_obj(cfg, "addresses")]));
+            }
+            let address = ip4
+                .as_ref()
+                .and_then(|c| first_ip_addr(c.ptr()))
+                .or_else(|| ip6.as_ref().and_then(|c| first_ip_addr(c.ptr())));
             let desc = address.as_deref().unwrap_or(if active.is_some() {
                 "Подключение…"
             } else {
@@ -738,6 +794,7 @@ impl Network {
             let row = ui::device_row(icon, &title, Some(&details), btn.as_ref());
             self.list.append(&row);
         }
+        *self.device_signals.borrow_mut() = watched;
         self.status.set_text(if !running {
             "NetworkManager недоступен"
         } else if self.list.first_child().is_some() {
@@ -800,7 +857,8 @@ unsafe extern "C" fn client_ready_cb(
     data: *mut c_void,
 ) {
     let net = unsafe { *Box::from_raw(data.cast::<Rc<Network>>()) };
-    let client = unsafe { Obj::from_full(nm_client_new_finish(result, ptr::null_mut())) };
+    let mut err = ptr::null_mut();
+    let client = unsafe { Obj::from_full(nm_client_new_finish(result, &mut err)) };
     if let Some(ref c) = client {
         for prop in [
             "nm-running",
@@ -814,7 +872,7 @@ unsafe extern "C" fn client_ready_cb(
         }
     }
     *net.client.borrow_mut() = client;
-    net.finish(None);
+    net.finish(unsafe { take_error(err) });
 }
 
 unsafe extern "C" fn toggled_cb(
@@ -953,8 +1011,10 @@ pub fn widget(wireless: bool, compact: bool) -> gtk::Widget {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.append(&list);
 
+    let root_weak = glib::WeakRef::new();
+    root_weak.set(Some(&root));
     let net = Rc::new(Network {
-        root: root.clone(),
+        root: root_weak,
         list,
         power: power.clone(),
         refresh: refresh.clone(),
@@ -966,6 +1026,7 @@ pub fn widget(wireless: bool, compact: bool) -> gtk::Widget {
         client: RefCell::new(None),
         adapter: RefCell::new(None),
         adapter_signals: RefCell::new(Vec::new()),
+        device_signals: RefCell::new(Vec::new()),
         pending: RefCell::new(None),
         wireless,
         compact,

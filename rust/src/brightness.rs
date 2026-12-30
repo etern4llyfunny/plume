@@ -1,7 +1,7 @@
 //! Backlight brightness slider (pure Rust replacement for `plume-brightness.c`).
 
-use crate::{label, query};
-use gtk::{glib, prelude::*};
+use crate::{label, query, query_always};
+use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -24,7 +24,7 @@ pub fn percent(output: &str) -> Option<i32> {
 }
 
 struct Brightness {
-    bx: gtk::Box,
+    bx: glib::WeakRef<gtk::Box>,
     scale: gtk::Scale,
     value: gtk::Label,
     error: gtk::Label,
@@ -32,6 +32,7 @@ struct Brightness {
     syncing: Cell<bool>,
     saving: Cell<bool>,
     changed: Cell<bool>,
+    last_percent: Cell<Option<i32>>,
 }
 
 impl Drop for Brightness {
@@ -51,10 +52,13 @@ impl Brightness {
         let Some(pct) = output.and_then(percent) else {
             return;
         };
+        self.last_percent.set(Some(pct));
         self.syncing.set(true);
         self.scale.set_value(f64::from(pct));
         self.show(pct);
-        self.bx.set_visible(true);
+        if let Some(bx) = self.bx.upgrade() {
+            bx.set_visible(true);
+        }
         self.syncing.set(false);
     }
 
@@ -65,24 +69,55 @@ impl Brightness {
         let pct = self.scale.value().round() as i32;
         let value = format!("{pct}%");
         let weak = Rc::downgrade(self);
-        query(
+        query_always(
             &self.scale,
             &["brightnessctl", "-c", "backlight", "-m", "set", &value],
-            move |output| {
+            move |output, rooted| {
                 let Some(light) = weak.upgrade() else {
                     return;
                 };
                 light.saving.set(false);
                 if light.changed.get() {
-                    light.apply();
+                    if rooted {
+                        light.apply();
+                    } else {
+                        light.flush_detached();
+                    }
                     return;
                 }
-                light
-                    .error
-                    .set_visible(output.as_deref().and_then(percent).is_none());
-                light.read_level(output.as_deref());
+                if !rooted {
+                    return;
+                }
+                let ok = output.as_deref().and_then(percent).is_some();
+                light.error.set_visible(!ok);
+                if ok {
+                    light.read_level(output.as_deref());
+                } else if let Some(prev) = light.last_percent.get() {
+                    light.syncing.set(true);
+                    light.scale.set_value(f64::from(prev));
+                    light.show(prev);
+                    light.syncing.set(false);
+                }
             },
         );
+    }
+
+    fn flush_detached(&self) {
+        self.changed.set(false);
+        let pct = self.scale.value().round() as i32;
+        let value = format!("{pct}%");
+        let launcher = gio::SubprocessLauncher::new(
+            gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+        );
+        let args = [
+            std::ffi::OsStr::new("brightnessctl"),
+            std::ffi::OsStr::new("-c"),
+            std::ffi::OsStr::new("backlight"),
+            std::ffi::OsStr::new("-m"),
+            std::ffi::OsStr::new("set"),
+            std::ffi::OsStr::new(&value),
+        ];
+        let _ = launcher.spawn(&args);
     }
 }
 
@@ -115,8 +150,10 @@ pub fn widget(compact: bool) -> gtk::Widget {
     error.set_visible(false);
     bx.append(&error);
 
+    let bx_weak = glib::WeakRef::new();
+    bx_weak.set(Some(&bx));
     let light = Rc::new(Brightness {
-        bx: bx.clone(),
+        bx: bx_weak,
         scale: scale.clone(),
         value,
         error,
@@ -124,6 +161,7 @@ pub fn widget(compact: bool) -> gtk::Widget {
         syncing: Cell::new(false),
         saving: Cell::new(false),
         changed: Cell::new(false),
+        last_percent: Cell::new(None),
     });
 
     let weak_ch = Rc::downgrade(&light);
@@ -155,8 +193,12 @@ pub fn widget(compact: bool) -> gtk::Widget {
         if let Some(id) = light.pending.borrow_mut().take() {
             id.remove();
         }
-        if !light.saving.get() && light.changed.get() {
-            light.apply();
+        if light.changed.get() {
+            if light.saving.get() {
+                light.flush_detached();
+            } else {
+                light.apply();
+            }
         }
     });
 

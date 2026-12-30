@@ -8,12 +8,11 @@ use plume::{
         root_dir, run_command_timeout, safe_logo_extension, write_bytes_changed, write_changed,
     },
 };
-use rustix::fs::{FlockOperation, flock};
 use std::{
     collections::{HashMap, HashSet},
     env,
     ffi::{CStr, c_char, c_int},
-    fs::{self, OpenOptions},
+    fs,
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -240,9 +239,19 @@ fn scale_px_values(css: &str, scale: f64) -> String {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
+            if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
             if bytes.get(i..i + 2) == Some(b"px") {
-                let num: f64 = css[start..i].parse().unwrap_or(1.0);
-                let scaled = (num * scale).round().max(1.0) as i64;
+                let num: f64 = css[start..i].parse().unwrap_or(0.0);
+                let scaled = if num == 0.0 {
+                    0
+                } else {
+                    (num * scale).round().max(1.0) as i64
+                };
                 out.push_str(&format!("{scaled}px"));
                 i += 2;
             } else {
@@ -281,7 +290,9 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
     let dir = rt.join("waybar");
     let _ = fs::create_dir_all(&dir);
     let cfg = &panel.cfg;
-    let mut css = fs::read_to_string(root_dir().join("config/waybar/style.css")).unwrap_or_default();
+    let Ok(mut css) = fs::read_to_string(root_dir().join("config/waybar/style.css")) else {
+        return false;
+    };
 
     let base_hex = if cfg.bg_color.is_empty() { pal(p, "base", "#16181c") } else { cfg.bg_color.as_str() };
     let border_hex = if cfg.border_color.is_empty() { pal(p, "border", "#383c43") } else { cfg.border_color.as_str() };
@@ -319,9 +330,9 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
     }
     let font_fam = if cfg.font_family.is_empty() { pal(p, "family", "Adwaita Sans") } else { cfg.font_family.as_str() };
     let font_px = if cfg.font_size > 0 { cfg.font_size.to_string() } else { pal(p, "pixels", "14").to_owned() };
-    css = css.replace("\"Adwaita Sans\"", &format!("\"{font_fam}\""));
     css = css.replace("font-size: 14px;", &format!("font-size: {font_px}px;"));
     css = scale_px_values(&css, (cfg.scale as f64) / 100.0);
+    css = css.replace("\"Adwaita Sans\"", &format!("\"{font_fam}\""));
 
     // Extra Plume panel customization rules (styles, islands, radii, module padding, typography, new modules).
     let scale_f = cfg.scale as f64 / 100.0;
@@ -424,10 +435,11 @@ fn write_waybar_css(rt: &Path, p: &HashMap<String, String>, panel: &PanelCfg) ->
 
     match cfg.ws_active.as_str() {
         "pill" => {
-            extra.push_str(
-                "#custom-ws1.active, #custom-ws2.active, #custom-ws3.active, #custom-ws4.active, #custom-ws5.active { \
-                 background-image: none; background-color: @accent; color: #ffffff; }\n",
-            );
+            let text_on_accent = selection_text(accent_hex);
+            extra.push_str(&format!(
+                "#custom-ws1.active, #custom-ws2.active, #custom-ws3.active, #custom-ws4.active, #custom-ws5.active {{ \
+                 background-image: none; background-color: @accent; color: {text_on_accent}; }}\n"
+            ));
         }
         "outline" => {
             extra.push_str(
@@ -621,10 +633,17 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
     }
 
     if !cfg.launcher_text.is_empty() {
+        let escaped_fmt = cfg
+            .launcher_text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('{', "{{")
+            .replace('}', "}}");
         config.insert(
             "custom/launcher-text",
             Value::obj(vec![
-                ("format", Value::Str(cfg.launcher_text.clone())),
+                ("format", Value::Str(escaped_fmt)),
                 ("on-click", Value::Str("plume-launcher".to_owned())),
                 ("tooltip", Value::Bool(false)),
             ]),
@@ -718,7 +737,35 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
             }
         };
         clock.insert("format", Value::Str(fmt));
-        if cfg.clock_style == "seconds" || cfg.clock_style == "full" {
+        let custom_secs = cfg.clock_style == "custom" && {
+            let bytes = cfg.clock_format.as_bytes();
+            let mut i = 0usize;
+            let mut has = false;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'%' {
+                        i += 1;
+                        continue;
+                    }
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_digit()
+                            || matches!(bytes[i], b'-' | b'_' | b'0' | b'^' | b'#' | b'E' | b'O'))
+                    {
+                        i += 1;
+                    }
+                    if i < bytes.len()
+                        && matches!(bytes[i], b'S' | b's' | b'T' | b'X' | b'r' | b'c' | b'+')
+                    {
+                        has = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            has
+        };
+        if cfg.clock_style == "seconds" || cfg.clock_style == "full" || custom_secs {
             clock.insert("interval", Value::Int(1));
         } else {
             clock.insert("interval", Value::Int(60));
@@ -843,8 +890,7 @@ fn write_waybar_config(rt: &Path, panel: &PanelCfg, logo_path: &Path) -> bool {
     }
 
     let updated = config.to_pretty_string();
-    let _ = write_changed(&path, &updated);
-    updated != previous_normalized
+    write_changed(&path, &updated).unwrap_or(false) && updated != previous_normalized
 }
 
 fn write_gtk_themes(rt: &Path, p: &HashMap<String, String>) {
@@ -1077,7 +1123,9 @@ fn mako_hex_alpha(hex: &str, opacity_pct: i64) -> String {
 fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
     let dir = rt.join("mako");
     let _ = fs::create_dir_all(&dir);
-    let cfg = fs::read_to_string(root_dir().join("config/mako/config")).unwrap_or_default();
+    let Ok(cfg) = fs::read_to_string(root_dir().join("config/mako/config")) else {
+        return false;
+    };
     let prefs = preferences("notifications.ini");
     let anchor = prefs
         .get("anchor")
@@ -1238,10 +1286,7 @@ fn main() -> ExitCode {
     }
     let rt = PathBuf::from(rt_env);
     let lock_path = rt.join("config.lock");
-    let lock_file = OpenOptions::new().create(true).append(true).open(&lock_path);
-    if let Ok(ref f) = lock_file {
-        let _ = flock(f, FlockOperation::LockExclusive);
-    }
+    let _lock_file = plume::runtime::open_lock_file(&lock_path).ok();
     if input_only {
         let _ = configure_wayfire(&rt, None, true, false);
     } else if keybindings_only {

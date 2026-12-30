@@ -89,11 +89,7 @@ pub fn read_pins() -> Vec<String> {
     let mut ids = Vec::new();
     for line in content.split('\n') {
         let id = line.trim();
-        if !id.is_empty()
-            && !id.contains('/')
-            && id.ends_with(".desktop")
-            && !ids.iter().any(|existing| existing == id)
-        {
+        if valid_id(id) && !ids.iter().any(|existing| existing == id) {
             ids.push(id.to_owned());
         }
     }
@@ -107,6 +103,11 @@ pub fn toggle_pin(id: &str) -> Result<(), glib::Error> {
             "Неверный идентификатор приложения",
         ));
     }
+    let dir = glib::user_config_dir().join("plume");
+    ui::ensure_dir_0700(&dir)?;
+    let _lock = crate::runtime::open_lock_file(&dir.join(".pinned.lock")).map_err(|e| {
+        glib::Error::new(gio::IOErrorEnum::Failed, &e.to_string())
+    })?;
     let mut ids = read_pins();
     if let Some(pos) = ids.iter().position(|existing| existing == id) {
         ids.remove(pos);
@@ -118,8 +119,6 @@ pub fn toggle_pin(id: &str) -> Result<(), glib::Error> {
         text.push_str(item);
         text.push('\n');
     }
-    let dir = glib::user_config_dir().join("plume");
-    ui::ensure_dir_0700(&dir)?;
     ui::atomic_write_0600(&dir.join("pinned"), text.as_bytes())
 }
 

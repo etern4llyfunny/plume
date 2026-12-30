@@ -479,6 +479,7 @@ impl<'a> Parser<'a> {
         self.depth += 1;
         self.pos += 1; // '{'
         let mut entries: Vec<(String, Value)> = Vec::new();
+        let mut index: Option<std::collections::HashMap<String, usize>> = None;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -493,7 +494,24 @@ impl<'a> Parser<'a> {
                 return Err("expected ':'".to_owned());
             }
             let val = self.parse_value()?;
-            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
+            if entries.len() >= 16 && index.is_none() {
+                index = Some(
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (k, _))| (k.clone(), i))
+                        .collect(),
+                );
+            }
+            if let Some(map) = index.as_mut() {
+                if let Some(&idx) = map.get(&key) {
+                    entries[idx].1 = val;
+                } else {
+                    let idx = entries.len();
+                    map.insert(key.clone(), idx);
+                    entries.push((key, val));
+                }
+            } else if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
                 *existing = val;
             } else {
                 entries.push((key, val));
