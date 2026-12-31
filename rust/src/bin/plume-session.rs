@@ -367,10 +367,12 @@ fn main() -> ExitCode {
 
     if command_exists("gsettings") {
         if has_gsettings_schema("org.gnome.desktop.wm.preferences") {
+            let style_id = read_plume_pref(&cfg.join("theme.ini"), "style", "plume");
+            let spec = plume::style::style_spec(plume::style::normalize_style(Some(&style_id)));
             set_gsetting(
                 "org.gnome.desktop.wm.preferences",
                 "button-layout",
-                ":minimize,maximize,close",
+                plume::style::gtk_button_layout(spec),
             );
         }
         if has_gsettings_schema("org.gnome.desktop.interface") {

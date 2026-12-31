@@ -1,6 +1,6 @@
 //! Dock layer-shell configuration and autohide edge trigger.
 
-use gtk::{Orientation, PolicyType, PositionType, gdk, gio, glib, prelude::*};
+use gtk::{Align, Orientation, PolicyType, PositionType, gdk, gio, glib, prelude::*};
 use plume::panel::{PanelConfig, dock_edge_for, parse_panel_ini};
 use std::{
     env,
@@ -18,10 +18,39 @@ pub enum Edge {
     Bottom = 3,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DockShape {
+    #[default]
+    Auto,
+    Pill,
+    Rounded,
+    Sharp,
+    Flat,
+}
+
+impl DockShape {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "pill" => Self::Pill,
+            "rounded" => Self::Rounded,
+            "sharp" => Self::Sharp,
+            "flat" => Self::Flat,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn is_flat(self) -> bool {
+        self == Self::Flat
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DockConfig {
     pub enabled: bool,
     pub edge: Edge,
+    pub shape: DockShape,
+    pub radius: i32,
+    pub margin: i32,
     pub autohide: bool,
     pub icon_size: i32,
     pub opacity: u32,
@@ -125,22 +154,60 @@ impl Edge {
         bar: &gtk::Box,
         row: &gtk::Box,
         scroll: &gtk::ScrolledWindow,
+        shape: DockShape,
+        margin: i32,
     ) {
+        let vertical = self.vertical();
+        let flat = shape.is_flat();
+        window.set_resizable(flat);
+        window.set_default_size(0, 0);
         let win = window.upcast_ref::<gtk::Window>().as_ptr();
         // SAFETY: the window was initialized by init() before this call.
         unsafe {
             if gtk_layer_is_supported() != 0 {
+                let (l, r, t, b) = if flat {
+                    match self {
+                        Self::Left => (true, false, true, true),
+                        Self::Right => (false, true, true, true),
+                        Self::Top => (true, true, true, false),
+                        Self::Bottom => (true, true, false, true),
+                    }
+                } else {
+                    (
+                        self == Self::Left,
+                        self == Self::Right,
+                        self == Self::Top,
+                        self == Self::Bottom,
+                    )
+                };
+                gtk_layer_set_anchor(win, Self::Left, l.into());
+                gtk_layer_set_anchor(win, Self::Right, r.into());
+                gtk_layer_set_anchor(win, Self::Top, t.into());
+                gtk_layer_set_anchor(win, Self::Bottom, b.into());
                 for edge in [Self::Left, Self::Right, Self::Top, Self::Bottom] {
-                    gtk_layer_set_anchor(win, edge, (self == edge).into());
                     gtk_layer_set_margin(win, edge, 0);
                 }
             }
         }
-        bar.set_margin_start(if self == Self::Left { 12 } else { 0 });
-        bar.set_margin_end(if self == Self::Right { 12 } else { 0 });
-        bar.set_margin_top(if self == Self::Top { 12 } else { 0 });
-        bar.set_margin_bottom(if self == Self::Bottom { 12 } else { 0 });
-        let vertical = self.vertical();
+        let edge_margin = if flat { 0 } else { margin.clamp(0, 24) };
+        bar.set_margin_start(if self == Self::Left { edge_margin } else { 0 });
+        bar.set_margin_end(if self == Self::Right { edge_margin } else { 0 });
+        bar.set_margin_top(if self == Self::Top { edge_margin } else { 0 });
+        bar.set_margin_bottom(if self == Self::Bottom { edge_margin } else { 0 });
+        bar.set_hexpand(flat && !vertical);
+        bar.set_vexpand(flat && vertical);
+        scroll.set_hexpand(flat && !vertical);
+        scroll.set_vexpand(flat && vertical);
+        scroll.set_halign(if flat && !vertical {
+            Align::Center
+        } else {
+            Align::Fill
+        });
+        scroll.set_valign(if flat && vertical {
+            Align::Center
+        } else {
+            Align::Fill
+        });
         let orientation = if vertical {
             Orientation::Vertical
         } else {
@@ -157,13 +224,14 @@ impl Edge {
             let area = monitor.geometry();
             (area.width(), area.height())
         });
+        let pad = if flat { 24 } else { 80 };
         if vertical {
             scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
             scroll.set_max_content_width(-1);
-            scroll.set_max_content_height((height - 80).max(96));
+            scroll.set_max_content_height((height - pad).max(96));
         } else {
             scroll.set_policy(PolicyType::Automatic, PolicyType::Never);
-            scroll.set_max_content_width((width - 80).max(96));
+            scroll.set_max_content_width((width - pad).max(96));
             scroll.set_max_content_height(-1);
         }
         scroll.set_propagate_natural_width(!vertical);
@@ -219,6 +287,9 @@ pub fn config_from_panel(cfg: &PanelConfig) -> DockConfig {
     DockConfig {
         enabled: cfg.dock_enabled,
         edge,
+        shape: DockShape::from_name(&cfg.dock_shape),
+        radius: cfg.dock_radius.clamp(0, 48) as i32,
+        margin: cfg.dock_margin.clamp(0, 24) as i32,
         autohide: cfg.dock_autohide,
         icon_size: cfg.dock_icon_size.clamp(24, 64) as i32,
         opacity: cfg.dock_opacity.clamp(20, 100) as u32,
@@ -254,16 +325,25 @@ mod tests {
     #[test]
     fn edge_is_opposite_panel_or_explicit_and_options_clamp() {
         let d = settings("");
-        assert_eq!((d.enabled, d.edge, d.autohide, d.icon_size, d.opacity), (true, Edge::Bottom, false, 32, 100));
+        assert_eq!(
+            (d.enabled, d.edge, d.shape, d.radius, d.margin, d.autohide, d.icon_size, d.opacity),
+            (true, Edge::Bottom, DockShape::Auto, 16, 12, false, 32, 100)
+        );
 
-        let custom = settings("position=left\ndock_position=top\ndock_enabled=false\ndock_autohide=true\ndock_icon_size=99\ndock_opacity=73");
-        assert_eq!((custom.enabled, custom.edge, custom.autohide, custom.icon_size, custom.opacity), (false, Edge::Top, true, 64, 73));
+        let custom = settings(
+            "position=left\ndock_position=top\ndock_shape=flat\ndock_radius=99\ndock_margin=40\ndock_enabled=false\ndock_autohide=true\ndock_icon_size=99\ndock_opacity=73",
+        );
+        assert_eq!(
+            (custom.enabled, custom.edge, custom.shape, custom.radius, custom.margin, custom.autohide, custom.icon_size, custom.opacity),
+            (false, Edge::Top, DockShape::Flat, 48, 24, true, 64, 73)
+        );
 
-        let opp = settings("position=left\nposition = right\ndock_opacity=73");
-        assert_eq!((opp.edge, opp.opacity), (Edge::Left, 73));
+        let opp = settings("position=left\nposition = right\ndock_shape=pill\ndock_opacity=73");
+        assert_eq!((opp.edge, opp.shape, opp.opacity), (Edge::Left, DockShape::Pill, 73));
 
         assert_eq!(settings("position=bottom\ndock_opacity=9").opacity, 20);
         assert_eq!(settings("position=left\ndock_opacity=-5").opacity, 100);
         assert_eq!(settings("dock_opacity = 101").opacity, 100);
+        assert_eq!(settings("dock_shape=unknown").shape, DockShape::Auto);
     }
 }

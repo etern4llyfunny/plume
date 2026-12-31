@@ -152,7 +152,7 @@ class ConfigTests(Sandbox):
         panel.parent.mkdir()
         panel.write_bytes((ROOT / "config/waybar/config.jsonc").read_bytes())
         self.panel = panel
-        self.command("gsettings", 'printf "%s\\n" "$*" > "$HOME/settings"')
+        self.command("gsettings", 'printf "%s\\n" "$*" >> "$HOME/settings"')
 
     def read_config(self):
         config = configparser.ConfigParser(interpolation=None)

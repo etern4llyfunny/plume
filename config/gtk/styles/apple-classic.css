@@ -1,0 +1,266 @@
+/* Apple Classic (macOS Sequoia / Sonoma HIG)
+ * Matte behind-window vibrancy (denser than Liquid Glass), 12pt squircle windows,
+ * 10pt cards, 6pt Aqua controls, classic segmented controls, traffic light buttons left.
+ */
+
+window.plume-app, window.pf-dialog, window.dialog {
+  background: @plume_bg;
+  color: @plume_fg;
+  border-radius: 12px;
+}
+window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen {
+  border-radius: 0;
+}
+
+.plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
+  min-height: 36px;
+  padding: 0 8px;
+  background: @plume_chrome_bg;
+  color: @plume_fg;
+  border-bottom: 1px solid alpha(@plume_fg, 0.09);
+  box-shadow: inset 0 1px 0 alpha(white, 0.10);
+}
+
+/* Traffic lights (12x12pt circles, 8pt gap) */
+.plume-app headerbar windowcontrols, headerbar windowcontrols {
+  padding: 0 4px;
+  border-spacing: 0;
+}
+.plume-app headerbar windowcontrols > button, headerbar windowcontrols > button {
+  min-width: 12px;
+  min-height: 12px;
+  padding: 0;
+  margin: 0 4px;
+  border-radius: 9999px;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+  box-shadow: none;
+  color: transparent;
+}
+.plume-app headerbar windowcontrols > button > image, headerbar windowcontrols > button > image {
+  -gtk-icon-size: 8px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  opacity: 0;
+}
+headerbar windowcontrols:hover > button > image { opacity: 0.72; color: #2b1812; }
+headerbar windowcontrols > button.close { background: #ff5f57; }
+headerbar windowcontrols > button.minimize { background: #febc2e; }
+headerbar windowcontrols > button.maximize { background: #28c840; }
+window:backdrop headerbar windowcontrols > button {
+  background: alpha(@plume_muted, 0.45);
+  border-color: transparent;
+}
+
+/* Vibrancy sidebar & floating popovers */
+.ps-sidebar, .pf-sidebar {
+  background: @plume_chrome_bg;
+  border-right: 1px solid alpha(@plume_fg, 0.09);
+}
+.plume-surface, popover.plume-dmenu > contents, popover.dock-menu > contents,
+.plume-app popover > contents, popover.pf-menu > contents {
+  background: @plume_chrome_bg;
+  border: 1px solid alpha(@plume_fg, 0.12);
+  border-radius: 12px;
+  box-shadow: inset 0 1px 0 alpha(white, 0.12);
+}
+.plume-app popover > contents, popover.pf-menu > contents,
+popover.plume-dmenu > contents, popover.dock-menu > contents {
+  border-radius: 10px;
+  padding: 5px;
+}
+tooltip {
+  background: @plume_chrome_bg;
+  border: 1px solid alpha(@plume_fg, 0.12);
+  border-radius: 6px;
+}
+
+/* Content cards */
+.ps-card, .pm-card, .pm-processes, .plume-section, .net-section,
+.audio-section, .cal-section, .plume-surface .notice {
+  background: @plume_card;
+  border: 1px solid alpha(@plume_fg, 0.08);
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+.ps-nav row, button.pf-place {
+  border-radius: 6px;
+  min-height: 28px;
+  padding: 3px 10px;
+}
+.ps-nav row:selected, button.pf-place.pf-active {
+  background: @plume_selection;
+  color: @plume_fg;
+}
+
+/* Crisp macOS Sequoia ease-out motion */
+button, .ps-nav row, .launcher list row, notebook tab, switch, switch slider,
+scale slider, checkbutton > check, checkbutton > radio {
+  transition: background-color 160ms cubic-bezier(0.25, 0.1, 0.25, 1),
+              color 160ms cubic-bezier(0.25, 0.1, 0.25, 1),
+              border-color 160ms cubic-bezier(0.25, 0.1, 0.25, 1);
+}
+
+/* Classic macOS 6pt push buttons (Aqua bevel) — including ALL GTK dialogs */
+.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
+.ps-page dropdown > button, .ps-page menubutton > button,
+.plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
+button.pm-kill, window.pf-dialog button.text-button,
+window.dialog button, window.dialog button.text-button,
+window.dialog headerbar button, window.dialog.message .dialog-action-area button,
+window.dialog .dialog-action-area button {
+  border-radius: 6px;
+  background: linear-gradient(180deg, alpha(white, 0.08), transparent), @plume_card;
+  color: @plume_fg;
+  border: 1px solid alpha(@plume_fg, 0.15);
+  box-shadow: inset 0 1px 0 alpha(white, 0.14), 0 1px 1px rgba(0, 0, 0, 0.08);
+  padding: 4px 12px;
+  min-height: 24px;
+}
+.plume-surface button:hover, button.ps-btn:hover, .plume-app dropdown > button:hover,
+window.dialog button:hover, window.dialog headerbar button:hover {
+  background: @plume_hover;
+}
+button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
+.plume-surface button.net-primary, window.pf-dialog button.suggested-action,
+window.dialog button.suggested-action, window.dialog button.default,
+window.dialog headerbar button.suggested-action,
+window.dialog.message .dialog-action-area button.default,
+button.suggested-action, button.default {
+  border-radius: 6px;
+  background: linear-gradient(180deg, alpha(white, 0.16), transparent), @plume_accent;
+  color: @plume_on_accent;
+  border-color: alpha(black, 0.12);
+  box-shadow: inset 0 1px 0 alpha(white, 0.24), 0 1px 2px alpha(@plume_accent, 0.30);
+}
+checkbutton > check {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 4px;
+  border: 1px solid alpha(@plume_fg, 0.25);
+  background: @plume_card;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.08);
+}
+checkbutton > check:checked {
+  background: @plume_accent;
+  border-color: @plume_accent;
+  color: @plume_on_accent;
+}
+checkbutton > radio {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 9999px;
+  border: 1px solid alpha(@plume_fg, 0.25);
+  background: @plume_card;
+}
+checkbutton > radio:checked {
+  border-color: @plume_accent;
+  border-width: 5px;
+  background: white;
+}
+.plume-surface button.plume-icon, button.plume-icon,
+.plume-surface button.plume-action, button.plume-action {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.plume-surface button.control-tile {
+  border-radius: 12px;
+  background: @plume_card;
+  border: 1px solid alpha(@plume_fg, 0.08);
+}
+.plume-surface button.control-tile.selected {
+  background: @plume_accent;
+  color: @plume_on_accent;
+  border-color: transparent;
+}
+.plume-surface button.control-tile.selected image,
+.plume-surface button.control-tile.selected .plume-muted {
+  color: @plume_on_accent;
+}
+
+entry, passwordentry, searchentry, .pf-path {
+  border-radius: 6px;
+  background: @plume_card;
+  border: 1px solid alpha(@plume_fg, 0.15);
+}
+.ps-modes {
+  border-radius: 7px;
+  background: alpha(@plume_fg, 0.08);
+  padding: 2px;
+}
+.ps-modes button {
+  border-radius: 5px;
+  min-height: 22px;
+}
+.ps-modes button:checked {
+  background: @plume_card;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+/* Classic macOS switches & sliders */
+.plume-surface switch, .ps-page switch {
+  min-width: 38px;
+  min-height: 20px;
+  padding: 2px;
+  border-radius: 9999px;
+}
+.plume-surface switch slider, .ps-page switch slider {
+  min-width: 18px;
+  min-height: 18px;
+}
+.plume-surface scale slider, .ps-page scale slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: -7px 0;
+  border-radius: 9999px;
+  background: white;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+/* macOS Dock — no outer shadow spread to prevent blur halo */
+.plume-dock-bar {
+  border: 1px solid alpha(@plume_fg, 0.14);
+  border-radius: 16px;
+  padding: 5px;
+  box-shadow: inset 0 1px 0 alpha(white, 0.12);
+}
+button.plume-dock-item { border-radius: 12px; }
+.plume-dock-dot {
+  min-width: 4px;
+  min-height: 4px;
+  border-radius: 9999px;
+  background: @plume_muted;
+}
+.active .plume-dock-dot {
+  min-width: 4px;
+  min-height: 4px;
+  background: @plume_fg;
+}
+
+.plume-app notebook > header tab, .pf-tab-holder { border-radius: 6px; }
+.plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
+  background-image: none;
+  background: @plume_card;
+  color: @plume_fg;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10);
+}
+.pf-window headerbar .pf-tab-holder.pf-tab-active button,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab-close {
+  color: @plume_fg;
+}
+.ps-keycap { border-radius: 5px; }
+button.ps-wall-item {
+  border-radius: 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 6px;
+  box-shadow: none;
+}
+button.ps-wall-item:hover {
+  background: @plume_hover;
+  border-color: alpha(@plume_fg, 0.12);
+}

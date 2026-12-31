@@ -874,9 +874,33 @@ fn set_appearance(config: &mut IniDoc, palette: &HashMap<String, String>) {
         .map(String::as_str)
         .unwrap_or("Adwaita Sans");
     let pixels = palette.get("pixels").map(String::as_str).unwrap_or("14");
+    let style_id = crate::style::normalize_style(palette.get("style").map(String::as_str));
+    let spec = crate::style::style_spec(style_id);
 
     config.set("core", "background_color", wayfire_color(base, "core"));
     config.set("scale", "title_font_size", pixels);
+
+    // Toggle Wayfire blur plugin dynamically based on active design language.
+    if let Some(plugins_raw) = config.get("core", "plugins").map(str::to_owned) {
+        let mut plugins: Vec<&str> = plugins_raw
+            .split_whitespace()
+            .filter(|p| *p != "blur")
+            .collect();
+        if spec.blur_enabled {
+            let insert_at = plugins
+                .iter()
+                .position(|p| *p == "plumedecor" || *p == "decoration" || *p == "gtkdecor")
+                .map_or(plugins.len(), |i| i + 1);
+            plugins.insert(insert_at, "blur");
+        }
+        config.set("core", "plugins", plugins.join(" "));
+    }
+    if spec.blur_enabled {
+        for (k, v) in crate::style::wayfire_blur_options(spec) {
+            config.set("blur", k, v);
+        }
+    }
+
     for section in ["plumedecor", "decoration", "gtkdecor"] {
         if !config.has_section(section) {
             continue;
@@ -888,7 +912,18 @@ fn set_appearance(config: &mut IniDoc, palette: &HashMap<String, String>) {
         if section == "plumedecor" {
             config.set(section, "font_size", pixels);
             config.set(section, "border_color", wayfire_color(border, section));
+            for (k, v) in crate::style::wayfire_decor_style_options(spec) {
+                config.set(section, k, v);
+            }
         }
+    }
+
+    // Apply style-specific Wayfire motion language (honoring reduce_motion accessibility setting).
+    let reduced = preferences("accessibility.ini")
+        .get("reduce_motion")
+        .is_some_and(|v| v == "true");
+    for (section, key, val) in crate::style::wayfire_animation_options(spec, reduced) {
+        config.set(section, key, val);
     }
 }
 
@@ -1138,12 +1173,13 @@ pub fn configure_wayfire(
         for (k, v) in inputs {
             config.set("input", &k, v);
         }
-        for section in ["animate", "grid", "scale", "expo", "vswitch", "switcher"] {
-            for (k, v) in template.section_items(section) {
-                if k.ends_with("duration") || (section == "switcher" && k == "speed") {
-                    config.set(section, k, if reduced { "0ms linear" } else { v.as_str() });
-                }
-            }
+        let theme_style = preferences("theme.ini")
+            .get("style")
+            .cloned()
+            .unwrap_or_default();
+        let spec = crate::style::style_spec(&theme_style);
+        for (section, key, val) in crate::style::wayfire_animation_options(spec, reduced) {
+            config.set(section, key, val);
         }
     }
 

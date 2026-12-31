@@ -21,6 +21,7 @@
 #include <wayfire/util.hpp>
 #include <wayfire/output-layout.hpp>
 #include <wayfire/render-manager.hpp>
+#include "plume-anim.hpp"
 extern "C" {
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -75,7 +76,19 @@ struct DecorOptions {
     wf::option_wrapper_t<int> corner_radius{"plumedecor/corner_radius"};
     wf::option_wrapper_t<std::string> shape_mask{"plumedecor/shape_mask"};
     wf::option_wrapper_t<int> shape_mask_rev{"plumedecor/shape_mask_rev"};
+    wf::option_wrapper_t<std::string> button_style{"plumedecor/button_style"};
+    wf::option_wrapper_t<std::string> button_side{"plumedecor/button_side"};
+    wf::option_wrapper_t<double> corner_power{"plumedecor/corner_power"};
+    wf::option_wrapper_t<std::string> rim_style{"plumedecor/rim_style"};
+    wf::option_wrapper_t<int> titlebar_alpha{"plumedecor/titlebar_alpha"};
+    wf::option_wrapper_t<std::string> border_style{"plumedecor/border_style"};
 };
+
+static int parse_rim_style(const std::string& raw) {
+    if (raw == "specular") return 1;
+    if (raw == "hairline") return 2;
+    return 0;
+}
 
 enum WindowShapeKind {
     SHAPE_SHARP = 0,
@@ -96,7 +109,7 @@ static bool is_settings_or_dialog(wayfire_toplevel_view view) {
     return app_id == "org.ouvert.plume.settings" || app_id == "plume-settings";
 }
 
-static bool point_in_rounded_rect(wf::pointf_t pt, wf::geometry_t box, double radius) {
+static bool point_in_rounded_rect(wf::pointf_t pt, wf::geometry_t box, double radius, double power) {
     double hw = box.width * 0.5;
     double hh = box.height * 0.5;
     double rr = std::clamp(radius, 0.0, std::min(hw, hh));
@@ -106,7 +119,11 @@ static bool point_in_rounded_rect(wf::pointf_t pt, wf::geometry_t box, double ra
     double qy = std::fabs(pt.y - cy) - (hh - rr);
     double ox = std::max(qx, 0.0);
     double oy = std::max(qy, 0.0);
-    double dist = std::hypot(ox, oy) + std::min(std::max(qx, qy), 0.0) - rr;
+    double p = std::clamp(power, 1.5, 8.0);
+    double corner_dist = (ox == 0.0 && oy == 0.0)
+        ? 0.0
+        : std::pow(std::pow(ox, p) + std::pow(oy, p), 1.0 / p);
+    double dist = corner_dist + std::min(std::max(qx, qy), 0.0) - rr;
     return dist <= 0.5;
 }
 
@@ -135,29 +152,73 @@ uniform highp vec4 u_box;
 uniform highp float u_alpha;
 uniform int u_mode;
 uniform highp float u_radius;
+uniform highp float u_corner_power;
+uniform int u_rim_style;
+uniform highp float u_is_light;
+uniform highp vec4 u_border_color;
 uniform sampler2D u_mask;
 
-float rounded_mask(vec2 p, vec4 b, float r) {
+float superellipse_sdf(vec2 p, vec4 b, float r, float power) {
     vec2 half_size = b.zw * 0.5;
     float rr = clamp(r, 0.0, min(half_size.x, half_size.y));
     vec2 q = abs(p - (b.xy + half_size)) - (half_size - vec2(rr));
-    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - rr;
-    return clamp(0.5 - dist, 0.0, 1.0);
+    vec2 o = max(q, vec2(0.0));
+    float cdist = 0.0;
+    if (o.x > 0.0 || o.y > 0.0) {
+        float pp = max(power, 1.5);
+        cdist = pow(pow(max(o.x, 0.0001), pp) + pow(max(o.y, 0.0001), pp), 1.0 / pp);
+    }
+    return cdist + min(max(q.x, q.y), 0.0) - rr;
 }
 
 void main() {
     vec4 col = get_pixel(v_uv);
     vec2 rel = (v_local - u_box.xy) / max(u_box.zw, vec2(1.0));
     float m = 1.0;
+    float dist = -10.0;
     if (u_mode == 0) {
         m = step(0.0, rel.x) * step(rel.x, 1.0) * step(0.0, rel.y) * step(rel.y, 1.0);
+        dist = -min(min(v_local.x - u_box.x, (u_box.x + u_box.z) - v_local.x),
+                    min(v_local.y - u_box.y, (u_box.y + u_box.w) - v_local.y));
     } else if (u_mode == 1) {
-        m = rounded_mask(v_local, u_box, u_radius);
+        dist = superellipse_sdf(v_local, u_box, u_radius, u_corner_power);
+        m = clamp(0.5 - dist, 0.0, 1.0);
     } else {
         if (rel.x < 0.0 || rel.x > 1.0 || rel.y < 0.0 || rel.y > 1.0) {
             m = 0.0;
         } else {
             m = texture2D(u_mask, rel).a;
+        }
+    }
+    if (u_mode == 1 && u_rim_style > 0 && m > 0.004) {
+        // Compute smooth outward contour normal via central differences (GLES 2.0 safe).
+        float gx = superellipse_sdf(v_local + vec2(0.5, 0.0), u_box, u_radius, u_corner_power)
+                 - superellipse_sdf(v_local - vec2(0.5, 0.0), u_box, u_radius, u_corner_power);
+        float gy = superellipse_sdf(v_local + vec2(0.0, 0.5), u_box, u_radius, u_corner_power)
+                 - superellipse_sdf(v_local - vec2(0.0, 0.5), u_box, u_radius, u_corner_power);
+        vec2 n = normalize(vec2(gx, gy) + vec2(0.0001));
+
+        // Continuous 1px anti-aliased outer contour border (replaces square Cairo top border seam).
+        float border_band = smoothstep(-1.55, -0.55, dist);
+        vec4 bcol_pm = vec4(u_border_color.rgb * u_border_color.a, u_border_color.a);
+        col = mix(col, bcol_pm, border_band * u_border_color.a);
+
+        // Smooth directional inner specular/hairline rim that glides continuously around curved corners.
+        float inner_rim = smoothstep(-2.4, -1.25, dist) * (1.0 - smoothstep(-1.05, -0.25, dist));
+        if (u_rim_style == 1) {
+            float light_angle = clamp(dot(n, normalize(vec2(-0.45, -0.89))) * 0.5 + 0.5, 0.0, 1.0);
+            float bottom_bounce = clamp(dot(n, normalize(vec2(0.45, 0.89))), 0.0, 1.0) * 0.25;
+            float rim_strength = mix(0.26, 0.62, u_is_light) * (0.20 + 0.80 * light_angle + bottom_bounce);
+            float fresnel = smoothstep(-12.0, -1.0, dist) * (1.0 - smoothstep(-1.0, 0.0, dist))
+                          * 0.035 * (1.0 - u_is_light * 0.45);
+            vec3 gleam = vec3(1.0) * (inner_rim * rim_strength + fresnel) * max(col.a, 0.65);
+            col.rgb = clamp(col.rgb + gleam, 0.0, max(col.a, inner_rim * rim_strength));
+            col.a = max(col.a, clamp(inner_rim * rim_strength * 0.5, 0.0, 1.0));
+        } else if (u_rim_style == 2) {
+            // Cosine roll-off from top horizontal edge through corner curve into vertical sides (no abrupt stop).
+            float top_factor = clamp(-n.y, 0.0, 1.0);
+            float rim_strength = mix(0.11, 0.34, u_is_light) * (0.25 + 0.75 * top_factor);
+            col.rgb = clamp(col.rgb + vec3(1.0) * inner_rim * rim_strength * col.a, 0.0, col.a);
         }
     }
     gl_FragColor = col * (m * u_alpha);
@@ -446,22 +507,68 @@ class PlumeDecorationNode : public wf::scene::node_t,
             else if (token == "close") order.push_back(BTN_CLOSE);
         }
 
+        const std::string bstyle = (std::string)opts->button_style;
+        const bool on_left = ((std::string)opts->button_side == "left");
         const double top_border = margins.left; /* 0 when maximized, border when windowed */
         const double bar_h = std::max(1.0, margins.top - top_border);
-        const double btn_w = 32.0;
-        const double btn_h = std::min(26.0, std::max(18.0, bar_h - 8.0));
-        const double gap = 2.0;
-        const double right_pad = 5.0 + margins.right;
-        const double y = top_border + (bar_h - btn_h) * 0.5;
 
-        double cursor_right = outer_size.width - right_pad;
-        for (auto it = order.rbegin(); it != order.rend(); ++it) {
-            double x = cursor_right - btn_w;
-            if (x < margins.left + 24.0) break;
-            buttons.push_back({*it, {x, y, btn_w, btn_h}});
-            cursor_right = x - gap;
+        double btn_w = 32.0;
+        double btn_h = std::min(26.0, std::max(18.0, bar_h - 8.0));
+        double gap = 2.0;
+        double edge_pad = 5.0;
+        double y = top_border + (bar_h - btn_h) * 0.5;
+
+        if (bstyle == "traffic") {
+            /* Apple HIG traffic light controls: 12pt circles, 8pt gap, leading inset. */
+            btn_w = 12.0;
+            btn_h = 12.0;
+            gap = 8.0;
+            edge_pad = (bar_h >= 36.0) ? 16.0 : 12.0;
+            y = top_border + (bar_h - btn_h) * 0.5;
+        } else if (bstyle == "fluent") {
+            /* Windows 11 caption buttons: 46px wide, full titlebar height, flush right. */
+            btn_w = 46.0;
+            btn_h = bar_h;
+            gap = 0.0;
+            edge_pad = 0.0;
+            y = top_border;
+        } else if (bstyle == "material") {
+            btn_w = 28.0;
+            btn_h = std::min(28.0, std::max(20.0, bar_h - 8.0));
+            gap = 4.0;
+            edge_pad = 8.0;
+            y = top_border + (bar_h - btn_h) * 0.5;
+        } else if (bstyle == "oneui") {
+            btn_w = 30.0;
+            btn_h = std::min(30.0, std::max(20.0, bar_h - 8.0));
+            gap = 6.0;
+            edge_pad = 10.0;
+            y = top_border + (bar_h - btn_h) * 0.5;
+        } else if (bstyle == "nothing") {
+            btn_w = 26.0;
+            btn_h = std::min(26.0, std::max(18.0, bar_h - 10.0));
+            gap = 6.0;
+            edge_pad = 10.0;
+            y = top_border + (bar_h - btn_h) * 0.5;
         }
-        std::reverse(buttons.begin(), buttons.end());
+
+        if (on_left) {
+            double cursor_x = margins.left + edge_pad;
+            for (const auto kind : order) {
+                if (cursor_x + btn_w > outer_size.width - margins.right - 24.0) break;
+                buttons.push_back({kind, {cursor_x, y, btn_w, btn_h}});
+                cursor_x += btn_w + gap;
+            }
+        } else {
+            double cursor_right = outer_size.width - (edge_pad + margins.right);
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                double x = cursor_right - btn_w;
+                if (x < margins.left + 24.0) break;
+                buttons.push_back({*it, {x, y, btn_w, btn_h}});
+                cursor_right = x - gap;
+            }
+            std::reverse(buttons.begin(), buttons.end());
+        }
     }
 
     /* Convert surface_root_node local point to outer-frame coordinates (0, 0 at top-left of frame) */
@@ -752,35 +859,68 @@ class PlumeDecorationNode : public wf::scene::node_t,
         wf::color_t bg = active ? (wf::color_t)opts->active_color : (wf::color_t)opts->inactive_color;
         wf::color_t fg = (wf::color_t)opts->font_color;
         wf::color_t bd = (wf::color_t)opts->border_color;
+        const std::string bstyle = (std::string)opts->button_style;
+        const std::string sep_style = (std::string)opts->border_style;
+        const bool on_left = ((std::string)opts->button_side == "left");
+        const double bar_alpha = std::clamp((int)opts->titlebar_alpha, 25, 100) / 100.0;
 
-        /* Solid flat titlebar background */
+        /* Titlebar background (supports translucent alpha for compositor blur). */
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-        cairo_set_source_rgba(cr, bg.r, bg.g, bg.b, 1.0);
+        cairo_set_source_rgba(cr, bg.r, bg.g, bg.b, bar_alpha);
         cairo_paint(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+        const double bg_lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+        const bool light_bar = bg_lum >= 0.5;
 
         const double w = outer_size.width;
         const double h = margins.top;
         const double b = margins.left; /* outer border thickness when windowed */
 
-        /* Outer top/left/right border & bottom 1px separator line */
+        const bool shader_rim = !maximized
+            && !(view && view->pending_fullscreen())
+            && parse_window_shape(opts->window_shape) == SHAPE_ROUNDED
+            && (int)opts->corner_radius > 0
+            && parse_rim_style(opts->rim_style) > 0
+            && wf::get_core().is_gles2();
+
+        /* Outer top/left/right border & bottom separator line */
         cairo_set_source_rgba(cr, bd.r, bd.g, bd.b, bd.a);
-        if (b > 0.0) {
+        if (b > 0.0 && !shader_rim) {
             cairo_rectangle(cr, 0.0, 0.0, w, b);
             cairo_rectangle(cr, 0.0, 0.0, b, h);
             cairo_rectangle(cr, w - b, 0.0, b, h);
             cairo_fill(cr);
         }
-        cairo_rectangle(cr, 0.0, std::max(0.0, h - 1.0), w, 1.0);
-        cairo_fill(cr);
-
-        /* Determine available width for left-aligned title text */
-        double buttons_left = w - 12.0;
-        for (const auto& btn : buttons) {
-            buttons_left = std::min(buttons_left, btn.box.x - 10.0);
+        if (sep_style == "dashed") {
+            const double dashes[2] = {3.0, 3.0};
+            cairo_set_dash(cr, dashes, 2, 0.0);
+            cairo_set_line_width(cr, 1.0);
+            cairo_move_to(cr, b, std::max(0.5, h - 0.5));
+            cairo_line_to(cr, w - b, std::max(0.5, h - 0.5));
+            cairo_stroke(cr);
+            cairo_set_dash(cr, nullptr, 0, 0.0);
+        } else if (sep_style != "none") {
+            if (bstyle == "traffic") {
+                double sep_c = light_bar ? 0.0 : 1.0;
+                double sep_a = light_bar ? 0.08 : 0.10;
+                cairo_set_source_rgba(cr, sep_c, sep_c, sep_c, sep_a);
+            }
+            cairo_rectangle(cr, 0.0, std::max(0.0, h - 1.0), w, 1.0);
+            cairo_fill(cr);
         }
-        const double title_x = b + 12.0;
-        const double title_max_w = std::max(0.0, buttons_left - title_x);
+
+        /* Determine available horizontal range for window title text */
+        double min_title_x = b + 12.0;
+        double max_title_x = w - b - 12.0;
+        for (const auto& btn : buttons) {
+            if (on_left) {
+                min_title_x = std::max(min_title_x, btn.box.x + btn.box.width + 14.0);
+            } else {
+                max_title_x = std::min(max_title_x, btn.box.x - 10.0);
+            }
+        }
+        const double title_max_w = std::max(0.0, max_title_x - min_title_x);
 
         std::string title = view ? sanitize_title(view->get_title()) : "";
         if (!title.empty() && title_max_w > 16.0) {
@@ -789,9 +929,12 @@ class PlumeDecorationNode : public wf::scene::node_t,
             if (font_str.empty()) font_str = "Adwaita Sans";
             PangoFontDescription *desc = pango_font_description_new();
             pango_font_description_set_family(desc, font_str.c_str());
-            pango_font_description_set_weight(desc, PANGO_WEIGHT_SEMIBOLD);
-            pango_font_description_set_absolute_size(desc,
-                std::max(9, (int)opts->font_size) * PANGO_SCALE);
+            pango_font_description_set_weight(desc,
+                (bstyle == "fluent" || bstyle == "nothing") ? PANGO_WEIGHT_NORMAL : PANGO_WEIGHT_SEMIBOLD);
+            int eff_font_px = (bstyle == "fluent")
+                ? std::max(9, (int)opts->font_size - 2)
+                : std::max(9, (int)opts->font_size);
+            pango_font_description_set_absolute_size(desc, eff_font_px * PANGO_SCALE);
 
             pango_layout_set_font_description(layout, desc);
             pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -801,30 +944,154 @@ class PlumeDecorationNode : public wf::scene::node_t,
 
             int tw = 0, th = 0;
             pango_layout_get_pixel_size(layout, &tw, &th);
+            double tx = min_title_x;
+            if (on_left) {
+                /* Center window title cleanly in macOS-style titlebars while avoiding controls. */
+                double centered = (w - tw) * 0.5;
+                tx = std::clamp(centered, min_title_x, std::max(min_title_x, max_title_x - tw));
+            }
             double ty = b + ((h - b) - th) * 0.5;
 
-            double text_alpha = active ? 0.96 : 0.62;
+            double text_alpha = active ? 0.96 : 0.55;
             cairo_set_source_rgba(cr, fg.r, fg.g, fg.b, fg.a * text_alpha);
-            cairo_move_to(cr, title_x, std::round(ty));
+            cairo_move_to(cr, std::round(tx), std::round(ty));
             pango_cairo_show_layout(cr, layout);
 
             pango_font_description_free(desc);
             g_object_unref(layout);
         }
 
-        /* Flat rectangular Plume window control buttons */
-        const double bg_lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
-        const bool light_bar = bg_lum >= 0.5;
+        /* Window control buttons styled per active design language */
+        const bool traffic_group_hover = (bstyle == "traffic" && hovered_btn != BTN_NONE);
 
         for (const auto& btn : buttons) {
             const bool is_hover = (hovered_btn == btn.kind);
             const bool is_press = (pressed_btn == btn.kind && is_hover);
+            const double cx = std::round(btn.box.x + btn.box.width * 0.5);
+            const double cy = std::round(btn.box.y + btn.box.height * 0.5);
+
+            if (bstyle == "traffic") {
+                double cr_r = btn.box.width * 0.5;
+                cairo_arc(cr, btn.box.x + cr_r, btn.box.y + cr_r, cr_r, 0.0, 2.0 * 3.14159265358979323846);
+                if (!active && !traffic_group_hover) {
+                    if (light_bar) cairo_set_source_rgba(cr, 0.820, 0.820, 0.839, 1.0);
+                    else cairo_set_source_rgba(cr, 0.329, 0.329, 0.345, 1.0);
+                } else if (btn.kind == BTN_CLOSE) {
+                    double dim = is_press ? 0.82 : 1.0;
+                    cairo_set_source_rgba(cr, 1.000 * dim, 0.373 * dim, 0.341 * dim, 1.0); /* #FF5F57 */
+                } else if (btn.kind == BTN_MINIMIZE) {
+                    double dim = is_press ? 0.82 : 1.0;
+                    cairo_set_source_rgba(cr, 0.996 * dim, 0.737 * dim, 0.180 * dim, 1.0); /* #FEBC2E */
+                } else {
+                    double dim = is_press ? 0.82 : 1.0;
+                    cairo_set_source_rgba(cr, 0.157 * dim, 0.784 * dim, 0.251 * dim, 1.0); /* #28C840 */
+                }
+                cairo_fill_preserve(cr);
+                cairo_set_line_width(cr, 0.5);
+                cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, light_bar ? 0.16 : 0.28);
+                cairo_stroke(cr);
+
+                if (traffic_group_hover) {
+                    cairo_set_line_width(cr, 1.25);
+                    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+                    cairo_set_source_rgba(cr, 0.15, 0.10, 0.08, 0.72);
+                    double gx = btn.box.x + cr_r;
+                    double gy = btn.box.y + cr_r;
+                    if (btn.kind == BTN_CLOSE) {
+                        cairo_move_to(cr, gx - 2.6, gy - 2.6);
+                        cairo_line_to(cr, gx + 2.6, gy + 2.6);
+                        cairo_move_to(cr, gx + 2.6, gy - 2.6);
+                        cairo_line_to(cr, gx - 2.6, gy + 2.6);
+                        cairo_stroke(cr);
+                    } else if (btn.kind == BTN_MINIMIZE) {
+                        cairo_move_to(cr, gx - 3.0, gy);
+                        cairo_line_to(cr, gx + 3.0, gy);
+                        cairo_stroke(cr);
+                    } else if (btn.kind == BTN_MAXIMIZE) {
+                        cairo_move_to(cr, gx - 2.8, gy);
+                        cairo_line_to(cr, gx + 2.8, gy);
+                        cairo_move_to(cr, gx, gy - 2.8);
+                        cairo_line_to(cr, gx, gy + 2.8);
+                        cairo_stroke(cr);
+                    }
+                }
+                continue;
+            }
 
             wf::color_t icon_col = fg;
-            double icon_alpha = active ? 0.88 : 0.55;
+            double icon_alpha = active ? 0.88 : 0.50;
 
-            if (is_hover || is_press) {
-                rounded_rect(cr, btn.box.x, btn.box.y, btn.box.width, btn.box.height, 5.0);
+            if (bstyle == "fluent") {
+                if (is_hover || is_press) {
+                    cairo_rectangle(cr, btn.box.x, btn.box.y, btn.box.width, btn.box.height);
+                    if (btn.kind == BTN_CLOSE) {
+                        if (is_press) cairo_set_source_rgba(cr, 0.706, 0.184, 0.133, 1.0);
+                        else cairo_set_source_rgba(cr, 0.769, 0.169, 0.110, 1.0); /* #C42B1C */
+                        cairo_fill(cr);
+                        icon_col = {1.0, 1.0, 1.0, 1.0};
+                    } else {
+                        double c = light_bar ? 0.0 : 1.0;
+                        double a = is_press ? (light_bar ? 0.10 : 0.12) : (light_bar ? 0.06 : 0.08);
+                        cairo_set_source_rgba(cr, c, c, c, a);
+                        cairo_fill(cr);
+                    }
+                    icon_alpha = 1.0;
+                }
+                cairo_set_source_rgba(cr, icon_col.r, icon_col.g, icon_col.b, icon_col.a * icon_alpha);
+                cairo_set_line_width(cr, 1.0);
+                cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+                cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+                if (btn.kind == BTN_MINIMIZE) {
+                    cairo_move_to(cr, cx - 5.0, cy + 0.5);
+                    cairo_line_to(cr, cx + 5.0, cy + 0.5);
+                    cairo_stroke(cr);
+                } else if (btn.kind == BTN_MAXIMIZE) {
+                    if (!maximized) {
+                        cairo_rectangle(cr, cx - 4.5, cy - 4.5, 9.0, 9.0);
+                        cairo_stroke(cr);
+                    } else {
+                        cairo_rectangle(cr, cx - 4.5, cy - 2.5, 7.0, 7.0);
+                        cairo_stroke(cr);
+                        cairo_move_to(cr, cx - 2.5, cy - 2.5);
+                        cairo_line_to(cr, cx - 2.5, cy - 4.5);
+                        cairo_line_to(cr, cx + 4.5, cy - 4.5);
+                        cairo_line_to(cr, cx + 4.5, cy + 2.5);
+                        cairo_line_to(cr, cx + 2.5, cy + 2.5);
+                        cairo_stroke(cr);
+                    }
+                } else if (btn.kind == BTN_CLOSE) {
+                    cairo_move_to(cr, cx - 4.5, cy - 4.5);
+                    cairo_line_to(cr, cx + 4.5, cy + 4.5);
+                    cairo_move_to(cr, cx + 4.5, cy - 4.5);
+                    cairo_line_to(cr, cx - 4.5, cy + 4.5);
+                    cairo_stroke(cr);
+                }
+                continue;
+            }
+
+            const bool is_circle = (bstyle == "material" || bstyle == "oneui" || bstyle == "nothing");
+            const double btn_rad = is_circle ? (btn.box.height * 0.5) : 5.0;
+
+            if (bstyle == "nothing") {
+                rounded_rect(cr, btn.box.x + 0.5, btn.box.y + 0.5, btn.box.width - 1.0, btn.box.height - 1.0, btn_rad);
+                if (is_hover || is_press) {
+                    if (btn.kind == BTN_CLOSE) {
+                        cairo_set_source_rgba(cr, 0.843, 0.098, 0.129, is_press ? 0.86 : 1.0); /* #D71921 */
+                        cairo_fill(cr);
+                        icon_col = {1.0, 1.0, 1.0, 1.0};
+                    } else {
+                        cairo_set_source_rgba(cr, fg.r, fg.g, fg.b, is_press ? 0.86 : 1.0);
+                        cairo_fill(cr);
+                        icon_col = {bg.r, bg.g, bg.b, 1.0};
+                    }
+                    icon_alpha = 1.0;
+                } else {
+                    cairo_set_line_width(cr, 1.0);
+                    cairo_set_source_rgba(cr, bd.r, bd.g, bd.b, active ? 1.0 : 0.65);
+                    cairo_stroke(cr);
+                }
+            } else if (is_hover || is_press) {
+                rounded_rect(cr, btn.box.x, btn.box.y, btn.box.width, btn.box.height, btn_rad);
                 if (btn.kind == BTN_CLOSE) {
                     if (is_press) cairo_set_source_rgba(cr, 0.773, 0.235, 0.176, 1.0);
                     else cairo_set_source_rgba(cr, 0.878, 0.310, 0.243, 1.0); /* #e04f3e */
@@ -834,33 +1101,33 @@ class PlumeDecorationNode : public wf::scene::node_t,
                 } else {
                     double fill_a = is_press ? (light_bar ? 0.14 : 0.16)
                                              : (light_bar ? 0.08 : 0.10);
-                    double stroke_a = light_bar ? 0.14 : 0.16;
                     double c = light_bar ? 0.0 : 1.0;
                     cairo_set_source_rgba(cr, c, c, c, fill_a);
-                    cairo_fill_preserve(cr);
-                    cairo_set_line_width(cr, 1.0);
-                    cairo_set_source_rgba(cr, c, c, c, stroke_a);
-                    cairo_stroke(cr);
+                    if (is_circle) {
+                        cairo_fill(cr);
+                    } else {
+                        cairo_fill_preserve(cr);
+                        cairo_set_line_width(cr, 1.0);
+                        cairo_set_source_rgba(cr, c, c, c, light_bar ? 0.14 : 0.16);
+                        cairo_stroke(cr);
+                    }
                     icon_alpha = 1.0;
                 }
             }
 
-            /* Crisp geometric vector glyphs (minimize line, maximize square, close cross) */
-            const double cx = std::round(btn.box.x + btn.box.width * 0.5);
-            const double cy = std::round(btn.box.y + btn.box.height * 0.5);
-
             cairo_set_source_rgba(cr, icon_col.r, icon_col.g, icon_col.b, icon_col.a * icon_alpha);
-            cairo_set_line_width(cr, 1.4);
+            cairo_set_line_width(cr, (bstyle == "oneui") ? 1.6 : 1.4);
             cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-            cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+            cairo_set_line_join(cr, is_circle ? CAIRO_LINE_JOIN_ROUND : CAIRO_LINE_JOIN_MITER);
 
             if (btn.kind == BTN_MINIMIZE) {
-                cairo_move_to(cr, cx - 5.0, cy + 0.5);
-                cairo_line_to(cr, cx + 5.0, cy + 0.5);
+                cairo_move_to(cr, cx - 4.5, cy + 0.5);
+                cairo_line_to(cr, cx + 4.5, cy + 0.5);
                 cairo_stroke(cr);
             } else if (btn.kind == BTN_MAXIMIZE) {
                 if (!maximized) {
-                    cairo_rectangle(cr, cx - 4.5, cy - 4.5, 9.0, 9.0);
+                    if (is_circle) rounded_rect(cr, cx - 4.2, cy - 4.2, 8.4, 8.4, 1.8);
+                    else cairo_rectangle(cr, cx - 4.5, cy - 4.5, 9.0, 9.0);
                     cairo_stroke(cr);
                 } else {
                     cairo_rectangle(cr, cx - 4.5, cy - 2.5, 7.0, 7.0);
@@ -873,10 +1140,10 @@ class PlumeDecorationNode : public wf::scene::node_t,
                     cairo_stroke(cr);
                 }
             } else if (btn.kind == BTN_CLOSE) {
-                cairo_move_to(cr, cx - 4.5, cy - 4.5);
-                cairo_line_to(cr, cx + 4.5, cy + 4.5);
-                cairo_move_to(cr, cx + 4.5, cy - 4.5);
-                cairo_line_to(cr, cx - 4.5, cy + 4.5);
+                cairo_move_to(cr, cx - 4.2, cy - 4.2);
+                cairo_line_to(cr, cx + 4.2, cy + 4.2);
+                cairo_move_to(cr, cx + 4.2, cy - 4.2);
+                cairo_line_to(cr, cx - 4.2, cy + 4.2);
                 cairo_stroke(cr);
             }
         }
@@ -1037,7 +1304,8 @@ class PlumeWindowEffectNode : public wf::scene::transformer_base_node_t {
         if (box.width <= 0 || box.height <= 0) return true;
 
         if (mode == SHAPE_ROUNDED) {
-            return point_in_rounded_rect(pt, box, (double)(int)opts->corner_radius);
+            return point_in_rounded_rect(pt, box, (double)(int)opts->corner_radius,
+                (double)opts->corner_power);
         }
 
         double u = (pt.x - box.x) / box.width;
@@ -1088,12 +1356,17 @@ class PlumeWindowEffectNode : public wf::scene::transformer_base_node_t {
 
             float alpha = self->effective_opacity(view);
             WindowShapeKind mode = self->effective_shape(view);
-            if (!wf::get_core().is_gles2() || (mode == SHAPE_SHARP && alpha >= 0.999f)) {
+            int rim_style = (view->pending_fullscreen() || view->pending_tiled_edges() == wf::TILED_EDGES_ALL)
+                ? 0 : parse_rim_style(self->opts->rim_style);
+            if (!wf::get_core().is_gles2() || (mode == SHAPE_SHARP && alpha >= 0.999f && rim_style == 0)) {
                 data.pass->add_texture(tex, data.target, bbox, data.damage, alpha);
                 return;
             }
 
             wf::geometry_t box = self->shape_box(view);
+            wf::color_t bg = (wf::color_t)self->opts->active_color;
+            wf::color_t bd = (wf::color_t)self->opts->border_color;
+            float is_light = (0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b >= 0.5) ? 1.0f : 0.0f;
             bool rendered = false;
             data.pass->custom_gles_subpass(data.target, [&] () {
                 if (!self->fx->ensure_gl_resources()) {
@@ -1115,6 +1388,11 @@ class PlumeWindowEffectNode : public wf::scene::transformer_base_node_t {
                 prog.uniform1f("u_alpha", alpha);
                 prog.uniform1i("u_mode", (int)mode);
                 prog.uniform1f("u_radius", (float)std::max(0, (int)self->opts->corner_radius));
+                prog.uniform1f("u_corner_power", (float)std::clamp((double)self->opts->corner_power, 1.5, 8.0));
+                prog.uniform1i("u_rim_style", rim_style);
+                prog.uniform1f("u_is_light", is_light);
+                prog.uniform4f("u_border_color", glm::vec4(
+                    (float)bd.r, (float)bd.g, (float)bd.b, (float)bd.a));
 
                 const float x1 = (float)bbox.x;
                 const float y1 = (float)bbox.y;
@@ -1394,6 +1672,9 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         if (mode == SHAPE_ROUNDED && (int)opts.corner_radius > 0) {
             return true;
         }
+        if (parse_rim_style(opts.rim_style) != 0) {
+            return true;
+        }
         return false;
     }
 
@@ -1519,12 +1800,18 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
         opts.inactive_color.set_callback(repaint_cb);
         opts.border_color.set_callback(repaint_cb);
         opts.button_order.set_callback(repaint_cb);
+        opts.button_style.set_callback(repaint_cb);
+        opts.button_side.set_callback(repaint_cb);
+        opts.titlebar_alpha.set_callback(repaint_cb);
+        opts.border_style.set_callback(repaint_cb);
         opts.title_height.set_callback(relayout_cb);
         opts.border_size.set_callback(relayout_cb);
         opts.active_opacity.set_callback(effect_cb);
         opts.inactive_opacity.set_callback(effect_cb);
         opts.window_shape.set_callback(mask_cb);
         opts.corner_radius.set_callback(effect_cb);
+        opts.corner_power.set_callback(effect_cb);
+        opts.rim_style.set_callback(effect_cb);
         opts.shape_mask.set_callback(mask_cb);
         opts.shape_mask_rev.set_callback(mask_cb);
 
@@ -1568,6 +1855,7 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
             return res;
         });
 
+        plume_anim::register_effects();
         sync_kbd_runtime_and_signal(false);
         kbd_timer.set_timeout(200, [this] () {
             sync_kbd_runtime_and_signal(true);
@@ -1592,6 +1880,7 @@ class PlumeDecorPlugin : public wf::plugin_interface_t {
             }
         }
         fx.free_gl_resources();
+        plume_anim::unregister_effects();
     }
 };
 

@@ -180,6 +180,23 @@ pub fn apply_window_css(app: &SettingsApp) {
             custom_swatch.remove_css_class("ps-swatch-active");
         }
     }
+    let cur_style = app.style.borrow().clone();
+    app.style_loading.set(true);
+    for (idx, btn) in app.style_cards.borrow().iter().enumerate() {
+        if let Some(spec) = plume::style::STYLES.get(idx) {
+            btn.set_active(spec.id == cur_style);
+        }
+    }
+    if let Some(row) = app.dynamic_wall_row.borrow().as_ref() {
+        row.set_visible(plume::style::style_spec(&cur_style).dynamic_from_wallpaper);
+    }
+    if let Some(sw) = app.dynamic_wall_switch.borrow().as_ref() {
+        sw.set_active(app.dynamic_wallpaper.get());
+    }
+    app.style_loading.set(false);
+    for area in app.style_previews.borrow().iter() {
+        area.queue_draw();
+    }
     update_logo_preview(app);
     refresh_window_mask_preview(app, None);
     super::system::refresh_about_logo(app);
@@ -355,13 +372,17 @@ fn open_custom_shape_dialog(app: &Rc<SettingsApp>) {
 fn save_and_apply_theme(app: &SettingsApp) -> bool {
     let ini = config_dir().join("theme.ini");
     let body = format!(
-        "mode={}\naccent={}\ntint={}\n",
+        "style={}\ndynamic_wallpaper={}\nmode={}\naccent={}\ntint={}\n",
+        app.style.borrow(),
+        if app.dynamic_wallpaper.get() { "true" } else { "false" },
         app.mode.borrow(),
         app.accent.borrow(),
         app.tint.borrow()
     );
     if let Err(err) = super::model::write_private_file(&ini, &body) {
         let (mode, accent, tint) = load_theme_state();
+        app.style.replace(super::model::load_theme_style());
+        app.dynamic_wallpaper.set(super::model::load_dynamic_wallpaper());
         app.mode.replace(mode);
         app.accent.replace(accent);
         app.tint.replace(tint);
@@ -378,6 +399,290 @@ fn save_and_apply_theme(app: &SettingsApp) -> bool {
     true
 }
 
+fn draw_rounded_box(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let pi = std::f64::consts::PI;
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.1 {
+        cr.rectangle(x, y, w, h);
+        return;
+    }
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
+    cr.arc(x + r, y + h - r, r, pi * 0.5, pi);
+    cr.arc(x + r, y + r, r, pi, pi * 1.5);
+    cr.close_path();
+}
+
+fn set_hex_color(cr: &gtk::cairo::Context, hex: &str, alpha: f64) {
+    let rgba = gdk::RGBA::parse(hex).unwrap_or(gdk::RGBA::BLACK);
+    cr.set_source_rgba(
+        f64::from(rgba.red()),
+        f64::from(rgba.green()),
+        f64::from(rgba.blue()),
+        alpha,
+    );
+}
+
+fn draw_style_preview(cr: &gtk::cairo::Context, w: i32, h: i32, spec: &plume::style::StyleSpec, light: bool) {
+    let (wf, hf) = (w as f64, h as f64);
+    let mode = if light { "light" } else { "dark" };
+    let accent = if light { spec.accent_light } else { spec.accent_dark };
+    let p = plume::style::build_style_palette(&plume::root_dir(), spec.id, mode, accent, "#6d28d9", Some(accent));
+    let get = |k: &str, fb: &str| p.get(k).cloned().unwrap_or_else(|| fb.to_owned());
+
+    // Backdrop canvas
+    draw_rounded_box(cr, 0.0, 0.0, wf, hf, 8.0);
+    cr.clip();
+    if spec.id == "liquid-glass" {
+        if light {
+            set_hex_color(cr, "#dce4f4", 1.0);
+        } else {
+            set_hex_color(cr, "#182438", 1.0);
+        }
+        let _ = cr.paint();
+        set_hex_color(cr, accent, 0.35);
+        cr.arc(wf * 0.22, hf * 0.28, 30.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        set_hex_color(cr, if light { "#c2d4f0" } else { "#3b5e8a" }, 0.40);
+        cr.arc(wf * 0.84, hf * 0.72, 26.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    } else {
+        set_hex_color(cr, &get("base", "#16181c"), 1.0);
+        let _ = cr.paint();
+    }
+
+    // Mini panel strip
+    match spec.id {
+        "liquid-glass" => {
+            draw_rounded_box(cr, 10.0, 5.0, wf - 20.0, 7.0, 3.5);
+            set_hex_color(cr, if light { "#ffffff" } else { "#202226" }, if light { 0.68 } else { 0.56 });
+            let _ = cr.fill_preserve();
+            cr.set_line_width(0.8);
+            set_hex_color(cr, "#ffffff", if light { 0.85 } else { 0.32 });
+            let _ = cr.stroke();
+        }
+        "apple-classic" => {
+            cr.rectangle(0.0, 0.0, wf, 7.0);
+            set_hex_color(cr, &get("card", "#f6f6f6"), 0.86);
+            let _ = cr.fill();
+        }
+        "fluent" => {
+            cr.rectangle(0.0, hf - 9.0, wf, 9.0);
+            set_hex_color(cr, &get("base", "#202020"), 0.92);
+            let _ = cr.fill();
+            draw_rounded_box(cr, wf * 0.5 - 14.0, hf - 6.5, 28.0, 4.0, 1.5);
+            set_hex_color(cr, accent, 0.80);
+            let _ = cr.fill();
+        }
+        "nothing" => {
+            draw_rounded_box(cr, 8.0, 5.0, 30.0, 7.0, 3.5);
+            set_hex_color(cr, &get("card", "#111111"), 1.0);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(0.8);
+            set_hex_color(cr, &get("border", "#2c2c2e"), 1.0);
+            let _ = cr.stroke();
+            cr.arc(14.0, 8.5, 2.0, 0.0, std::f64::consts::TAU);
+            set_hex_color(cr, "#d71921", 1.0);
+            let _ = cr.fill();
+            draw_rounded_box(cr, wf - 34.0, 5.0, 26.0, 7.0, 3.5);
+            set_hex_color(cr, &get("card", "#111111"), 1.0);
+            let _ = cr.fill_preserve();
+            set_hex_color(cr, &get("border", "#2c2c2e"), 1.0);
+            let _ = cr.stroke();
+        }
+        _ => {}
+    }
+
+    // Mini window frame
+    let (wx, wy, ww, wh, wr) = match spec.id {
+        "liquid-glass" => (14.0, 17.0, wf - 28.0, hf - 29.0, 10.0),
+        "apple-classic" => (14.0, 12.0, wf - 28.0, hf - 24.0, 6.0),
+        "one-ui" => (12.0, 11.0, wf - 24.0, hf - 22.0, 11.0),
+        "material-you" => (12.0, 11.0, wf - 24.0, hf - 22.0, 10.0),
+        "nothing" => (10.0, 16.0, wf - 20.0, hf - 24.0, 8.0),
+        "fluent" => (14.0, 9.0, wf - 28.0, hf - 23.0, 4.0),
+        _ => (14.0, 11.0, wf - 28.0, hf - 22.0, 6.0),
+    };
+    draw_rounded_box(cr, wx, wy, ww, wh, wr);
+    set_hex_color(cr, &get("bg", "#1c1e22"), 1.0);
+    let _ = cr.fill_preserve();
+    if matches!(spec.id, "nothing" | "fluent" | "liquid-glass" | "apple-classic" | "plume") {
+        cr.set_line_width(if spec.id == "nothing" { 1.0 } else { 0.8 });
+        if spec.id == "liquid-glass" {
+            set_hex_color(cr, "#ffffff", if light { 0.80 } else { 0.28 });
+        } else {
+            set_hex_color(cr, &get("border", "#383c43"), 1.0);
+        }
+        let _ = cr.stroke();
+    } else {
+        cr.new_path();
+    }
+
+    // Traffic lights vs right controls
+    if spec.button_side == "left" {
+        for (i, col) in ["#ff5f57", "#febc2e", "#28c840"].iter().enumerate() {
+            cr.arc(wx + 8.0 + (i as f64) * 7.0, wy + 7.5, 2.3, 0.0, std::f64::consts::TAU);
+            set_hex_color(cr, col, 1.0);
+            let _ = cr.fill();
+        }
+    } else if spec.id == "fluent" {
+        cr.rectangle(wx + ww - 14.0, wy, 14.0, 10.0);
+        set_hex_color(cr, "#c42b1c", 0.85);
+        let _ = cr.fill();
+    } else {
+        let muted = get("muted", "#adb3bd");
+        for i in 0..3 {
+            cr.arc(wx + ww - 8.0 - (i as f64) * 7.0, wy + 7.5, 2.0, 0.0, std::f64::consts::TAU);
+            set_hex_color(cr, if i == 0 && spec.id == "nothing" { "#d71921" } else { &muted }, 0.85);
+            let _ = cr.fill();
+        }
+    }
+
+    // Header seam for Nothing (dashed)
+    if spec.id == "nothing" {
+        cr.set_dash(&[2.5, 2.5], 0.0);
+        cr.set_line_width(0.8);
+        set_hex_color(cr, &get("border", "#2c2c2e"), 1.0);
+        cr.move_to(wx + 1.0, wy + 13.5);
+        cr.line_to(wx + ww - 1.0, wy + 13.5);
+        let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
+    }
+
+    // Sidebar indicator / mini card inside window
+    if spec.id == "fluent" {
+        cr.rectangle(wx + 6.0, wy + 16.0, 2.0, 8.0);
+        set_hex_color(cr, accent, 1.0);
+        let _ = cr.fill();
+    }
+    if spec.id == "nothing" {
+        // Minimal dot-matrix pip row in background header
+        for i in 0..5 {
+            cr.arc(wx + 12.0 + (i as f64) * 5.0, wy + 7.5, 1.0, 0.0, std::f64::consts::TAU);
+            set_hex_color(cr, &get("muted", "#9a9a9e"), 0.55);
+            let _ = cr.fill();
+        }
+    }
+    let card_r = match spec.id {
+        "one-ui" => 8.0,
+        "material-you" => 7.0,
+        "fluent" => 3.0,
+        "nothing" => 5.0,
+        _ => 5.0,
+    };
+    draw_rounded_box(cr, wx + 12.0, wy + 17.0, ww - 24.0, wh - 24.0, card_r);
+    set_hex_color(cr, &get("card", "#26292e"), 1.0);
+    let _ = cr.fill_preserve();
+    if spec.id == "nothing" {
+        cr.set_line_width(0.8);
+        set_hex_color(cr, &get("border", "#2c2c2e"), 1.0);
+        let _ = cr.stroke();
+    } else {
+        cr.new_path();
+    }
+
+    if spec.id == "material-you" {
+        // Signature M3 Expressive 12-lobe scallop mini clock badge inside preview card
+        plume::shapes::scallop_path(cr, wx + ww - 25.0, wy + wh * 0.55, 8.0, 12, 0.08);
+        set_hex_color(cr, &get("container", "#4f378b"), 1.0);
+        let _ = cr.fill();
+        cr.arc(wx + ww - 25.0, wy + wh * 0.55, 1.6, 0.0, std::f64::consts::TAU);
+        set_hex_color(cr, &get("accent", accent), 1.0);
+        let _ = cr.fill();
+        plume::shapes::pebble_path(cr, wx + 25.0, wy + 28.0, 9.0, 5.5, -0.25);
+        set_hex_color(cr, &get("accent", accent), 1.0);
+        let _ = cr.fill();
+    } else {
+        // Primary pill/button inside card
+        let btn_r = match spec.id {
+            "fluent" => 2.0,
+            "apple-classic" | "plume" => 3.0,
+            _ => 4.5,
+        };
+        draw_rounded_box(cr, wx + 18.0, wy + 24.0, 26.0, 8.5, btn_r);
+        if spec.id == "nothing" {
+            set_hex_color(cr, if light { "#000000" } else { "#ffffff" }, 1.0);
+        } else {
+            set_hex_color(cr, &get("accent", accent), 1.0);
+        }
+        let _ = cr.fill();
+    }
+
+    // Mini dock for Apple styles
+    if matches!(spec.id, "liquid-glass" | "apple-classic") {
+        draw_rounded_box(cr, wf * 0.5 - 22.0, hf - 9.0, 44.0, 6.0, 3.0);
+        set_hex_color(cr, if light { "#ffffff" } else { "#28282c" }, if spec.id == "liquid-glass" { 0.65 } else { 0.85 });
+        let _ = cr.fill();
+    }
+}
+
+fn apply_design_style(app: &Rc<SettingsApp>, style_id: &str) {
+    let spec = plume::style::style_spec(style_id);
+    let light = is_effective_light(app);
+    let accent = if light {
+        spec.accent_light
+    } else {
+        spec.accent_dark
+    };
+    app.style.replace(spec.id.to_owned());
+    app.accent.replace(accent.to_owned());
+
+    // Apply style's panel / dock / popup defaults while keeping user's custom logo & module layout.
+    let mut cfg = plume::panel::PanelConfig::load();
+    cfg.position = spec.panel_position.to_owned();
+    cfg.style = spec.panel_style.to_owned();
+    cfg.radius = spec.panel_radius;
+    cfg.module_radius = spec.panel_module_radius;
+    cfg.margin_x = spec.panel_margin_x;
+    cfg.margin_y = spec.panel_margin_y;
+    cfg.spacing = spec.panel_spacing;
+    cfg.module_padding = spec.panel_module_padding;
+    cfg.opacity = spec.panel_opacity;
+    cfg.border_width = spec.panel_border_width;
+    cfg.height_extra = spec.panel_height_extra;
+    cfg.ws_style = spec.panel_ws_style.to_owned();
+    cfg.ws_active = spec.panel_ws_active.to_owned();
+    cfg.separator_style = spec.panel_separator_style.to_owned();
+    cfg.dock_enabled = spec.dock_enabled;
+    cfg.dock_position = spec.dock_position.to_owned();
+    cfg.dock_shape = "auto".into();
+    cfg.dock_radius = 16;
+    cfg.dock_margin = 12;
+    cfg.dock_opacity = spec.dock_opacity;
+    cfg.dock_icon_size = spec.dock_icon_size;
+    cfg.popup_opacity = spec.popup_opacity;
+    cfg.launcher_opacity = spec.launcher_opacity;
+    cfg.bg_color.clear();
+    cfg.fg_color.clear();
+    cfg.accent_color.clear();
+    cfg.module_bg.clear();
+    cfg.hover_color.clear();
+    cfg.border_color.clear();
+    cfg.memory_color.clear();
+    cfg.font_family.clear();
+    cfg.font_weight = 0;
+    if cfg.save().is_ok() {
+        sync_panel_widgets_from_cfg(app, &cfg);
+    }
+
+    // Apply style's window geometry & opacity defaults.
+    apply_windows_profile(
+        app,
+        Some("rounded"),
+        Some(spec.corner_radius),
+        Some(spec.win_active_opacity),
+        Some(spec.win_inactive_opacity),
+        None,
+        None,
+    );
+
+    if save_and_apply_theme(app) {
+        let _ = plume::sync_wallpaper_for_mode(light);
+        update_wall_preview(app);
+    }
+}
+
 pub fn update_wall_preview(app: &SettingsApp) {
     let Some(wall_pic) = app.wall_pic.borrow().clone() else {
         return;
@@ -390,6 +695,15 @@ pub fn update_wall_preview(app: &SettingsApp) {
     let mode = app.mode.borrow().clone();
     let accent = app.accent.borrow().clone();
     let automatic = plume::default_wallpaper_for_mode(&mode, &accent);
+    let auto_label = {
+        let cur_style = app.style.borrow();
+        let spec = plume::style::style_spec(cur_style.as_str());
+        if spec.id == "plume" {
+            "Перо · меняется вместе с темой".to_owned()
+        } else {
+            format!("{} · меняется вместе с темой", spec.name)
+        }
+    };
     let (path, mut title) = match custom {
         Some(ref custom_path) => {
             let base = Path::new(custom_path)
@@ -399,7 +713,7 @@ pub fn update_wall_preview(app: &SettingsApp) {
         }
         None => (
             automatic.to_string_lossy().into_owned(),
-            "Перо · меняется вместе с темой".to_owned(),
+            auto_label,
         ),
     };
     let kind_fast = plume::wallpaper::classify_by_extension(Path::new(&path));
@@ -497,6 +811,25 @@ fn apply_wallpaper(app: &SettingsApp, path: Option<&str>, save_custom: bool) {
     update_wall_preview(app);
 }
 
+fn current_dock_shape(app: &SettingsApp) -> &'static str {
+    let idx = app
+        .dock_shape
+        .borrow()
+        .as_ref()
+        .map_or(0, |d| d.selected() as usize);
+    plume::panel::DOCK_SHAPES.get(idx).copied().unwrap_or("auto")
+}
+
+fn update_dock_shape_rows(app: &SettingsApp) {
+    let shape = current_dock_shape(app);
+    if let Some(row) = app.dock_radius_row.borrow().as_ref() {
+        row.set_visible(shape == "rounded");
+    }
+    if let Some(row) = app.dock_margin_row.borrow().as_ref() {
+        row.set_visible(shape != "flat");
+    }
+}
+
 fn on_panel_modified(app: &SettingsApp) {
     if let Some(label) = app.panel_status_label.borrow().as_ref() {
         label.set_text("Есть несохранённые изменения");
@@ -558,6 +891,17 @@ fn on_panel_apply(app: &SettingsApp) {
         .get(dock_pos_idx)
         .copied()
         .unwrap_or("opposite");
+    let dock_shape = current_dock_shape(app);
+    let dock_radius = app
+        .dock_radius
+        .borrow()
+        .as_ref()
+        .map_or(16, |s| s.value().round() as i64);
+    let dock_margin = app
+        .dock_margin
+        .borrow()
+        .as_ref()
+        .map_or(12, |s| s.value().round() as i64);
     let dock_autohide = app
         .dock_autohide
         .borrow()
@@ -611,6 +955,9 @@ fn on_panel_apply(app: &SettingsApp) {
     cfg.opacity = opacity as i64;
     cfg.dock_enabled = dock_enabled;
     cfg.dock_position = dock_position.to_owned();
+    cfg.dock_shape = dock_shape.to_owned();
+    cfg.dock_radius = dock_radius.clamp(0, 48);
+    cfg.dock_margin = dock_margin.clamp(0, 24);
     cfg.dock_autohide = dock_autohide;
     cfg.dock_icon_size = dock_icon_size.clamp(24, 64);
     cfg.dock_opacity = dock_opacity as i64;
@@ -716,6 +1063,19 @@ fn sync_panel_widgets_from_cfg(app: &SettingsApp, cfg: &plume::panel::PanelConfi
     ) {
         dd.set_selected(idx as u32);
     }
+    if let (Some(dd), Some(idx)) = (
+        app.dock_shape.borrow().as_ref(),
+        plume::panel::DOCK_SHAPES.iter().position(|s| *s == cfg.dock_shape),
+    ) {
+        dd.set_selected(idx as u32);
+    }
+    if let Some(sc) = app.dock_radius.borrow().as_ref() {
+        sc.set_value(cfg.dock_radius as f64);
+    }
+    if let Some(sc) = app.dock_margin.borrow().as_ref() {
+        sc.set_value(cfg.dock_margin as f64);
+    }
+    update_dock_shape_rows(app);
     if let Some(sw) = app.dock_autohide.borrow().as_ref() {
         sw.set_active(cfg.dock_autohide);
     }
@@ -923,9 +1283,17 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                     return;
                 };
                 let data = parse_profile_ini(&content);
+                let prev_style = app.style.borrow().clone();
+                let prev_dyn = app.dynamic_wallpaper.get();
                 let prev_mode = app.mode.borrow().clone();
                 let prev_accent = app.accent.borrow().clone();
                 let prev_tint = app.tint.borrow().clone();
+                if let Some(style) = data.style {
+                    app.style.replace(style);
+                }
+                if let Some(dyn_w) = data.dynamic_wallpaper {
+                    app.dynamic_wallpaper.set(dyn_w);
+                }
                 if let Some(mode) = data.mode {
                     app.mode.replace(mode);
                 }
@@ -936,6 +1304,8 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
                     app.tint.replace(tint);
                 }
                 if !save_and_apply_theme(&app) {
+                    app.style.replace(prev_style);
+                    app.dynamic_wallpaper.set(prev_dyn);
                     app.mode.replace(prev_mode);
                     app.accent.replace(prev_accent);
                     app.tint.replace(prev_tint);
@@ -1017,7 +1387,7 @@ fn populate_wallpapers(button: &gtk::MenuButton, app: &Rc<SettingsApp>) {
         let path = root.join("assets").join(file);
         let path_str = path.to_string_lossy().into_owned();
         let item = gtk::Button::new();
-        item.add_css_class("ps-btn");
+        item.add_css_class("ps-wall-item");
         let column = gtk::Box::new(Orientation::Vertical, 4);
         let picture = match plume::thumbnail_texture(&path_str, 300) {
             Some(tex) => gtk::Picture::for_paintable(&tex),
@@ -1054,7 +1424,13 @@ fn populate_wallpapers(button: &gtk::MenuButton, app: &Rc<SettingsApp>) {
     ));
     let reset_row = (WALLPAPER_FILES.len() as i32 + 1) / 2;
     grid.attach(&reset, 0, reset_row, 2, 1);
-    popover.set_child(Some(&grid));
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_propagate_natural_width(true);
+    scroll.set_propagate_natural_height(true);
+    scroll.set_max_content_height(460);
+    scroll.set_child(Some(&grid));
+    popover.set_child(Some(&scroll));
     button.set_popover(Some(&popover));
 }
 
@@ -1228,6 +1604,101 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             }
         });
     }
+
+    let style_picker_card = gtk::Box::new(Orientation::Vertical, 12);
+    style_picker_card.add_css_class("ps-card");
+    style_picker_card.append(&make_field_header(
+        "Стиль системы",
+        Some("Меняет форму окон, кнопки, панель, док, отступы, тени, размытие и типографику"),
+    ));
+    let style_flow = gtk::FlowBox::new();
+    style_flow.set_selection_mode(gtk::SelectionMode::None);
+    style_flow.set_homogeneous(true);
+    style_flow.set_row_spacing(8);
+    style_flow.set_column_spacing(8);
+    style_flow.set_max_children_per_line(4);
+    style_flow.set_min_children_per_line(2);
+
+    let mut style_cards = Vec::with_capacity(plume::style::STYLES.len());
+    let mut style_previews = Vec::with_capacity(plume::style::STYLES.len());
+    let mut first_style_btn: Option<gtk::ToggleButton> = None;
+    let current_style_id = app.style.borrow().clone();
+
+    for spec in plume::style::STYLES {
+        let btn = gtk::ToggleButton::new();
+        btn.add_css_class("ps-style-card");
+        if let Some(ref first) = first_style_btn {
+            btn.set_group(Some(first));
+        } else {
+            first_style_btn = Some(btn.clone());
+        }
+        btn.set_active(spec.id == current_style_id);
+
+        let inner = gtk::Box::new(Orientation::Vertical, 4);
+        let preview = gtk::DrawingArea::new();
+        preview.set_content_width(114);
+        preview.set_content_height(56);
+        let app_draw = Rc::downgrade(app);
+        let spec_ref = spec;
+        preview.set_draw_func(move |_, cr, w, h| {
+            let light = app_draw
+                .upgrade()
+                .is_some_and(|a| is_effective_light(&a));
+            draw_style_preview(cr, w, h, spec_ref, light);
+        });
+        inner.append(&preview);
+
+        let title = plume::label(spec.name, "ps-style-name");
+        title.set_xalign(0.0);
+        let sub = plume::label(spec.subtitle, "ps-style-sub");
+        sub.set_xalign(0.0);
+        inner.append(&title);
+        inner.append(&sub);
+        btn.set_child(Some(&inner));
+
+        let style_id = spec.id;
+        btn.connect_toggled(glib::clone!(
+            #[weak]
+            app,
+            move |b| {
+                if b.is_active()
+                    && !app.style_loading.get()
+                    && app.style.borrow().as_str() != style_id
+                {
+                    apply_design_style(&app, style_id);
+                }
+            }
+        ));
+        style_flow.append(&btn);
+        style_cards.push(btn);
+        style_previews.push(preview);
+    }
+    style_picker_card.append(&style_flow);
+
+    let dyn_switch = gtk::Switch::new();
+    dyn_switch.set_active(app.dynamic_wallpaper.get());
+    dyn_switch.connect_active_notify(glib::clone!(
+        #[weak]
+        app,
+        move |sw| {
+            if app.style_loading.get() {
+                return;
+            }
+            let enabled = sw.is_active();
+            if app.dynamic_wallpaper.get() != enabled {
+                app.dynamic_wallpaper.set(enabled);
+                let _ = save_and_apply_theme(&app);
+            }
+        }
+    ));
+    let dyn_row = setting_row(&style_picker_card, "Подбирать палитру из обоев", &dyn_switch);
+    dyn_row.set_visible(plume::style::style_spec(&current_style_id).dynamic_from_wallpaper);
+    container.append(&style_picker_card);
+
+    app.style_cards.replace(style_cards);
+    app.style_previews.replace(style_previews);
+    app.dynamic_wall_row.replace(Some(dyn_row));
+    app.dynamic_wall_switch.replace(Some(dyn_switch));
 
     let style = gtk::Box::new(Orientation::Vertical, 8);
     style.add_css_class("ps-card");
@@ -1805,6 +2276,44 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     ));
     setting_row(&panel, "Положение дока", &dock_position);
 
+    let dock_shape = gtk::DropDown::from_strings(plume::panel::DOCK_SHAPE_LABELS);
+    let ds_idx = plume::panel::DOCK_SHAPES
+        .iter()
+        .position(|s| *s == panel_cfg.dock_shape)
+        .unwrap_or(0) as u32;
+    dock_shape.set_selected(ds_idx);
+    dock_shape.connect_selected_notify(glib::clone!(
+        #[weak]
+        app,
+        move |_| {
+            update_dock_shape_rows(&app);
+            on_panel_modified(&app);
+        }
+    ));
+    setting_row(&panel, "Форма дока", &dock_shape);
+
+    let dock_radius = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 48.0, 1.0);
+    dock_radius.set_size_request(208, -1);
+    dock_radius.set_value(panel_cfg.dock_radius as f64);
+    format_units_scale(&dock_radius, " px");
+    dock_radius.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    let dock_radius_row = setting_row(&panel, "Радиус скругления дока", &dock_radius);
+
+    let dock_margin = gtk::Scale::with_range(Orientation::Horizontal, 0.0, 24.0, 1.0);
+    dock_margin.set_size_request(208, -1);
+    dock_margin.set_value(panel_cfg.dock_margin as f64);
+    format_units_scale(&dock_margin, " px");
+    dock_margin.connect_value_changed(glib::clone!(
+        #[weak]
+        app,
+        move |_| on_panel_modified(&app)
+    ));
+    let dock_margin_row = setting_row(&panel, "Отступ дока от края", &dock_margin);
+
     let dock_autohide = gtk::Switch::new();
     dock_autohide.set_active(panel_cfg.dock_autohide);
     dock_autohide.connect_active_notify(glib::clone!(
@@ -1977,6 +2486,12 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
     app.panel_opacity.replace(Some(panel_opacity));
     app.dock_enabled.replace(Some(dock_enabled));
     app.dock_position.replace(Some(dock_position));
+    app.dock_shape.replace(Some(dock_shape));
+    app.dock_radius_row.replace(Some(dock_radius_row));
+    app.dock_radius.replace(Some(dock_radius));
+    app.dock_margin_row.replace(Some(dock_margin_row));
+    app.dock_margin.replace(Some(dock_margin));
+    update_dock_shape_rows(app);
     app.dock_autohide.replace(Some(dock_autohide));
     app.dock_icon_size.replace(Some(dock_icon_size));
     app.dock_opacity.replace(Some(dock_opacity));
@@ -2032,7 +2547,9 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
             };
             let logo = current_panel_logo(&app);
             let mut body = format!(
-                "name={name}\nmode={}\naccent={}\ntint={}\nwallpaper={wall}\nlogo={logo}\n",
+                "name={name}\nstyle={}\ndynamic_wallpaper={}\nmode={}\naccent={}\ntint={}\nwallpaper={wall}\nlogo={logo}\n",
+                app.style.borrow(),
+                if app.dynamic_wallpaper.get() { "true" } else { "false" },
                 app.mode.borrow(),
                 app.accent.borrow(),
                 app.tint.borrow(),

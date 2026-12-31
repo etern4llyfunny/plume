@@ -1,0 +1,377 @@
+/* Google Material Design 3 / Material You (M3 Expressive)
+ * Tonal surface hierarchy (T4/10/12/17/22 dark, T100/96/94/92/90 light), zero heavy borders.
+ * Shape scale: XS=4px, S=8px, M=12px, L=16px, XL=28px, Full=9999px.
+ */
+
+window.plume-app, window.pf-dialog, window.dialog {
+  background: @plume_surface_low;
+  color: @plume_fg;
+  border-radius: 20px;
+}
+window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen {
+  border-radius: 0;
+}
+
+.plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
+  min-height: 48px;
+  padding: 0 12px;
+  background: @plume_surface_low;
+  color: @plume_fg;
+  border-bottom: none;
+  box-shadow: none;
+}
+headerbar windowcontrols > button {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 9999px;
+  margin: 0 2px;
+  border: none;
+  color: @plume_fg;
+}
+headerbar windowcontrols > button:hover {
+  background: @plume_surface_highest;
+}
+headerbar windowcontrols > button.close:hover {
+  background: @plume_danger;
+  color: @plume_surface_lowest;
+}
+
+/* M3 XL (28px) floating surfaces, dialogs, popups */
+.plume-surface {
+  background: @plume_surface_high;
+  color: @plume_fg;
+  border: none;
+  border-radius: 28px;
+  padding: 18px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+}
+.plume-app popover > contents, popover.pf-menu > contents,
+popover.plume-dmenu > contents, popover.dock-menu > contents {
+  background: @plume_surface_high;
+  border: none;
+  border-radius: 16px;
+  padding: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+tooltip {
+  background: @plume_surface_highest;
+  border: none;
+  border-radius: 8px;
+}
+
+/* Tonal cards — no borders */
+.ps-card, .pm-card, .pm-processes, .plume-section, .net-section,
+.audio-section, .cal-section, .plume-surface .notice {
+  background: @plume_card;
+  color: @plume_fg;
+  border: none;
+  border-radius: 16px;
+  box-shadow: none;
+}
+.ps-sidebar, .pf-sidebar {
+  background: @plume_base;
+  border-right: none;
+}
+
+/* M3 Navigation Drawer pill active indicator */
+.ps-nav row, button.pf-place {
+  border-radius: 9999px;
+  min-height: 36px;
+  padding: 4px 16px;
+  color: @plume_muted;
+}
+.ps-nav row:hover, button.pf-place:hover {
+  background: alpha(@plume_fg, 0.06);
+  color: @plume_fg;
+}
+.ps-nav row:selected, button.pf-place.pf-active {
+  background: @plume_container;
+  color: @plume_on_container;
+  font-weight: 600;
+}
+.ps-nav row:selected .ps-nav-icon, button.pf-place.pf-active image {
+  color: @plume_on_container;
+}
+
+/* Universal M3 Expressive motion curve (Emphasized) */
+button, .ps-nav row, .launcher list row, notebook tab, switch, switch slider,
+scale slider, checkbutton > check, checkbutton > radio {
+  transition: background-color 240ms cubic-bezier(0.2, 0, 0, 1),
+              color 240ms cubic-bezier(0.2, 0, 0, 1),
+              border-color 240ms cubic-bezier(0.2, 0, 0, 1),
+              border-radius 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* M3 Full-pill buttons — including ALL GTK dialogs (ColorDialog, FileDialog, AlertDialog) */
+.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
+.ps-page dropdown > button, .ps-page menubutton > button,
+.plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
+button.pm-kill, window.pf-dialog button.text-button,
+window.dialog button, window.dialog button.text-button,
+window.dialog headerbar button, window.dialog.message .dialog-action-area button,
+window.dialog .dialog-action-area button {
+  border-radius: 9999px;
+  min-height: 32px;
+  padding: 6px 18px;
+  background-image: none;
+  background: @plume_container;
+  color: @plume_on_container;
+  border: none;
+  box-shadow: none;
+  font-weight: 500;
+}
+.plume-surface button:hover, button.ps-btn:hover,
+window.dialog button:hover, window.dialog headerbar button:hover,
+window.dialog.message .dialog-action-area button:hover {
+  background: mix(@plume_container, @plume_on_container, 0.08);
+}
+window.dialog button.suggested-action, window.dialog button.default,
+window.dialog headerbar button.suggested-action,
+window.dialog.message .dialog-action-area button.default,
+button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
+.plume-surface button.net-primary, window.pf-dialog button.suggested-action,
+button.suggested-action, button.default {
+  border-radius: 9999px;
+  background-image: none;
+  background: @plume_accent;
+  color: @plume_on_accent;
+  border: none;
+  box-shadow: none;
+  font-weight: 600;
+}
+button.ps-btn-primary:hover, button.pt-primary:hover,
+.plume-surface button.primary:hover, window.dialog button.suggested-action:hover,
+window.dialog.message .dialog-action-area button.default:hover,
+button.suggested-action:hover {
+  background: mix(@plume_accent, @plume_on_accent, 0.10);
+}
+button.ps-btn-danger, button.destructive-action, window.dialog button.destructive-action {
+  border-radius: 9999px;
+  background-image: none;
+  background: alpha(@plume_danger, 0.16);
+  color: @plume_danger;
+  border: none;
+}
+/* M3 Expressive ColorDialog headerbar & swatch styling */
+window.dialog headerbar {
+  background: @plume_surface_low;
+  border-bottom: none;
+  padding: 6px 14px;
+}
+window.dialog colorchooser swatch > overlay {
+  border-radius: 8px;
+}
+
+/* M3 Expressive rounded-square FAB style on primary action icon buttons */
+button.ps-btn-primary.image-button, .plume-surface button.primary.image-button,
+button.fab {
+  border-radius: 16px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 8px;
+}
+
+/* M3 Expressive morphing press feedback */
+.plume-surface button:active, button.ps-btn:active, button.ps-btn-primary:active,
+window.dialog button:active {
+  border-radius: 10px;
+}
+
+/* M3 Expressive circular tinted checkboxes & thick outlined radio rings */
+checkbutton > check {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 9999px;
+  border: 2px solid @plume_outline;
+  background-image: none;
+  background: transparent;
+  color: @plume_on_accent;
+  box-shadow: none;
+}
+checkbutton > check:checked, checkbutton > check:indeterminate {
+  border-color: @plume_accent;
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+checkbutton > radio {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 9999px;
+  border: 2px solid @plume_outline;
+  background-image: none;
+  background: transparent;
+  box-shadow: none;
+}
+checkbutton > radio:checked {
+  border-color: @plume_accent;
+  border-width: 5px;
+  background: @plume_card;
+}
+button.ps-swatch {
+  border-radius: 12px;
+}
+button.ps-swatch-active {
+  border-radius: 9999px;
+  box-shadow: 0 0 0 2px @plume_accent;
+}
+.plume-surface button.plume-icon, button.plume-icon,
+.plume-surface button.plume-action, button.plume-action {
+  background: transparent;
+  color: @plume_fg;
+  padding: 4px 10px;
+}
+.plume-surface button.control-tile {
+  border-radius: 20px;
+  background: @plume_surface_highest;
+  border: none;
+  min-height: 44px;
+}
+.plume-surface button.control-tile.selected {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+.plume-surface button.control-tile.selected image,
+.plume-surface button.control-tile.selected .plume-muted {
+  color: @plume_on_accent;
+}
+
+/* M3 text fields (12px medium radius or full search pill) */
+entry, passwordentry, .pf-path {
+  border-radius: 12px;
+  background: @plume_surface_highest;
+  border: 1px solid @plume_outline_variant;
+  min-height: 32px;
+}
+searchentry {
+  border-radius: 9999px;
+  background: @plume_surface_highest;
+  border: none;
+  min-height: 34px;
+}
+entry:focus-within, passwordentry:focus-within, .pf-path:focus-within {
+  border-color: @plume_accent;
+  box-shadow: 0 0 0 1px @plume_accent;
+}
+
+/* M3 Segmented buttons */
+.ps-modes {
+  border-radius: 9999px;
+  background: transparent;
+  border: 1px solid @plume_outline;
+  padding: 0;
+}
+.ps-modes button {
+  border-radius: 9999px;
+  min-height: 30px;
+  background: transparent;
+  color: @plume_fg;
+}
+.ps-modes button:checked {
+  background: @plume_container;
+  color: @plume_on_container;
+  box-shadow: none;
+}
+
+/* Signature Material 3 Switch (52x32, 2px outline off, large round thumb) */
+.plume-surface switch, .ps-page switch {
+  min-width: 48px;
+  min-height: 26px;
+  padding: 2px;
+  border-radius: 9999px;
+  background: @plume_surface_highest;
+  border: 2px solid @plume_outline;
+}
+.plume-surface switch:checked, .ps-page switch:checked {
+  background: @plume_accent;
+  border-color: @plume_accent;
+}
+.plume-surface switch slider, .ps-page switch slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: 2px;
+  border-radius: 9999px;
+  background: @plume_outline;
+  box-shadow: none;
+}
+.plume-surface switch:checked slider, .ps-page switch:checked slider {
+  min-width: 22px;
+  min-height: 22px;
+  margin: 0;
+  background: @plume_on_accent;
+}
+
+/* M3 Expressive thicker sliders */
+.plume-surface scale trough, .ps-page scale trough {
+  min-height: 8px;
+  border-radius: 9999px;
+  background: @plume_container;
+}
+.plume-surface scale highlight, .ps-page scale highlight {
+  min-height: 8px;
+  border-radius: 9999px;
+  background: @plume_accent;
+}
+.plume-surface scale slider, .ps-page scale slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: -5px 0;
+  border-radius: 9999px;
+  background: @plume_accent;
+  border: 2px solid @plume_card;
+  box-shadow: none;
+}
+
+/* Dock & Tabs */
+.plume-dock-bar {
+  border: none;
+  border-radius: 24px;
+  padding: 6px 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+}
+button.plume-dock-item { border-radius: 16px; }
+button.plume-dock-item.active { background: @plume_container; }
+.plume-dock-dot { background: @plume_muted; }
+.active .plume-dock-dot { background: @plume_accent; min-width: 18px; }
+
+.plume-app notebook > header tab, .pf-tab-holder { border-radius: 9999px; }
+.plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
+  background-image: none;
+  background: @plume_container;
+  color: @plume_on_container;
+}
+.pf-window headerbar .pf-tab-holder.pf-tab-active button,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab-close,
+.pf-window headerbar .pf-tab-holder.pf-tab-active label,
+.pf-window headerbar .pf-tab-holder.pf-tab-active image {
+  color: @plume_on_container;
+}
+.launcher list row, .pf-list > row { border-radius: 9999px; }
+.ps-keycap { border-radius: 6px; border: none; background: @plume_container; color: @plume_on_container; }
+.plume-surface calendar grid label {
+  border-radius: 9999px;
+}
+.plume-surface calendar grid label.today {
+  box-shadow: inset 0 0 0 2px @plume_accent;
+}
+.plume-surface calendar grid label.day-number:selected {
+  background: @plume_accent;
+  color: @plume_on_accent;
+  border-radius: 9999px;
+}
+.osd-bar trough { min-height: 8px; border-radius: 9999px; background: @plume_container; }
+.osd-bar progress { min-height: 8px; border-radius: 9999px; background: @plume_accent; }
+button.ps-wall-item {
+  border-radius: 14px;
+  background: transparent;
+  border: none;
+  padding: 6px;
+  box-shadow: none;
+}
+button.ps-wall-item:hover {
+  background: @plume_container;
+  color: @plume_on_container;
+}
+button.ps-wall-item:active {
+  border-radius: 10px;
+}

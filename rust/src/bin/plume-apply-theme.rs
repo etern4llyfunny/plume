@@ -32,8 +32,10 @@ fn valid_hex_color(s: &str) -> bool {
         && b[1..].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn load_theme() -> (String, String, String) {
+fn load_theme() -> (String, String, String, String) {
     let values = preferences("theme.ini");
+    let style = plume::style::normalize_style(values.get("style").map(String::as_str)).to_owned();
+    let spec = plume::style::style_spec(&style);
     let mode = match values.get("mode").map(String::as_str) {
         Some("light") => "light",
         Some("purple") => "purple",
@@ -41,17 +43,22 @@ fn load_theme() -> (String, String, String) {
         _ => "dark",
     }
     .to_owned();
+    let default_accent = if mode == "light" {
+        spec.accent_light
+    } else {
+        spec.accent_dark
+    };
     let accent = values
         .get("accent")
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| valid_hex_color(s))
-        .unwrap_or_else(|| "#2f7fe6".to_owned());
+        .unwrap_or_else(|| default_accent.to_owned());
     let tint = values
         .get("tint")
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| valid_hex_color(s))
         .unwrap_or_else(|| "#6d28d9".to_owned());
-    (mode, accent, tint)
+    (style, mode, accent, tint)
 }
 
 struct PanelCfg {
@@ -157,43 +164,37 @@ fn selection_text(accent: &str) -> &'static str {
     if y > 0.179 { "#000000" } else { "#ffffff" }
 }
 
-fn parse_gtk_palette(css: &str) -> HashMap<String, String> {
-    let mut colors = HashMap::new();
-    for line in css.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("@define-color plume_") else {
-            continue;
-        };
-        let Some((name, val_part)) = rest.split_once(' ') else {
-            continue;
-        };
-        let val = val_part.trim().trim_end_matches(';');
-        if valid_hex_color(val) {
-            colors.insert(name.to_owned(), val.to_owned());
-        }
-    }
-    colors
-}
-
-fn build_palette(mode: &str, accent: &str, tint: &str) -> HashMap<String, String> {
-    let mut p = if mode == "custom" {
-        plume::palette::custom_tokens(tint)
-    } else {
-        let css = fs::read_to_string(root_dir().join(format!("config/gtk/{mode}.css")))
-            .unwrap_or_default();
-        parse_gtk_palette(&css)
-    };
+fn build_palette(style: &str, mode: &str, accent: &str, tint: &str) -> HashMap<String, String> {
+    let seed = plume::wallpaper_seed();
+    let mut p = plume::style::build_style_palette(
+        &root_dir(),
+        style,
+        mode,
+        accent,
+        tint,
+        seed.as_deref(),
+    );
     let large = preferences("accessibility.ini")
         .get("large_text")
         .is_some_and(|v| v == "true");
     let gtk = "resource:///org/gtk/libgtk/theme";
-    let is_light = mode == "light" || (mode == "custom" && plume::palette::is_light_tint(tint));
+    let is_light = p.get("mode").is_some_and(|m| m == "light");
     let base_mode = if is_light { "light" } else { "dark" };
     let variant = if is_light { "" } else { "-dark" };
-    p.insert("mode".into(), base_mode.into());
-    p.insert("accent".into(), accent.into());
-    p.insert("on_accent".into(), selection_text(accent).into());
-    p.insert("family".into(), interface_font());
+    let eff_accent = p
+        .get("accent")
+        .cloned()
+        .unwrap_or_else(|| accent.to_owned());
+    p.insert("on_accent".into(), selection_text(&eff_accent).into());
+    let family = {
+        let user_fam = preferences("typography.ini").get("family").cloned().unwrap_or_default();
+        if !user_fam.is_empty() {
+            interface_font()
+        } else {
+            plume::effective_ui_font(style)
+        }
+    };
+    p.insert("family".into(), family);
     p.insert("size".into(), if large { "13" } else { "10.5" }.into());
     p.insert("pixels".into(), if large { "18" } else { "14" }.into());
     p.insert(
@@ -897,6 +898,69 @@ fn write_gtk_themes(rt: &Path, p: &HashMap<String, String>) {
     let tdir = rt.join("share/themes/Plume");
     let _ = fs::create_dir_all(tdir.join("gtk-3.0"));
     let _ = fs::create_dir_all(tdir.join("gtk-4.0"));
+    let style_id = pal(p, "style", "plume");
+    let (ctrl_rad, close_hover, border_css) = match style_id {
+        "liquid-glass" => ("9999px", "#ff453a", "transparent"),
+        "apple-classic" => ("6px", "#ff453a", pal(p, "border", "#d6d6da")),
+        "material-you" => ("9999px", pal(p, "danger", "#b3261e"), "transparent"),
+        "one-ui" => ("9999px", "#d93e3e", "transparent"),
+        "nothing" => ("9999px", "#d71921", pal(p, "border", "#2c2c2e")),
+        "fluent" => ("4px", "#c42b1c", pal(p, "border", "#3d3d3d")),
+        _ => ("6px", "#e04f3e", pal(p, "border", "#383c43")),
+    };
+    let entry_rad = match style_id {
+        "liquid-glass" | "one-ui" | "nothing" => "9999px",
+        "material-you" => "12px",
+        "fluent" => "4px",
+        _ => "6px",
+    };
+    let titlebtn_css = match style_id {
+        "liquid-glass" | "apple-classic" => r#"
+  border-radius: 9999px;
+  min-width: 12px;
+  min-height: 12px;
+  margin: 0 4px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.14);"#,
+        "fluent" => r#"
+  border-radius: 0;
+  min-width: 44px;
+  min-height: 32px;
+  margin: 0;
+  border: none;"#,
+        "material-you" | "one-ui" | "nothing" => r#"
+  border-radius: 9999px;
+  border: 1px solid transparent;"#,
+        _ => r#"
+  border-radius: 5px;
+  border: 1px solid transparent;"#,
+    };
+    let traffic_dots = if matches!(style_id, "liquid-glass" | "apple-classic") {
+        r#"
+headerbar button.titlebutton.close, .titlebar button.titlebutton.close,
+headerbar windowcontrols > button.close, .titlebar windowcontrols > button.close { background-color: #ff5f57; color: transparent; }
+headerbar button.titlebutton.minimize, .titlebar button.titlebutton.minimize,
+headerbar windowcontrols > button.minimize, .titlebar windowcontrols > button.minimize { background-color: #febc2e; color: transparent; }
+headerbar button.titlebutton.maximize, .titlebar button.titlebutton.maximize,
+headerbar windowcontrols > button.maximize, .titlebar windowcontrols > button.maximize { background-color: #28c840; color: transparent; }
+"#
+    } else {
+        ""
+    };
+    let header_sep = if matches!(style_id, "material-you" | "one-ui") {
+        "none"
+    } else if style_id == "nothing" {
+        "1px dashed @borders"
+    } else {
+        "1px solid @borders"
+    };
+    let header_sep_gtk4 = if matches!(style_id, "material-you" | "one-ui") {
+        "none".to_owned()
+    } else if style_id == "nothing" {
+        format!("1px dashed {}", pal(p, "border", "#2c2c2e"))
+    } else {
+        format!("1px solid {}", pal(p, "border", "#383c43"))
+    };
 
     let gtk3 = format!(
         r#"@import url("{gtk3_base}");
@@ -927,6 +991,7 @@ menubar, toolbar, headerbar, .titlebar {{
   background-image: none;
   color: {fg};
   border-color: {border};
+  border-bottom: {header_sep};
   box-shadow: none;
 }}
 .thunar .sidebar, .thunar .sidebar .view, .thunar treeview.sidebar {{
@@ -945,7 +1010,7 @@ entry {{
   background-color: {hover};
   color: {fg};
   border: 1px solid {border};
-  border-radius: 6px;
+  border-radius: {entry_rad};
   box-shadow: none;
 }}
 entry:focus {{
@@ -955,31 +1020,33 @@ button {{
   background-image: none;
   background-color: {hover};
   color: {fg};
-  border: 1px solid {border};
-  border-radius: 6px;
+  border: 1px solid {border_css};
+  border-radius: {ctrl_rad};
   box-shadow: none;
 }}
 button:hover {{
   border-color: {accent};
 }}
-/* Flat Plume controls for client-decorated GTK3 windows. */
+button.suggested-action, button.default {{
+  background-color: {accent};
+  color: {on_accent};
+  border-color: transparent;
+}}
 headerbar button.titlebutton, .titlebar button.titlebutton {{
   background-image: none;
   background-color: transparent;
-  border: 1px solid transparent;
-  border-radius: 5px;
   box-shadow: none;
-  color: {fg};
+  color: {fg};{titlebtn_css}
 }}
 headerbar button.titlebutton:hover, .titlebar button.titlebutton:hover {{
   background-color: {hover};
   border-color: {border};
 }}
 headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hover {{
-  background-color: #e04f3e;
-  border-color: #e04f3e;
+  background-color: {close_hover};
+  border-color: {close_hover};
   color: #ffffff;
-}}
+}}{traffic_dots}
 notebook > header {{
   background-color: {base};
   border-color: {border};
@@ -1022,7 +1089,7 @@ menu menuitem:hover, .menu menuitem:hover {{
 @define-color headerbar_bg_color {base};
 @define-color headerbar_fg_color {fg};
 @define-color headerbar_border_color {border};
-@define-color card_bg_color {base};
+@define-color card_bg_color {card};
 @define-color card_fg_color {fg};
 @define-color popover_bg_color {bg};
 @define-color popover_fg_color {fg};
@@ -1046,7 +1113,7 @@ headerbar, .titlebar {{
   background-color: {base};
   background-image: none;
   color: {fg};
-  border-bottom: 1px solid {border};
+  border-bottom: {header_sep_gtk4};
   box-shadow: none;
 }}
 notebook > header {{
@@ -1061,38 +1128,51 @@ popover > contents {{
   color: {fg};
   border: 1px solid {border};
 }}
-button {{
+button, window.dialog button {{
   background-image: none;
   background-color: {hover};
   color: {fg};
-  border: 1px solid {border};
+  border: 1px solid {border_css};
+  border-radius: {ctrl_rad};
   box-shadow: none;
 }}
-button:hover {{
+button:hover, window.dialog button:hover {{
   border-color: {accent};
 }}
-/* GTK4 controls: square corners and a restrained hover state. */
+button.suggested-action, button.default,
+window.dialog button.suggested-action, window.dialog button.default {{
+  background-color: {accent};
+  color: {on_accent};
+  border-color: transparent;
+}}
+checkbutton > check {{
+  border-radius: {check_rad};
+}}
+checkbutton > check:checked {{
+  background-color: {accent};
+  border-color: {accent};
+  color: {on_accent};
+}}
 headerbar windowcontrols > button, .titlebar windowcontrols > button {{
   background-image: none;
   background-color: transparent;
-  border: 1px solid transparent;
-  border-radius: 5px;
   box-shadow: none;
-  color: {fg};
+  color: {fg};{titlebtn_css}
 }}
 headerbar windowcontrols > button:hover, .titlebar windowcontrols > button:hover {{
   background-color: {hover};
   border-color: {border};
 }}
 headerbar windowcontrols > button.close:hover, .titlebar windowcontrols > button.close:hover {{
-  background-color: #e04f3e;
-  border-color: #e04f3e;
+  background-color: {close_hover};
+  border-color: {close_hover};
   color: #ffffff;
-}}
+}}{traffic_dots}
 entry {{
   background-color: {base};
   color: {fg};
   border: 1px solid {border};
+  border-radius: {entry_rad};
 }}
 entry:focus-within {{
   border-color: {accent};
@@ -1100,6 +1180,7 @@ entry:focus-within {{
 "#,
         gtk4_base = pal(p, "gtk4_base", "resource:///org/gtk/libgtk/theme/Default/Default-dark.css"),
         bg = pal(p, "bg", "#1c1e22"),
+        card = pal(p, "card", "#26292e"),
         fg = pal(p, "fg", "#f1f2f4"),
         base = pal(p, "base", "#16181c"),
         border = pal(p, "border", "#383c43"),
@@ -1107,6 +1188,7 @@ entry:focus-within {{
         on_accent = pal(p, "on_accent", "#ffffff"),
         family = pal(p, "family", "Adwaita Sans"),
         hover = pal(p, "hover", "#26292e"),
+        check_rad = if matches!(style_id, "material-you" | "one-ui") { "9999px" } else { "4px" },
     );
     let _ = write_changed(&tdir.join("gtk-4.0/gtk.css"), &gtk4);
 }
@@ -1132,16 +1214,17 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
         .map(String::as_str)
         .filter(|v| matches!(*v, "top-right" | "top-left" | "bottom-right" | "bottom-left" | "top-center"))
         .unwrap_or("top-right");
+    let spec = plume::style::style_spec(pal(p, "style", "plume"));
     let opacity = prefs
         .get("opacity")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(100)
+        .unwrap_or(spec.mako_opacity)
         .clamp(50, 100);
     let radius = prefs
         .get("radius")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(12)
-        .clamp(0, 20);
+        .unwrap_or(spec.mako_radius)
+        .clamp(0, 28);
     let timeout_ms = prefs
         .get("timeout_secs")
         .and_then(|v| v.parse::<i64>().ok())
@@ -1150,6 +1233,7 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
         * 1000;
     let bg_val = mako_hex_alpha(pal(p, "bg", "#1c1e22"), opacity);
     let radius_val = radius.to_string();
+    let border_size_val = spec.mako_border_size.to_string();
     let timeout_val = timeout_ms.to_string();
     let font_val = format!("{} {}", pal(p, "family", "Adwaita Sans"), pal(p, "size", "10.5"));
     let fields = [
@@ -1157,6 +1241,7 @@ fn write_mako(rt: &Path, p: &HashMap<String, String>) -> bool {
         ("background-color=", bg_val.as_str()),
         ("text-color=", pal(p, "fg", "#f1f2f4")),
         ("border-color=", pal(p, "border", "#383c43")),
+        ("border-size=", border_size_val.as_str()),
         ("border-radius=", radius_val.as_str()),
         ("default-timeout=", timeout_val.as_str()),
     ];
@@ -1217,9 +1302,10 @@ fn write_logo(rt: &Path, mode: &str, panel: &PanelCfg) -> (PathBuf, bool) {
 }
 
 fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: bool) {
-    let (mode, accent, tint) = load_theme();
+    let (style, mode, accent, tint) = load_theme();
+    let spec = plume::style::style_spec(&style);
     let mut panel = load_panel();
-    let p = build_palette(&mode, &accent, &tint);
+    let p = build_palette(&style, &mode, &accent, &tint);
     let pixels: i64 = pal(&p, "pixels", "14").parse().unwrap_or(14);
     panel.compact = compact_panel(&panel, pixels);
 
@@ -1238,7 +1324,7 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
         return;
     }
 
-    let is_light = mode == "light" || (mode == "custom" && plume::palette::is_light_tint(&tint));
+    let is_light = p.get("mode").is_some_and(|m| m == "light");
     let mut gset = Command::new("gsettings");
     gset.args([
         "set",
@@ -1251,6 +1337,25 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
         },
     ]);
     let _ = run_with_timeout(&mut gset, 3);
+
+    let mut wm_gset = Command::new("gsettings");
+    wm_gset.args([
+        "set",
+        "org.gnome.desktop.wm.preferences",
+        "button-layout",
+        plume::style::gtk_button_layout(spec),
+    ]);
+    let _ = run_with_timeout(&mut wm_gset, 3);
+
+    let icon_theme = plume::style::effective_icon_theme(spec, is_light);
+    let mut ic_gset = Command::new("gsettings");
+    ic_gset.args([
+        "set",
+        "org.gnome.desktop.interface",
+        "icon-theme",
+        &icon_theme,
+    ]);
+    let _ = run_with_timeout(&mut ic_gset, 3);
 
     write_gtk_themes(rt, &p);
     let mako_changed = write_mako(rt, &p);

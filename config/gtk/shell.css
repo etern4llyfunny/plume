@@ -1,8 +1,12 @@
 /* The same controls are used in Plume windows and layer-shell surfaces. */
-window.plume-app, window.pf-dialog, window.dialog {
+window.plume-app, window.pf-dialog, window.dialog,
+window.plume-app.csd, window.pf-dialog.csd, window.dialog.csd {
   background: @plume_bg;
   color: @plume_fg;
   border-radius: 12px;
+  border: none;
+  outline: none;
+  box-shadow: none;
 }
 window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen { border-radius: 0; }
 /* GtkAlertDialog has a separate title strip and action area. Their GTK

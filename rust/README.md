@@ -1,4 +1,4 @@
-# Компоненты Plume на Rust (0.4.3)
+# Компоненты Plume на Rust (0.4.4)
 
 В автономной сборке (`rust/`) на чистый Rust переписаны **все 28 исполняемых компонентов Plume** и общие модули (`ui`, `popup`, `notifications`, `history`, `startup`, `transfer`, `sound`, `mixer`, `brightness`, `network`, `bluetooth`, `display_settings`, `terminal`, `toplevel`, `panel`, `keybindings`, `runtime`, `json`):
 
@@ -20,7 +20,7 @@
 
 ## Автообновление через `sudo pacman -Syu`
 
-После push тега вида `v*-rust` (например `v0.4.3-rust`) workflow [`.github/workflows/release-pacman.yml`](../.github/workflows/release-pacman.yml)
+После push тега вида `v*-rust` (например `v0.4.4-rust`) workflow [`.github/workflows/release-pacman.yml`](../.github/workflows/release-pacman.yml)
 собирает пакет из `rust/`, запускает `make -C rust unit` и `tests/cli_regression.py`,
 обновляет базу `plume.db` через `repo-add` и публикует их в rolling-релиз `pacman-rust` на GitHub.
 

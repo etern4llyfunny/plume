@@ -35,7 +35,7 @@ const PAGES: &[PageDef] = &[
         id: "appearance",
         title: "Внешний вид",
         icon: "preferences-desktop-appearance-symbolic",
-        keywords: "тема темная тёмная светлая акцент цвет шрифт гарнитура текст панель док конструктор модули цп часы обои фон видео гиф gif анимация живые плейлист размытие значки прозрачность waybar озу память ram логотип logo ouvert окна окно форма скругление углы маска рисовать css",
+        keywords: "тема темная тёмная светлая акцент цвет шрифт гарнитура текст панель док конструктор модули цп часы обои фон видео гиф gif анимация живые плейлист размытие значки прозрачность waybar озу память ram логотип logo ouvert окна окно форма скругление углы маска рисовать css стиль liquid glass apple macos sequoia tahoe material you m3 google one ui samsung nothing fluent windows 11",
         new_group: false,
         build: |app| appearance::build_appearance_page(app).upcast(),
         refresh: None,
@@ -218,6 +218,13 @@ pub struct SettingsApp {
     row_keywords: RefCell<HashMap<gtk::ListBoxRow, String>>,
 
     // Внешний вид
+    pub style: RefCell<String>,
+    pub dynamic_wallpaper: Cell<bool>,
+    pub style_loading: Cell<bool>,
+    pub style_cards: RefCell<Vec<gtk::ToggleButton>>,
+    pub style_previews: RefCell<Vec<gtk::DrawingArea>>,
+    pub dynamic_wall_row: RefCell<Option<gtk::Box>>,
+    pub dynamic_wall_switch: RefCell<Option<gtk::Switch>>,
     pub mode: RefCell<String>,
     pub accent: RefCell<String>,
     pub tint: RefCell<String>,
@@ -247,6 +254,11 @@ pub struct SettingsApp {
     pub panel_memory: RefCell<Option<gtk::Switch>>,
     pub dock_enabled: RefCell<Option<gtk::Switch>>,
     pub dock_position: RefCell<Option<gtk::DropDown>>,
+    pub dock_shape: RefCell<Option<gtk::DropDown>>,
+    pub dock_radius_row: RefCell<Option<gtk::Box>>,
+    pub dock_radius: RefCell<Option<gtk::Scale>>,
+    pub dock_margin_row: RefCell<Option<gtk::Box>>,
+    pub dock_margin: RefCell<Option<gtk::Scale>>,
     pub dock_autohide: RefCell<Option<gtk::Switch>>,
     pub dock_icon_size: RefCell<Option<gtk::Scale>>,
     pub dock_opacity: RefCell<Option<gtk::Scale>>,
@@ -393,6 +405,13 @@ impl SettingsApp {
             words: RefCell::new(Vec::new()),
             row_pages: RefCell::new(HashMap::new()),
             row_keywords: RefCell::new(HashMap::new()),
+            style: RefCell::new("plume".to_owned()),
+            dynamic_wallpaper: Cell::new(true),
+            style_loading: Cell::new(false),
+            style_cards: RefCell::new(Vec::new()),
+            style_previews: RefCell::new(Vec::new()),
+            dynamic_wall_row: RefCell::new(None),
+            dynamic_wall_switch: RefCell::new(None),
             mode: RefCell::new("dark".to_owned()),
             accent: RefCell::new("#2f7fe6".to_owned()),
             tint: RefCell::new("#6d28d9".to_owned()),
@@ -422,6 +441,11 @@ impl SettingsApp {
             panel_memory: RefCell::new(None),
             dock_enabled: RefCell::new(None),
             dock_position: RefCell::new(None),
+            dock_shape: RefCell::new(None),
+            dock_radius_row: RefCell::new(None),
+            dock_radius: RefCell::new(None),
+            dock_margin_row: RefCell::new(None),
+            dock_margin: RefCell::new(None),
             dock_autohide: RefCell::new(None),
             dock_icon_size: RefCell::new(None),
             dock_opacity: RefCell::new(None),
@@ -618,6 +642,8 @@ impl SettingsApp {
         }
 
         let (mode, accent, tint) = load_theme_state();
+        self.style.replace(model::load_theme_style());
+        self.dynamic_wallpaper.set(model::load_dynamic_wallpaper());
         self.mode.replace(mode);
         self.accent.replace(accent);
         self.tint.replace(tint);
@@ -755,16 +781,24 @@ impl SettingsApp {
             let was_mode = state.mode.borrow().clone();
             let was_accent = state.accent.borrow().clone();
             let was_tint = state.tint.borrow().clone();
+            let was_style = state.style.borrow().clone();
+            let was_dyn = state.dynamic_wallpaper.get();
+            let now_style = model::load_theme_style();
+            let now_dyn = model::load_dynamic_wallpaper();
             let (mode, accent, tint) = load_theme_state();
             let now_mode = mode.clone();
             let now_accent = accent.clone();
             let now_tint = tint.clone();
+            state.style.replace(now_style.clone());
+            state.dynamic_wallpaper.set(now_dyn);
             state.mode.replace(mode);
             state.accent.replace(accent);
             state.tint.replace(tint);
             appearance::apply_window_css(&state);
             if state.wall_pic.borrow().is_some()
-                && (was_mode != now_mode
+                && (was_style != now_style
+                    || was_dyn != now_dyn
+                    || was_mode != now_mode
                     || !was_accent.eq_ignore_ascii_case(&now_accent)
                     || !was_tint.eq_ignore_ascii_case(&now_tint))
             {

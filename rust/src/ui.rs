@@ -27,10 +27,12 @@ const GTK_LIST_TAB_ITEM: c_int = 1;
 
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub style: String,
     pub mode: String,
     pub tint: String,
     pub light: bool,
     pub accent: String,
+    pub dynamic_wallpaper: bool,
 }
 
 pub fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), glib::Error> {
@@ -134,6 +136,8 @@ pub fn valid_color(hex: &str) -> bool {
 }
 
 pub fn theme() -> Theme {
+    let style = crate::style::normalize_style(Some(pref_str("theme.ini", "style", "plume").as_str())).to_owned();
+    let spec = crate::style::style_spec(&style);
     let raw_mode = pref_str("theme.ini", "mode", "dark");
     let raw_tint = pref_str("theme.ini", "tint", "#6d28d9");
     let tint = if valid_color(&raw_tint) {
@@ -149,17 +153,73 @@ pub fn theme() -> Theme {
     }
     .to_owned();
     let light = mode == "light" || (mode == "custom" && crate::palette::is_light_tint(&tint));
+    let dynamic_wallpaper = pref_str("theme.ini", "dynamic_wallpaper", "true") != "false";
     let accent = pref_str("theme.ini", "accent", "");
+    let fallback_accent = if light {
+        spec.accent_light
+    } else {
+        spec.accent_dark
+    };
     Theme {
+        style,
         light,
         mode,
         tint,
         accent: if valid_color(&accent) {
             accent
         } else {
-            "#2f7fe6".to_owned()
+            fallback_accent.to_owned()
         },
+        dynamic_wallpaper,
     }
+}
+
+pub fn wallpaper_seed_for(t: &Theme) -> Option<String> {
+    let spec = crate::style::style_spec(&t.style);
+    if !spec.dynamic_from_wallpaper || !t.dynamic_wallpaper || t.mode == "custom" {
+        return None;
+    }
+    let pref = glib::user_config_dir().join("plume/wallpaper");
+    let chosen = fs::read_to_string(&pref)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_wallpaper_for_mode(&t.mode, &t.accent));
+    let mtime = fs::metadata(&chosen)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    use std::cell::RefCell;
+    thread_local! {
+        static SEED_CACHE: RefCell<Option<(PathBuf, Option<std::time::SystemTime>, Option<String>)>> = const { RefCell::new(None) };
+    }
+    SEED_CACHE.with(|cell| {
+        if let Some((ref path, cached_mtime, ref seed)) = *cell.borrow()
+            && path == &chosen
+            && cached_mtime == mtime
+        {
+            return seed.clone();
+        }
+        let seed = crate::palette::extract_seed_from_file(&chosen);
+        cell.replace(Some((chosen, mtime, seed.clone())));
+        seed
+    })
+}
+
+pub fn effective_ui_font(style_id: &str) -> String {
+    let family = pref_str("typography.ini", "family", "");
+    let fonts = ui_fonts();
+    if !family.is_empty() && fonts.iter().any(|f| f == &family) {
+        return family;
+    }
+    let spec = crate::style::style_spec(style_id);
+    let map = default_font_map();
+    for &cand in spec.ui_fonts {
+        if map.family(cand).is_some() {
+            return cand.to_owned();
+        }
+    }
+    fonts.into_iter().next().unwrap_or_else(|| "Sans".to_owned())
 }
 
 pub fn root_dir() -> PathBuf {
@@ -215,7 +275,17 @@ pub fn ui_font() -> String {
 const EMERALD_ACCENT: &str = "#22b573";
 
 pub fn default_wallpaper_for_mode(mode: &str, accent: &str) -> PathBuf {
+    let style_id = crate::style::normalize_style(Some(pref_str("theme.ini", "style", "plume").as_str()));
+    let spec = crate::style::style_spec(style_id);
     let assets = root_dir().join("assets");
+    if style_id != "plume" {
+        let is_light = mode == "light"
+            || (mode == "custom" && crate::palette::is_light_tint(&pref_str("theme.ini", "tint", "#6d28d9")));
+        let cand = assets.join(if is_light { spec.wallpaper_light } else { spec.wallpaper_dark });
+        if cand.is_file() {
+            return cand;
+        }
+    }
     if mode == "light" {
         return assets.join("flight-light.png");
     }
@@ -254,7 +324,7 @@ pub fn theme_wallpaper() -> PathBuf {
 
 pub fn is_builtin_flight_wallpaper(path: &str) -> bool {
     let assets = root_dir().join("assets");
-    [
+    if [
         "flight-dark.png",
         "flight-light.png",
         "flight-emerald.png",
@@ -262,6 +332,13 @@ pub fn is_builtin_flight_wallpaper(path: &str) -> bool {
     ]
     .iter()
     .any(|name| assets.join(name) == Path::new(path))
+    {
+        return true;
+    }
+    crate::style::STYLES.iter().any(|spec| {
+        assets.join(spec.wallpaper_dark) == Path::new(path)
+            || assets.join(spec.wallpaper_light) == Path::new(path)
+    })
 }
 
 /// When switching between dark and light mode, update built-in wallpaper pairs
@@ -498,37 +575,42 @@ pub fn panel_edge() -> PanelEdge {
 
 fn refresh_palette(provider: &gtk::CssProvider) {
     let t = theme();
-    let base = if t.mode == "custom" {
-        crate::palette::custom_palette_css(&t.tint)
+    let seed = wallpaper_seed_for(&t);
+    let p = crate::style::build_style_palette(
+        &root_dir(),
+        &t.style,
+        &t.mode,
+        &t.accent,
+        &t.tint,
+        seed.as_deref(),
+    );
+    let base = crate::style::extended_css_defines(&p, &t.style);
+    let eff_accent = p
+        .get("accent")
+        .map(String::as_str)
+        .unwrap_or(t.accent.as_str());
+    let swatch = gdk::RGBA::parse(eff_accent).unwrap_or(gdk::RGBA::BLACK);
+    let (fill, bright) = if t.style == "material-you" || t.style == "nothing" {
+        (eff_accent.to_owned(), luminance(swatch) >= 0.28)
     } else {
-        let css_name = match t.mode.as_str() {
-            "light" => "light.css",
-            "purple" => "purple.css",
-            _ => "dark.css",
-        };
-        let path = root_dir().join("config/gtk").join(css_name);
-        match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(err) => {
-                glib::g_warning!("plume", "{err}");
-                return;
-            }
-        }
+        control_color(swatch, t.light)
     };
-    let swatch = gdk::RGBA::parse(&t.accent).unwrap_or(gdk::RGBA::BLACK);
-    let (fill, bright) = control_color(swatch, t.light);
     let on_swatch = if luminance(swatch) > 0.179 {
         "black"
     } else {
         "white"
     };
-    let on_accent = if bright { DARK_INK } else { "#ffffff" };
+    let on_accent = p
+        .get("on_accent")
+        .map(String::as_str)
+        .filter(|_| t.style == "material-you" || t.style == "nothing")
+        .unwrap_or(if bright { DARK_INK } else { "#ffffff" });
     let hover_mix = if bright { "white" } else { "black" };
     let highlight_mix = if bright == t.light { "0.36" } else { "0.24" };
     let selection_mix = if t.light { "0.12" } else { "0.18" };
     let palette = format!(
         "{base}\n\
-         @define-color plume_swatch {accent};\n\
+         @define-color plume_swatch {eff_accent};\n\
          @define-color plume_on_swatch {on_swatch};\n\
          @define-color plume_accent {fill};\n\
          @define-color plume_on_accent {on_accent};\n\
@@ -537,14 +619,27 @@ fn refresh_palette(provider: &gtk::CssProvider) {
          @define-color plume_selection mix(@plume_base, @plume_highlight, {selection_mix});\n\
          @define-color plume_secondary mix(@plume_fg, @plume_muted, 0.55);\n\
          @define-color plume_line alpha(@plume_fg, 0.085);\n\
-         @define-color plume_control alpha(@plume_fg, 0.075);\n",
-        accent = t.accent,
+         @define-color plume_control alpha(@plume_fg, 0.075);\n"
     );
     provider.load_from_string(&palette);
 }
 
+fn refresh_style_overlay(provider: &gtk::CssProvider) {
+    let t = theme();
+    let spec = crate::style::style_spec(&t.style);
+    if let Some(css_rel) = spec.css_file {
+        let path = root_dir().join("config/gtk").join(css_rel);
+        if let Ok(body) = fs::read_to_string(&path) {
+            provider.load_from_string(&body);
+            return;
+        }
+    }
+    provider.load_from_string("");
+}
+
 fn refresh_accessibility(provider: &gtk::CssProvider) {
-    let family = ui_font();
+    let t = theme();
+    let family = effective_ui_font(&t.style);
     let large = pref_str("accessibility.ini", "large_text", "false") == "true";
     let css = format!(
         "window, tooltip {{ font-family: \"{family}\", sans-serif; font-size: {}px; }}",
@@ -558,9 +653,12 @@ fn refresh_accessibility(provider: &gtk::CssProvider) {
         .filter(|&v| (16..=64).contains(&v))
         .map(|v| v as i32)
         .unwrap_or(24);
+    let spec = crate::style::style_spec(&t.style);
+    let icon_theme = crate::style::effective_icon_theme(spec, t.light);
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_enable_animations(!motion);
         settings.set_gtk_cursor_theme_size(cursor);
+        settings.set_gtk_icon_theme_name(Some(&icon_theme));
     }
 }
 
@@ -573,11 +671,21 @@ fn refresh_window_shape(provider: &gtk::CssProvider) {
         .unwrap_or(12);
     let css = if shape == "rounded" && radius > 0 {
         format!(
-            "window.plume-app, window.pf-dialog, window.dialog {{ border-radius: {radius}px; }}\n\
-             window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen {{ border-radius: 0; }}"
+            "window.plume-app, window.pf-dialog, window.dialog, \
+             window.plume-app.csd, window.pf-dialog.csd, window.dialog.csd \
+             {{ border-radius: {radius}px; border: none; outline: none; box-shadow: none; }}\n\
+             window.plume-app headerbar, window.pf-dialog headerbar, window.dialog headerbar \
+             {{ border-radius: {radius}px {radius}px 0 0; }}\n\
+             window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen, \
+             window.plume-app.maximized headerbar, window.plume-app.tiled headerbar, window.plume-app.fullscreen headerbar \
+             {{ border-radius: 0; }}"
         )
     } else {
-        "window.plume-app, window.pf-dialog, window.dialog { border-radius: 0; }".to_owned()
+        "window.plume-app, window.pf-dialog, window.dialog, \
+         window.plume-app.csd, window.pf-dialog.csd, window.dialog.csd \
+         { border-radius: 0; border: none; outline: none; box-shadow: none; }\n\
+         window.plume-app headerbar, window.pf-dialog headerbar, window.dialog headerbar \
+         { border-radius: 0; }".to_owned()
     };
     provider.load_from_string(&css);
 }
@@ -601,7 +709,14 @@ pub fn install_style(app: &gtk::Application) {
     // SAFETY: store marker and keep providers alive for the app's lifetime.
     unsafe { app.set_data("plume-colors", true) };
     let colors_watch = colors.clone();
-    desktop::watch(app, "theme.ini", move || refresh_palette(&colors_watch));
+    let style_css = gtk::CssProvider::new();
+    refresh_style_overlay(&style_css);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &style_css,
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 4,
+    );
+    let style_watch = style_css.clone();
 
     let type_css = gtk::CssProvider::new();
     refresh_accessibility(&type_css);
@@ -610,6 +725,19 @@ pub fn install_style(app: &gtk::Application) {
         &type_css,
         gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
     );
+    let type_theme = type_css.clone();
+    desktop::watch(app, "theme.ini", move || {
+        refresh_palette(&colors_watch);
+        refresh_style_overlay(&style_watch);
+        refresh_accessibility(&type_theme);
+    });
+    let colors_wall = colors.clone();
+    desktop::watch(app, "wallpaper", move || {
+        let t = theme();
+        if crate::style::style_spec(&t.style).dynamic_from_wallpaper && t.dynamic_wallpaper {
+            refresh_palette(&colors_wall);
+        }
+    });
     let type_a = type_css.clone();
     desktop::watch(app, "accessibility.ini", move || {
         refresh_accessibility(&type_a);
@@ -623,13 +751,13 @@ pub fn install_style(app: &gtk::Application) {
     gtk::style_context_add_provider_for_display(
         &display,
         &shape_css,
-        gtk::STYLE_PROVIDER_PRIORITY_USER + 4,
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 5,
     );
     let shape_watch = shape_css.clone();
     desktop::watch(app, "windows.ini", move || {
         refresh_window_shape(&shape_watch);
     });
-    unsafe { app.set_data("plume-providers", (colors, type_css, shape_css)) };
+    unsafe { app.set_data("plume-providers", (colors, style_css, type_css, shape_css)) };
     stylesheet_str("shell.css");
 }
 
@@ -674,10 +802,73 @@ pub fn app_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     win
 }
 
+fn apply_header_controls_style(header: &gtk::HeaderBar, style_id: &str) {
+    let spec = crate::style::style_spec(style_id);
+    header.set_decoration_layout(Some(crate::style::gtk_button_layout(spec)));
+    let is_traffic = spec.button_style == "traffic";
+    let is_fluent = spec.button_style == "fluent";
+    fn visit(widget: &gtk::Widget, is_traffic: bool, is_fluent: bool) {
+        if let Some(wc) = widget.downcast_ref::<gtk::WindowControls>() {
+            wc.set_valign(if is_traffic {
+                gtk::Align::Center
+            } else if is_fluent {
+                gtk::Align::Fill
+            } else {
+                gtk::Align::Center
+            });
+            let mut btn_opt = wc.first_child();
+            while let Some(b) = btn_opt {
+                if is_traffic {
+                    b.set_valign(gtk::Align::Center);
+                    b.set_halign(gtk::Align::Center);
+                    b.set_size_request(12, 12);
+                    if let Some(img) = b.first_child().and_downcast::<gtk::Image>() {
+                        img.set_pixel_size(8);
+                    }
+                } else if is_fluent {
+                    b.set_valign(gtk::Align::Fill);
+                    b.set_size_request(44, -1);
+                    if let Some(img) = b.first_child().and_downcast::<gtk::Image>() {
+                        img.set_pixel_size(12);
+                    }
+                } else {
+                    b.set_valign(gtk::Align::Center);
+                    b.set_size_request(-1, -1);
+                    if let Some(img) = b.first_child().and_downcast::<gtk::Image>() {
+                        img.set_pixel_size(-1);
+                    }
+                }
+                btn_opt = b.next_sibling();
+            }
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            visit(&c, is_traffic, is_fluent);
+            child = c.next_sibling();
+        }
+    }
+    visit(header.upcast_ref::<gtk::Widget>(), is_traffic, is_fluent);
+}
+
 pub fn header_bar() -> gtk::HeaderBar {
     assert!(gtk::is_initialized_main_thread());
     let header = gtk::HeaderBar::new();
-    header.set_decoration_layout(Some(":minimize,maximize,close"));
+    let apply_layout = |hb: &gtk::HeaderBar| {
+        let t = theme();
+        apply_header_controls_style(hb, &t.style);
+    };
+    apply_layout(&header);
+    header.connect_map(move |hb| {
+        let t = theme();
+        apply_header_controls_style(hb, &t.style);
+    });
+    let weak = header.downgrade();
+    desktop::watch(&header, "theme.ini", move || {
+        if let Some(hb) = weak.upgrade() {
+            apply_layout(&hb);
+        }
+    });
     header
 }
 

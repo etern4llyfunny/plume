@@ -8,7 +8,7 @@ mod tile;
 mod toplevel;
 
 use gtk::{Orientation, gio, glib, prelude::*};
-use layer::Edge;
+use layer::{DockShape, Edge};
 use model::{Item, Pin};
 use plume::panel::write_dock_state;
 use std::{
@@ -29,6 +29,8 @@ struct Dock {
     theme: gtk::IconTheme,
     css: gtk::CssProvider,
     edge: Cell<Edge>,
+    shape: Cell<DockShape>,
+    margin: Cell<i32>,
     enabled: Cell<bool>,
     autohide: Cell<bool>,
     revealed: Cell<bool>,
@@ -100,6 +102,8 @@ impl Dock {
                 tracker,
                 _app_monitor: app_monitor.clone(),
                 edge: Cell::new(Edge::Bottom),
+                shape: Cell::new(DockShape::Auto),
+                margin: Cell::new(12),
                 enabled: Cell::new(true),
                 autohide: Cell::new(false),
                 revealed: Cell::new(false),
@@ -166,6 +170,15 @@ impl Dock {
                 move || dock.configure()
             ),
         );
+        plume::watch(
+            &dock.window,
+            "theme.ini",
+            glib::clone!(
+                #[weak]
+                dock,
+                move || dock.configure()
+            ),
+        );
         app_monitor.connect_changed(glib::clone!(
             #[weak]
             dock,
@@ -186,7 +199,14 @@ impl Dock {
                     surface.connect_enter_monitor(move |_, _| {
                         if let Some(d) = dock_enter.upgrade() {
                             let edge = d.edge.get();
-                            edge.apply(&d.window, &d.bar, &d.row, &d.scroll);
+                            edge.apply(
+                                &d.window,
+                                &d.bar,
+                                &d.row,
+                                &d.scroll,
+                                d.shape.get(),
+                                d.margin.get(),
+                            );
                             if let Some(strip) = d.trigger.child().and_downcast::<gtk::Box>() {
                                 edge.apply_trigger(&d.trigger, &strip);
                             }
@@ -260,8 +280,54 @@ impl Dock {
         let path = glib::user_config_dir().join("plume/panel.ini");
         let cfg = layer::settings(&std::fs::read_to_string(path).unwrap_or_default());
         let btn_size = (cfg.icon_size + 16).max(36);
+        let dock_bg_token = match plume::theme_style().as_str() {
+            "liquid-glass" | "one-ui" | "material-you" => "@plume_card",
+            _ => "@plume_base",
+        };
+        let shape_css = match cfg.shape {
+            DockShape::Auto => String::new(),
+            DockShape::Pill => ".plume-dock-bar { border-radius: 9999px; padding: 5px; }\n\
+                 button.plume-dock-item { border-radius: 9999px; }\n"
+                .to_owned(),
+            DockShape::Rounded => {
+                let r = cfg.radius.clamp(0, 48);
+                let item_r = ((r as f64) * 0.65).round().clamp(0.0, 20.0) as i32;
+                format!(
+                    ".plume-dock-bar {{ border-radius: {r}px; }}\n\
+                     button.plume-dock-item {{ border-radius: {item_r}px; }}\n"
+                )
+            }
+            DockShape::Sharp => ".plume-dock-bar { border-radius: 0; }\n\
+                 button.plume-dock-item { border-radius: 0; }\n"
+                .to_owned(),
+            DockShape::Flat => {
+                let (pad, borders) = match cfg.edge {
+                    Edge::Bottom => (
+                        "4px 12px",
+                        "border-left: none; border-right: none; border-bottom: none;",
+                    ),
+                    Edge::Top => (
+                        "4px 12px",
+                        "border-left: none; border-right: none; border-top: none;",
+                    ),
+                    Edge::Left => (
+                        "12px 4px",
+                        "border-top: none; border-bottom: none; border-left: none;",
+                    ),
+                    Edge::Right => (
+                        "12px 4px",
+                        "border-top: none; border-bottom: none; border-right: none;",
+                    ),
+                };
+                format!(
+                    ".plume-dock-bar {{ border-radius: 0; {borders} padding: {pad}; box-shadow: none; }}\n\
+                     button.plume-dock-item {{ border-radius: 6px; }}\n"
+                )
+            }
+        };
         self.css.load_from_string(&format!(
-            ".plume-dock-bar {{ background: alpha(@plume_base, {}.{:02}); }}\n\
+            ".plume-dock-bar {{ background: alpha({dock_bg_token}, {}.{:02}); }}\n\
+             {shape_css}\
              button.plume-dock-item {{ min-width: {btn_size}px; min-height: {btn_size}px; }}\n\
              .plume-dock-trigger {{ background: rgba(0, 0, 0, 0.01); min-width: 6px; min-height: 6px; }}",
             cfg.opacity / 100,
@@ -274,9 +340,24 @@ impl Dock {
             self.cancel_hide();
             self.revealed.set(false);
         }
+        let remap = self.window.is_visible()
+            && (self.shape.get().is_flat() != cfg.shape.is_flat()
+                || (cfg.shape.is_flat() && self.edge.get() != cfg.edge));
         self.edge.set(cfg.edge);
+        self.shape.set(cfg.shape);
+        self.margin.set(cfg.margin);
+        if remap {
+            self.window.set_visible(false);
+        }
         layer::set_exclusive_auto(&self.window, !cfg.autohide);
-        cfg.edge.apply(&self.window, &self.bar, &self.row, &self.scroll);
+        cfg.edge.apply(
+            &self.window,
+            &self.bar,
+            &self.row,
+            &self.scroll,
+            cfg.shape,
+            cfg.margin,
+        );
         if let Some(strip) = self.trigger.child().and_downcast::<gtk::Box>() {
             cfg.edge.apply_trigger(&self.trigger, &strip);
         }

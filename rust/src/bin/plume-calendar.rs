@@ -10,6 +10,83 @@ fn clock_text(now: &glib::DateTime) -> Result<(glib::GString, glib::GString), gl
     Ok((now.format("%H:%M")?, now.format("%A, %-d %B")?))
 }
 
+fn analog_clock_widget() -> (gtk::DrawingArea, gtk::Box) {
+    let dial = gtk::DrawingArea::new();
+    dial.set_content_width(116);
+    dial.set_content_height(116);
+    dial.set_halign(gtk::Align::Center);
+    dial.set_valign(gtk::Align::Center);
+
+    dial.set_draw_func(|_, cr, w, h| {
+        let style = plume::theme_style();
+        let mode = plume::theme_mode();
+        let tint = plume::theme_tint();
+        let spec = plume::style::style_spec(&style);
+        let fallback_accent = if mode == "light" {
+            spec.accent_light
+        } else {
+            spec.accent_dark
+        };
+        let raw_accent = plume::pref(c"theme.ini", c"accent", c"");
+        let accent = if plume::valid_color(&raw_accent) {
+            raw_accent
+        } else {
+            fallback_accent.to_owned()
+        };
+        let seed = plume::wallpaper_seed();
+        let p = plume::style::build_style_palette(
+            &plume::root_dir(),
+            &style,
+            &mode,
+            &accent,
+            &tint,
+            seed.as_deref(),
+        );
+        let get = |k: &str, fb: &str| p.get(k).cloned().unwrap_or_else(|| fb.to_owned());
+        let Ok(now) = glib::DateTime::now_local() else {
+            return;
+        };
+        let hr = f64::from(now.hour());
+        let min = f64::from(now.minute());
+        let sec = f64::from(now.second());
+        let day_short = now.format("%a %-d").map(|s| s.to_string()).unwrap_or_default();
+
+        if style == "material-you" {
+            plume::shapes::draw_m3_clock(
+                cr,
+                w,
+                h,
+                hr,
+                min,
+                sec,
+                &get("container", "#4f378b"),
+                &get("accent", "#d0bcff"),
+                &get("on_container", "#eaddff"),
+                &day_short,
+            );
+        } else if style == "nothing" {
+            plume::shapes::draw_nothing_clock(
+                cr,
+                w,
+                h,
+                hr,
+                min,
+                sec,
+                &get("card", "#111111"),
+                &get("fg", "#ffffff"),
+                &get("muted", "#9a9a9e"),
+                &get("border", "#2c2c2e"),
+                &get("signal", "#d71921"),
+            );
+        }
+    });
+
+    let holder = gtk::Box::new(Orientation::Vertical, 0);
+    holder.append(&dial);
+    holder.set_visible(matches!(plume::theme_style().as_str(), "material-you" | "nothing"));
+    (dial, holder)
+}
+
 fn clock() -> gtk::Box {
     let clock = gtk::Box::new(Orientation::Vertical, 0);
     clock.set_hexpand(true);
@@ -39,12 +116,43 @@ fn clock() -> gtk::Box {
 
 fn date_panel() -> gtk::Box {
     let panel = gtk::Box::new(Orientation::Vertical, 12);
-    let heading = gtk::Box::new(Orientation::Horizontal, 8);
-    heading.append(&clock());
+    let heading = gtk::Box::new(Orientation::Horizontal, 12);
+    let (dial, dial_box) = analog_clock_widget();
+    heading.append(&dial_box);
+    let text_col = clock();
+    text_col.set_valign(gtk::Align::Center);
+    heading.append(&text_col);
     let today = gtk::Button::with_label("Сегодня");
     today.set_valign(gtk::Align::Center);
     heading.append(&today);
     panel.append(&heading);
+
+    let dial_tick = dial.downgrade();
+    let timer = Cell::new(Some(glib::timeout_add_seconds_local(1, move || {
+        if let Some(d) = dial_tick.upgrade()
+            && d.is_visible()
+        {
+            d.queue_draw();
+        }
+        glib::ControlFlow::Continue
+    })));
+    let dial_box_w = dial_box.downgrade();
+    let dial_w = dial.downgrade();
+    plume::watch(&panel, "theme.ini", move || {
+        let style = plume::theme_style();
+        let show = matches!(style.as_str(), "material-you" | "nothing");
+        if let Some(b) = dial_box_w.upgrade() {
+            b.set_visible(show);
+        }
+        if let Some(d) = dial_w.upgrade() {
+            d.queue_draw();
+        }
+    });
+    panel.connect_destroy(move |_| {
+        if let Some(id) = timer.take() {
+            id.remove();
+        }
+    });
 
     let section = gtk::Box::new(Orientation::Vertical, 4);
     section.add_css_class("cal-section");

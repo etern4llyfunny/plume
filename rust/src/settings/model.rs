@@ -177,6 +177,18 @@ pub const WALLPAPER_FILES: &[&str] = &[
     "flight-light.png",
     "flight-emerald.png",
     "flight-purple.png",
+    "wall-liquid-glass-dark.png",
+    "wall-liquid-glass-light.png",
+    "wall-apple-classic-dark.png",
+    "wall-apple-classic-light.png",
+    "wall-material-you-dark.png",
+    "wall-material-you-light.png",
+    "wall-one-ui-dark.png",
+    "wall-one-ui-light.png",
+    "wall-nothing-dark.png",
+    "wall-nothing-light.png",
+    "wall-fluent-dark.png",
+    "wall-fluent-light.png",
     "wallpaper.png",
     "wallpaper-light.png",
     "ouvert.png",
@@ -187,6 +199,18 @@ pub const WALLPAPER_TITLES: &[&str] = &[
     "Перо · день",
     "Перо · изумруд",
     "Перо · фиолетовый",
+    "Liquid Glass · ночь",
+    "Liquid Glass · день",
+    "Apple Classic · ночь",
+    "Apple Classic · день",
+    "Material You · ночь",
+    "Material You · день",
+    "One UI 7 · ночь",
+    "One UI 7 · день",
+    "Nothing OS · ночь",
+    "Nothing OS · день",
+    "Fluent 2 · ночь",
+    "Fluent 2 · день",
     "Классика · ночь",
     "Классика · день",
     "Ouvert Linux",
@@ -232,9 +256,19 @@ pub fn load_theme_state() -> (String, String, String) {
     (mode, accent, tint)
 }
 
+pub fn load_theme_style() -> String {
+    plume::theme_style()
+}
+
+pub fn load_dynamic_wallpaper() -> bool {
+    plume::theme_dynamic_wallpaper()
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct ProfileData {
     pub name: Option<String>,
+    pub style: Option<String>,
+    pub dynamic_wallpaper: Option<bool>,
     pub mode: Option<String>,
     pub accent: Option<String>,
     pub tint: Option<String>,
@@ -279,6 +313,8 @@ pub fn parse_profile_ini(content: &str) -> ProfileData {
             }
             "" => match key {
                 "name" if !val.is_empty() => out.name = Some(val.to_owned()),
+                "style" => out.style = Some(plume::style::normalize_style(Some(val)).to_owned()),
+                "dynamic_wallpaper" => out.dynamic_wallpaper = Some(val != "false"),
                 "mode" if matches!(val, "light" | "dark" | "purple" | "custom") => {
                     out.mode = Some(val.to_owned());
                 }

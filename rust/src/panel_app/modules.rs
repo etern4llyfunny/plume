@@ -681,6 +681,75 @@ pub fn ws_label(idx: i64, active: bool, style: &str) -> &'static str {
     }
 }
 
+fn apply_ws_button(btn: &gtk::Button, idx: i64, active: bool, ws_style: &str, scale_f: f64) {
+    let style_id = plume::theme_style();
+    if active && style_id == "material-you" {
+        let size = (26.0 * scale_f).round().clamp(18.0, 40.0) as i32;
+        if let Some(area) = btn.child().and_downcast::<gtk::DrawingArea>()
+            && area.widget_name() == ws_style
+        {
+            area.set_content_width(size);
+            area.set_content_height(size);
+            area.queue_draw();
+            return;
+        }
+        let area = gtk::DrawingArea::new();
+        area.set_widget_name(ws_style);
+        area.set_content_width(size);
+        area.set_content_height(size);
+        area.set_halign(Align::Center);
+        area.set_valign(Align::Center);
+        let ws_style_owned = ws_style.to_owned();
+        area.set_draw_func(move |_, cr, w, h| {
+            let mode = plume::theme_mode();
+            let tint = plume::theme_tint();
+            let spec = plume::style::style_spec("material-you");
+            let fb_acc = if mode == "light" { spec.accent_light } else { spec.accent_dark };
+            let raw_acc = plume::pref(c"theme.ini", c"accent", c"");
+            let acc = if plume::valid_color(&raw_acc) { raw_acc } else { fb_acc.to_owned() };
+            let seed = plume::wallpaper_seed();
+            let p = plume::style::build_style_palette(
+                &plume::root_dir(),
+                "material-you",
+                &mode,
+                &acc,
+                &tint,
+                seed.as_deref(),
+            );
+            let accent_hex = p.get("accent").map(String::as_str).unwrap_or(fb_acc);
+            let on_acc_hex = p.get("on_accent").map(String::as_str).unwrap_or("#381e72");
+            let sz = f64::from(w.min(h));
+            let cx = f64::from(w) * 0.5;
+            let cy = f64::from(h) * 0.5;
+            // 9-lobe M3 Expressive wavy flower badge centered cleanly inside the bar.
+            plume::shapes::scallop_path(cr, cx, cy, sz * 0.43, 9, 0.115);
+            plume::shapes::set_hex_rgba(cr, accent_hex, 1.0);
+            let _ = cr.fill();
+            if matches!(ws_style_owned.as_str(), "dots" | "bars" | "diamonds") {
+                cr.arc(cx, cy, sz * 0.15, 0.0, std::f64::consts::TAU);
+                plume::shapes::set_hex_rgba(cr, on_acc_hex, 0.95);
+                let _ = cr.fill();
+            } else {
+                let txt = ws_label(idx, true, &ws_style_owned);
+                cr.select_font_face("Roboto Flex", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
+                cr.set_font_size((sz * 0.46).max(9.0));
+                plume::shapes::set_hex_rgba(cr, on_acc_hex, 1.0);
+                if let Ok(ext) = cr.text_extents(txt) {
+                    cr.move_to(cx - ext.width() * 0.5 - ext.x_bearing(), cy - ext.height() * 0.5 - ext.y_bearing());
+                    let _ = cr.show_text(txt);
+                }
+            }
+        });
+        btn.set_child(Some(&area));
+    } else {
+        let lbl_text = ws_label(idx, active, ws_style);
+        if btn.child().and_downcast::<gtk::DrawingArea>().is_some() {
+            btn.set_child(gtk::Widget::NONE);
+        }
+        btn.set_label(lbl_text);
+    }
+}
+
 pub fn format_memory_text(mem: &MemSnapshot, cfg: &PanelConfig, short: bool, vertical: bool) -> String {
     if vertical {
         return format!("ОЗУ\n{}%", mem.pct);
@@ -1027,13 +1096,16 @@ pub fn build_module(
         }
         "workspaces" => {
             let row = gtk::Box::new(orient, cfg.spacing.clamp(0, 12) as i32);
+            row.set_valign(Align::Center);
             for i in 1..=5 {
                 let btn = gtk::Button::new();
                 btn.add_css_class("plume-panel-ws");
                 btn.set_has_frame(false);
                 btn.set_can_focus(false);
+                btn.set_halign(Align::Center);
+                btn.set_valign(Align::Center);
                 let active = shared.active_ws.get() == i - 1;
-                btn.set_label(ws_label(i, active, &cfg.ws_style));
+                apply_ws_button(&btn, i, active, &cfg.ws_style, scale_f);
                 set_class(&btn, "active", active);
                 btn.connect_clicked(move |_| switch_workspace(i));
                 row.append(&btn);
@@ -1279,7 +1351,7 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
     let active_ws = shared.active_ws.get();
     for (idx, btn) in &widgets.ws_buttons {
         let active = active_ws == idx - 1;
-        btn.set_label(ws_label(*idx, active, &cfg.ws_style));
+        apply_ws_button(btn, *idx, active, &cfg.ws_style, scale_f);
         set_class(btn, "active", active);
     }
 

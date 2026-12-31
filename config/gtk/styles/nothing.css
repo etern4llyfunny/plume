@@ -1,0 +1,364 @@
+/* Nothing OS Design Language
+ * True OLED black (#000000) / paper white (#F4F4F4), zero shadows, zero blur.
+ * Active states invert monochrome (white on black / black on white).
+ * Nothing Red (#D71921 via @plume_signal) is strictly reserved for functional signals.
+ * Exposed dashed seams and technical monospace metadata.
+ */
+
+window.plume-app, window.pf-dialog, window.dialog {
+  background: @plume_bg;
+  color: @plume_fg;
+  border-radius: 16px;
+}
+window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen {
+  border-radius: 0;
+}
+
+.plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
+  min-height: 44px;
+  padding: 0 12px;
+  background: @plume_base;
+  color: @plume_fg;
+  border-bottom: 1px dashed @plume_border;
+  box-shadow: none;
+}
+headerbar windowcontrols > button {
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 9999px;
+  border: 1px solid @plume_border;
+  margin: 0 3px;
+  background: transparent;
+  color: @plume_fg;
+}
+headerbar windowcontrols > button:hover {
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+  border-color: @plume_inv_bg;
+}
+headerbar windowcontrols > button.close:hover {
+  background: @plume_signal;
+  color: #ffffff;
+  border-color: @plume_signal;
+}
+
+/* Zero drop shadows, crisp 1px borders everywhere */
+.plume-surface, popover.plume-dmenu > contents, popover.dock-menu > contents,
+.plume-app popover > contents, popover.pf-menu > contents, tooltip {
+  background: @plume_card;
+  color: @plume_fg;
+  border: 1px solid @plume_border;
+  border-radius: 16px;
+  box-shadow: none;
+}
+.ps-card, .pm-card, .pm-processes, .plume-section, .net-section,
+.audio-section, .cal-section, .plume-surface .notice {
+  background: @plume_card;
+  color: @plume_fg;
+  border: 1px solid @plume_border;
+  border-radius: 14px;
+  box-shadow: none;
+}
+.ps-card separator, .plume-surface separator, .plume-dmenu separator, .dock-menu separator {
+  background: transparent;
+  border-top: 1px dashed @plume_border;
+  min-height: 0;
+}
+.ps-sidebar, .pf-sidebar {
+  background: @plume_base;
+  border-right: 1px dashed @plume_border;
+}
+
+/* Monochrome inversion for active nav items */
+.ps-nav row, button.pf-place {
+  border-radius: 9999px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  color: @plume_muted;
+}
+.ps-nav row:hover, button.pf-place:hover {
+  border-color: @plume_border;
+  background: transparent;
+  color: @plume_fg;
+}
+.ps-nav row:selected, button.pf-place.pf-active {
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+  border-color: @plume_inv_bg;
+  font-weight: 500;
+}
+.ps-nav row:selected .ps-nav-icon, button.pf-place.pf-active image {
+  color: @plume_inv_fg;
+}
+
+/* Mechanical dot-matrix motion (crisp linear step, zero bounce) */
+button, .ps-nav row, .launcher list row, notebook tab, switch, switch slider,
+scale slider, checkbutton > check, checkbutton > radio {
+  transition: background-color 70ms linear, color 70ms linear, border-color 70ms linear;
+}
+
+/* Technical monospace metadata & figures (LL Lettera Mono role) — exclude dense button rows to prevent overflow */
+.plume-muted, .net-muted, .audio-status, .cal-muted, .clip-muted,
+.pi-status, .pt-status, .pf-status, .pm-value, .pm-muted, .osd-val,
+.ps-version, .ps-keycap, .cal-time, .ps-card scale value, .audio-value {
+  font-family: "JetBrains Mono", "Adwaita Mono", monospace;
+  font-feature-settings: "tnum";
+}
+.ps-style-sub {
+  font-family: "Inter Variable", "Adwaita Sans", sans-serif;
+  font-size: 0.78em;
+}
+.ps-page { padding: 18px 20px 24px; }
+.ps-card { padding: 14px; }
+button.ps-style-card { padding: 5px; }
+.ps-title, .ps-hero-title {
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+/* Capsule / outlined buttons; primary inverts monochrome — including ALL GTK dialogs */
+.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
+.ps-page dropdown > button, .ps-page menubutton > button,
+.plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
+button.pm-kill, window.pf-dialog button.text-button,
+window.dialog button, window.dialog button.text-button,
+window.dialog headerbar button, window.dialog.message .dialog-action-area button,
+window.dialog .dialog-action-area button {
+  border-radius: 9999px;
+  background-image: none;
+  background: transparent;
+  color: @plume_fg;
+  border: 1px solid @plume_border;
+  box-shadow: none;
+  padding: 5px 14px;
+}
+.plume-surface button:hover, button.ps-btn:hover, .plume-app dropdown > button:hover,
+window.dialog button:hover, window.dialog headerbar button:hover {
+  border-color: @plume_fg;
+  background: @plume_hover;
+}
+button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
+.plume-surface button.net-primary, window.pf-dialog button.suggested-action,
+window.dialog button.suggested-action, window.dialog button.default,
+window.dialog headerbar button.suggested-action,
+window.dialog.message .dialog-action-area button.default,
+button.suggested-action, button.default {
+  border-radius: 9999px;
+  background-image: none;
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+  border-color: @plume_inv_bg;
+  font-weight: 600;
+}
+button.ps-btn-danger, .plume-surface button.destructive, button.pm-kill,
+button.destructive-action, window.dialog button.destructive-action {
+  color: @plume_signal;
+  border-color: @plume_signal;
+  background: transparent;
+}
+checkbutton > check {
+  min-width: 18px;
+  min-height: 18px;
+  border-radius: 4px;
+  border: 1px solid @plume_border;
+  background: transparent;
+  color: @plume_inv_fg;
+  box-shadow: none;
+}
+checkbutton > check:checked {
+  background: @plume_inv_bg;
+  border-color: @plume_inv_bg;
+  color: @plume_inv_fg;
+}
+checkbutton > radio {
+  min-width: 18px;
+  min-height: 18px;
+  border-radius: 9999px;
+  border: 1px solid @plume_border;
+  background: transparent;
+  box-shadow: none;
+}
+checkbutton > radio:checked {
+  border-color: @plume_inv_bg;
+  border-width: 5px;
+  background: @plume_inv_fg;
+}
+button.ps-swatch { padding: 0; border-radius: 9999px; }
+button.ps-style-card:checked {
+  background: @plume_hover;
+  border-color: @plume_inv_bg;
+}
+button.ps-btn-danger:hover, button.pm-kill:hover {
+  background: @plume_signal;
+  color: #ffffff;
+}
+.plume-surface button.plume-icon, button.plume-icon,
+.plume-surface button.plume-action, button.plume-action {
+  background: transparent;
+  border-color: transparent;
+}
+.plume-surface button.control-tile {
+  border-radius: 9999px;
+  background: @plume_base;
+  border: 1px solid @plume_border;
+  min-height: 44px;
+}
+.plume-surface button.control-tile.selected {
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+  border-color: @plume_inv_bg;
+}
+.plume-surface button.control-tile.selected image,
+.plume-surface button.control-tile.selected .plume-muted {
+  color: @plume_inv_fg;
+}
+.plume-surface button.plume-icon.muted, .ps-page button.plume-icon.muted {
+  color: #ffffff;
+  background: @plume_signal;
+}
+
+entry, passwordentry, searchentry, .pf-path {
+  border-radius: 9999px;
+  background: @plume_base;
+  border: 1px solid @plume_border;
+  box-shadow: none;
+}
+entry:focus-within, passwordentry:focus-within, searchentry:focus-within, .pf-path:focus-within {
+  border-color: @plume_fg;
+  box-shadow: none;
+}
+.ps-modes {
+  border-radius: 9999px;
+  background: @plume_base;
+  border: 1px solid @plume_border;
+  padding: 2px;
+}
+.ps-modes button {
+  border-radius: 9999px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  font-size: 0.90em;
+}
+.ps-modes button:checked {
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+  border-color: @plume_inv_bg;
+  box-shadow: none;
+}
+
+/* Monochrome switches & crisp sliders */
+.plume-surface switch, .ps-page switch {
+  min-width: 42px;
+  min-height: 20px;
+  padding: 2px;
+  border-radius: 9999px;
+  background: transparent;
+  border: 1px solid @plume_border;
+}
+.plume-surface switch:checked, .ps-page switch:checked {
+  background: @plume_inv_bg;
+  border-color: @plume_inv_bg;
+}
+.plume-surface switch slider, .ps-page switch slider {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 9999px;
+  background: @plume_muted;
+  box-shadow: none;
+}
+.plume-surface switch:checked slider, .ps-page switch:checked slider {
+  background: @plume_inv_fg;
+}
+.plume-surface scale trough, .ps-page scale trough {
+  min-height: 2px;
+  background: @plume_border;
+  border-radius: 0;
+}
+.plume-surface scale highlight, .ps-page scale highlight {
+  min-height: 2px;
+  background: @plume_fg;
+  border-radius: 0;
+}
+.plume-surface scale slider, .ps-page scale slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -6px 0;
+  border-radius: 9999px;
+  background: @plume_inv_bg;
+  border: 1px solid @plume_bg;
+  box-shadow: none;
+}
+
+/* Red dot as signature functional indicator (active dock tile, today, caps/error) */
+.plume-dock-bar {
+  border: 1px solid @plume_border;
+  border-radius: 9999px;
+  padding: 6px 8px;
+  box-shadow: none;
+}
+button.plume-dock-item { border-radius: 9999px; }
+button.plume-dock-item.active { background: @plume_hover; }
+.plume-dock-dot {
+  min-width: 4px;
+  min-height: 4px;
+  border-radius: 9999px;
+  background: @plume_muted;
+}
+.active .plume-dock-dot {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 9999px;
+  background: @plume_signal;
+}
+.plume-surface calendar grid label.today {
+  box-shadow: inset 0 0 0 1px @plume_signal;
+}
+.plume-surface calendar grid label.day-number:selected {
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+}
+
+.osd-bar trough { min-height: 4px; background: @plume_border; border-radius: 0; }
+.osd-bar progress { min-height: 4px; background: @plume_fg; border-radius: 0; }
+.plume-app notebook > header tab, .pf-tab-holder { border-radius: 9999px; }
+.plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
+  background-image: none;
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+}
+.pf-window headerbar .pf-tab-holder.pf-tab-active button,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab-close,
+.pf-window headerbar .pf-tab-holder.pf-tab-active label,
+.pf-window headerbar .pf-tab-holder.pf-tab-active image {
+  color: @plume_inv_fg;
+}
+.pf-window headerbar .pf-tab-holder.pf-tab-active button:hover {
+  background: alpha(@plume_inv_fg, 0.14);
+  color: @plume_inv_fg;
+}
+.launcher list row, .pf-list > row { border-radius: 9999px; }
+.launcher list row:selected, .pf-list > row:selected {
+  background: @plume_inv_bg;
+  color: @plume_inv_fg;
+}
+.ps-keycap {
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid @plume_border;
+  box-shadow: none;
+}
+button.ps-wall-item {
+  border-radius: 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 6px;
+  box-shadow: none;
+}
+button.ps-wall-item:hover {
+  background: @plume_hover;
+  border-color: @plume_fg;
+}

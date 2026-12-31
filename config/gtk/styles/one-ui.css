@@ -1,0 +1,255 @@
+/* Samsung One UI 7 Design Language
+ * #010101/#171717 dark, #F2F2F2/#FCFCFC light, #0381FE blue, zero card borders,
+ * prominent 26px squircle cards, generous 24-28px viewing-area margins, capsule actions.
+ */
+
+window.plume-app, window.pf-dialog, window.dialog {
+  background: @plume_bg;
+  color: @plume_fg;
+  border-radius: 26px;
+}
+window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen {
+  border-radius: 0;
+}
+
+.plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
+  min-height: 48px;
+  padding: 0 12px;
+  background: @plume_bg;
+  color: @plume_fg;
+  border-bottom: none;
+  box-shadow: none;
+}
+headerbar windowcontrols > button {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 9999px;
+  margin: 0 3px;
+}
+
+/* Viewing Area — generous One UI whitespace & bold header */
+.ps-page { padding: 28px 28px 32px; }
+.ps-title, .ps-hero-title {
+  font-size: 1.72em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.ps-row { min-height: 44px; }
+
+/* Signature 26px borderless cards */
+.ps-card, .pm-card, .pm-processes, .plume-section, .net-section,
+.audio-section, .cal-section, .plume-surface .notice {
+  background: @plume_card;
+  color: @plume_fg;
+  border: none;
+  border-radius: 26px;
+  padding: 18px 20px;
+  box-shadow: none;
+}
+.plume-surface {
+  background: @plume_card;
+  border: none;
+  border-radius: 26px;
+  padding: 20px;
+  box-shadow: none;
+}
+.plume-app popover > contents, popover.pf-menu > contents,
+popover.plume-dmenu > contents, popover.dock-menu > contents {
+  background: @plume_card;
+  border: none;
+  border-radius: 22px;
+  padding: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+tooltip {
+  background: @plume_card;
+  border: none;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+}
+.ps-sidebar, .pf-sidebar {
+  background: @plume_bg;
+  border-right: none;
+  padding: 18px 14px 12px;
+}
+.ps-nav row, button.pf-place {
+  border-radius: 18px;
+  min-height: 36px;
+  padding: 6px 14px;
+}
+.ps-nav row:selected, button.pf-place.pf-active {
+  background: @plume_hover;
+  color: @plume_fg;
+  font-weight: 600;
+}
+
+/* One UI soft decelerate motion */
+button, .ps-nav row, .launcher list row, notebook tab, switch, switch slider,
+scale slider, checkbutton > check, checkbutton > radio {
+  transition: background-color 260ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              color 260ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              border-color 260ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+/* One UI pill controls — including ALL GTK dialogs */
+.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
+.ps-page dropdown > button, .ps-page menubutton > button,
+.plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
+button.pm-kill, window.pf-dialog button.text-button,
+window.dialog button, window.dialog button.text-button,
+window.dialog headerbar button, window.dialog.message .dialog-action-area button,
+window.dialog .dialog-action-area button {
+  border-radius: 9999px;
+  min-height: 34px;
+  padding: 6px 18px;
+  background-image: none;
+  background: @plume_hover;
+  color: @plume_fg;
+  border: none;
+  box-shadow: none;
+  font-weight: 500;
+}
+button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
+.plume-surface button.net-primary, window.pf-dialog button.suggested-action,
+window.dialog button.suggested-action, window.dialog button.default,
+window.dialog headerbar button.suggested-action,
+window.dialog.message .dialog-action-area button.default,
+button.suggested-action, button.default {
+  border-radius: 9999px;
+  background-image: none;
+  background: @plume_accent;
+  color: @plume_on_accent;
+  border: none;
+  font-weight: 600;
+}
+checkbutton > check {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 9999px;
+  border: 2px solid @plume_muted;
+  background: transparent;
+}
+checkbutton > check:checked {
+  background: @plume_accent;
+  border-color: @plume_accent;
+  color: @plume_on_accent;
+}
+checkbutton > radio {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 9999px;
+  border: 2px solid @plume_muted;
+  background: transparent;
+}
+checkbutton > radio:checked {
+  border-color: @plume_accent;
+  border-width: 5px;
+  background: @plume_card;
+}
+.plume-surface button.plume-icon, button.plume-icon,
+.plume-surface button.plume-action, button.plume-action {
+  background: transparent;
+  padding: 4px 10px;
+}
+.plume-surface button.control-tile {
+  border-radius: 22px;
+  background: @plume_bg;
+  border: none;
+  min-height: 46px;
+}
+.plume-surface button.control-tile.selected {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+.plume-surface button.control-tile.selected image,
+.plume-surface button.control-tile.selected .plume-muted {
+  color: @plume_on_accent;
+}
+
+entry, passwordentry, searchentry, .pf-path {
+  border-radius: 9999px;
+  background: @plume_hover;
+  border: none;
+  min-height: 34px;
+  padding: 4px 16px;
+}
+entry:focus-within, passwordentry:focus-within, searchentry:focus-within, .pf-path:focus-within {
+  box-shadow: 0 0 0 2px @plume_accent;
+}
+.ps-modes {
+  border-radius: 9999px;
+  background: @plume_bg;
+  padding: 4px;
+}
+.ps-modes button { border-radius: 9999px; min-height: 28px; }
+.ps-modes button:checked {
+  background: @plume_card;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+}
+
+/* One UI soft switches & thick sliders */
+.plume-surface switch, .ps-page switch {
+  min-width: 44px;
+  min-height: 22px;
+  padding: 2px;
+  border-radius: 9999px;
+  background: @plume_hover;
+  border: none;
+}
+.plume-surface switch:checked, .ps-page switch:checked { background: @plume_accent; }
+.plume-surface switch slider, .ps-page switch slider {
+  min-width: 18px;
+  min-height: 18px;
+  border-radius: 9999px;
+  background: white;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+.plume-surface scale trough, .ps-page scale trough,
+.plume-surface scale highlight, .ps-page scale highlight {
+  min-height: 10px;
+  border-radius: 9999px;
+}
+.plume-surface scale slider, .ps-page scale slider {
+  min-width: 20px;
+  min-height: 20px;
+  margin: -5px 0;
+  border-radius: 9999px;
+  background: white;
+  border: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
+/* One UI floating pill dock */
+.plume-dock-bar {
+  border: none;
+  border-radius: 26px;
+  padding: 6px 8px;
+  box-shadow: none;
+}
+button.plume-dock-item { border-radius: 18px; }
+.plume-dock-dot { border-radius: 9999px; }
+.active .plume-dock-dot { background: @plume_accent; min-width: 18px; }
+
+.plume-app notebook > header tab, .pf-tab-holder { border-radius: 9999px; }
+.plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
+  background-image: none;
+  background: @plume_hover;
+  color: @plume_fg;
+}
+.pf-window headerbar .pf-tab-holder.pf-tab-active button,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab,
+.pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab-close,
+.pf-window headerbar .pf-tab-holder.pf-tab-active label,
+.pf-window headerbar .pf-tab-holder.pf-tab-active image {
+  color: @plume_fg;
+}
+.launcher list row, .pf-list > row { border-radius: 16px; }
+.ps-keycap { border-radius: 10px; border: none; background: @plume_hover; }
+button.ps-wall-item {
+  border-radius: 16px;
+  background: transparent;
+  border: none;
+  padding: 6px;
+  box-shadow: none;
+}
+button.ps-wall-item:hover { background: @plume_hover; }

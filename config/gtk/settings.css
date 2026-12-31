@@ -121,3 +121,34 @@ button.ps-swatch:focus-visible { outline-offset: 3px; }
 }
 .ps-nav-search:focus-within { background: @plume_card; }
 .ps-card scale value { font-size: 0.93em; min-width: 4em; }
+button.ps-style-card {
+  background: @plume_base;
+  color: @plume_fg;
+  border: 2px solid transparent;
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: none;
+}
+button.ps-style-card:hover {
+  background: @plume_hover;
+  border-color: alpha(@plume_fg, 0.14);
+}
+button.ps-style-card:checked {
+  background: @plume_selection;
+  border-color: @plume_accent;
+  box-shadow: none;
+}
+.ps-style-name { font-weight: 600; font-size: 0.96em; }
+.ps-style-sub { font-size: 0.82em; color: @plume_muted; }
+button.ps-wall-item {
+  background: transparent;
+  color: @plume_fg;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: none;
+}
+button.ps-wall-item:hover {
+  background: @plume_hover;
+  border-color: alpha(@plume_fg, 0.14);
+}

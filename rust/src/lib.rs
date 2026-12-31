@@ -15,8 +15,10 @@ pub mod palette;
 pub mod panel;
 mod popup;
 pub mod runtime;
+pub mod shapes;
 pub mod sound;
 mod startup;
+pub mod style;
 pub mod terminal;
 pub mod toplevel;
 mod transfer;
@@ -211,6 +213,23 @@ pub fn theme_mode() -> String {
 
 pub fn theme_tint() -> String {
     ui::theme().tint
+}
+
+pub fn theme_style() -> String {
+    ui::theme().style
+}
+
+pub fn theme_dynamic_wallpaper() -> bool {
+    ui::theme().dynamic_wallpaper
+}
+
+pub fn wallpaper_seed() -> Option<String> {
+    let t = ui::theme();
+    ui::wallpaper_seed_for(&t)
+}
+
+pub fn effective_ui_font(style_id: &str) -> String {
+    ui::effective_ui_font(style_id)
 }
 
 pub fn panel_edge() -> PanelEdge {

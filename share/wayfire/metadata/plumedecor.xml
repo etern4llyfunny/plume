@@ -103,5 +103,39 @@
       <min>0</min>
       <max>2000000000</max>
     </option>
+    <option name="button_style" type="string">
+      <_short>Button style</_short>
+      <_long>Window control style: plume, traffic, material, oneui, nothing, or fluent.</_long>
+      <default>plume</default>
+    </option>
+    <option name="button_side" type="string">
+      <_short>Button side</_short>
+      <_long>Place window controls on the right or left side.</_long>
+      <default>right</default>
+    </option>
+    <option name="corner_power" type="double">
+      <_short>Corner curvature</_short>
+      <_long>Superellipse exponent: 2.0 for circular arcs, 4.0 for continuous squircles.</_long>
+      <default>2.0</default>
+      <min>1.5</min>
+      <max>8.0</max>
+    </option>
+    <option name="rim_style" type="string">
+      <_short>Rim highlight style</_short>
+      <_long>Window edge highlight: none, specular, or hairline.</_long>
+      <default>none</default>
+    </option>
+    <option name="titlebar_alpha" type="int">
+      <_short>Titlebar opacity</_short>
+      <_long>Titlebar background opacity percentage (25 to 100).</_long>
+      <default>100</default>
+      <min>25</min>
+      <max>100</max>
+    </option>
+    <option name="border_style" type="string">
+      <_short>Border style</_short>
+      <_long>Titlebar separator style: solid, none, or dashed.</_long>
+      <default>solid</default>
+    </option>
   </plugin>
 </wayfire>

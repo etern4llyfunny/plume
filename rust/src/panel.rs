@@ -24,6 +24,15 @@ pub const DOCK_POSITION_LABELS: &[&str] = &[
     "Справа",
 ];
 
+pub const DOCK_SHAPES: &[&str] = &["auto", "pill", "rounded", "sharp", "flat"];
+pub const DOCK_SHAPE_LABELS: &[&str] = &[
+    "По стилю",
+    "Капсула",
+    "Скруглённый",
+    "Прямые углы",
+    "Во всю ширину",
+];
+
 pub const PANEL_STYLES: &[&str] = &["flat", "floating", "islands", "capsule"];
 pub const PANEL_STYLE_LABELS: &[&str] = &["Сплошная", "Парящая", "Острова", "Капсула"];
 
@@ -141,6 +150,9 @@ pub struct PanelConfig {
     pub opacity: i64,
     pub dock_enabled: bool,
     pub dock_position: String,
+    pub dock_shape: String,
+    pub dock_radius: i64,
+    pub dock_margin: i64,
     pub dock_autohide: bool,
     pub dock_icon_size: i64,
     pub dock_opacity: i64,
@@ -216,6 +228,9 @@ impl Default for PanelConfig {
             opacity: 100,
             dock_enabled: true,
             dock_position: "opposite".into(),
+            dock_shape: "auto".into(),
+            dock_radius: 16,
+            dock_margin: 12,
             dock_autohide: false,
             dock_icon_size: 32,
             dock_opacity: 100,
@@ -391,6 +406,9 @@ impl PanelConfig {
             opacity: sanitize_percent_strict(get("opacity"), 20, 100),
             dock_enabled: get("dock_enabled") != Some("false"),
             dock_position: sanitize_choice(get("dock_position"), DOCK_POSITIONS, "opposite"),
+            dock_shape: sanitize_choice(get("dock_shape"), DOCK_SHAPES, "auto"),
+            dock_radius: sanitize_int(get("dock_radius"), 16, 0, 48),
+            dock_margin: sanitize_int(get("dock_margin"), 12, 0, 24),
             dock_autohide: get("dock_autohide") == Some("true"),
             dock_icon_size: sanitize_int(get("dock_icon_size"), 32, 24, 64),
             dock_opacity: sanitize_percent_strict(get("dock_opacity"), 20, 100),
@@ -596,7 +614,7 @@ impl PanelConfig {
     pub fn to_ini(&self) -> String {
         let mut out = format!(
             "position={}\nlogo={}\nscale={}\nopacity={}\n\
-             dock_enabled={}\ndock_position={}\ndock_autohide={}\ndock_icon_size={}\ndock_opacity={}\n\
+             dock_enabled={}\ndock_position={}\ndock_shape={}\ndock_radius={}\ndock_margin={}\ndock_autohide={}\ndock_icon_size={}\ndock_opacity={}\n\
              taskbar_only_when_dock_hidden={}\n\
              show_memory={}\nlauncher_scale={}\nlauncher_opacity={}\n\
              popup_mode={}\npopup_scale={}\npopup_opacity={}\n",
@@ -606,6 +624,9 @@ impl PanelConfig {
             self.opacity.clamp(20, 100),
             if self.dock_enabled { "true" } else { "false" },
             self.dock_position,
+            self.dock_shape,
+            self.dock_radius.clamp(0, 48),
+            self.dock_margin.clamp(0, 24),
             if self.dock_autohide { "true" } else { "false" },
             self.dock_icon_size.clamp(24, 64),
             self.dock_opacity.clamp(20, 100),
@@ -780,6 +801,9 @@ pub fn apply_preset(cfg: &mut PanelConfig, id: &str) {
     let logo_file = cfg.logo_file.clone();
     let dock_enabled = cfg.dock_enabled;
     let dock_position = cfg.dock_position.clone();
+    let dock_shape = cfg.dock_shape.clone();
+    let dock_radius = cfg.dock_radius;
+    let dock_margin = cfg.dock_margin;
     let dock_autohide = cfg.dock_autohide;
     let dock_icon_size = cfg.dock_icon_size;
     let dock_opacity = cfg.dock_opacity;
@@ -798,6 +822,9 @@ pub fn apply_preset(cfg: &mut PanelConfig, id: &str) {
     cfg.logo_file = logo_file;
     cfg.dock_enabled = dock_enabled;
     cfg.dock_position = dock_position;
+    cfg.dock_shape = dock_shape;
+    cfg.dock_radius = dock_radius;
+    cfg.dock_margin = dock_margin;
     cfg.dock_autohide = dock_autohide;
     cfg.dock_icon_size = dock_icon_size;
     cfg.dock_opacity = dock_opacity;
@@ -1028,41 +1055,20 @@ pub fn parse_gtk_palette(css: &str) -> HashMap<String, String> {
 }
 
 pub fn load_panel_palette() -> HashMap<String, String> {
-    let theme = crate::runtime::preferences("theme.ini");
-    let mode = match theme.get("mode").map(String::as_str) {
-        Some("light") => "light",
-        Some("purple") => "purple",
-        Some("custom") => "custom",
-        _ => "dark",
-    };
-    let tint = theme
-        .get("tint")
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| valid_hex(s))
-        .unwrap_or_else(|| "#6d28d9".to_owned());
-    let accent = theme
-        .get("accent")
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| valid_hex(s))
-        .unwrap_or_else(|| "#2f7fe6".to_owned());
-    let mut p = if mode == "custom" {
-        crate::palette::custom_tokens(&tint)
-    } else {
-        let css = fs::read_to_string(crate::root_dir().join(format!("config/gtk/{mode}.css")))
-            .unwrap_or_default();
-        parse_gtk_palette(&css)
-    };
+    let t = crate::ui::theme();
+    let seed = crate::ui::wallpaper_seed_for(&t);
+    let mut p = crate::style::build_style_palette(
+        &crate::root_dir(),
+        &t.style,
+        &t.mode,
+        &t.accent,
+        &t.tint,
+        seed.as_deref(),
+    );
     let large = crate::runtime::preferences("accessibility.ini")
         .get("large_text")
         .is_some_and(|v| v == "true");
-    let effective_mode = if mode == "custom" && crate::palette::is_light_tint(&tint) {
-        "light"
-    } else {
-        mode
-    };
-    p.insert("mode".into(), effective_mode.into());
-    p.insert("accent".into(), accent);
-    p.insert("family".into(), crate::ui_font());
+    p.insert("family".into(), crate::ui::effective_ui_font(&t.style));
     p.insert("pixels".into(), if large { "18" } else { "14" }.into());
     p
 }
@@ -1077,12 +1083,16 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
         }
     };
     let mode = p.get("mode").map(String::as_str).unwrap_or("dark");
+    let style_id = p.get("style").map(String::as_str).unwrap_or("plume");
+    let is_light = mode == "light";
     let base_hex = pick(&cfg.bg_color, "base", "#16181c");
     let border_hex = pick(&cfg.border_color, "border", "#383c43");
     let hover_hex = pick(&cfg.hover_color, "hover", "#33373e");
     let fg_hex = pick(&cfg.fg_color, "fg", "#f1f2f4");
     let muted_hex = p.get("muted").map(String::as_str).unwrap_or("#adb3bd");
     let accent_hex = pick(&cfg.accent_color, "accent", "#2f7fe6");
+    let on_accent_hex = p.get("on_accent").map(String::as_str).unwrap_or("#ffffff");
+    let signal_hex = p.get("signal").map(String::as_str).unwrap_or(&accent_hex);
     let danger_hex = p.get("danger").map(String::as_str).unwrap_or("#ff9397");
     let module_bg_hex = if cfg.module_bg.is_empty() {
         base_hex.clone()
@@ -1153,29 +1163,65 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
             format!("background: {base_color}; {bdr} border-radius: {bar_rad}px;")
         }
     };
-    let ws_active_css = match cfg.ws_active.as_str() {
-        "pill" => format!(
-            ".plume-panel-ws.active {{ background: {accent_hex}; color: #ffffff; }}"
-        ),
-        "outline" => format!(
-            ".plume-panel-ws.active {{ background: alpha({accent_hex}, 0.16); border: 1px solid {accent_hex}; color: {fg_hex}; }}"
-        ),
-        _ => {
-            let (sz, pos) = match cfg.position.as_str() {
-                "bottom" => ("16px 3px", "center top"),
-                "left" => ("3px 16px", "right center"),
-                "right" => ("3px 16px", "left center"),
-                _ => ("16px 3px", "center bottom"),
-            };
+    let ws_active_css = if style_id == "nothing" {
+        format!(
+            ".plume-panel-ws.active {{ background-image: none; background-color: {fg_hex}; \
+             color: {base_hex}; border: 1px solid {signal_hex}; font-weight: 600; }}"
+        )
+    } else if style_id == "material-you" {
+        // Active Material You workspace draws the 9-lobe scalloped M3 Expressive badge in Cairo.
+        ".plume-panel-ws.active { background: transparent; border-color: transparent; box-shadow: none; }".to_owned()
+    } else {
+        match cfg.ws_active.as_str() {
+            "pill" => format!(
+                ".plume-panel-ws.active {{ background: {accent_hex}; color: {on_accent_hex}; }}"
+            ),
+            "outline" => format!(
+                ".plume-panel-ws.active {{ background: alpha({accent_hex}, 0.16); border: 1px solid {accent_hex}; color: {fg_hex}; }}"
+            ),
+            _ => {
+                let (sz, pos) = match cfg.position.as_str() {
+                    "bottom" => ("16px 3px", "center top"),
+                    "left" => ("3px 16px", "right center"),
+                    "right" => ("3px 16px", "left center"),
+                    _ => ("16px 3px", "center bottom"),
+                };
+                format!(
+                    ".plume-panel-ws.active {{ \
+                     background-image: image(@pp_highlight); \
+                     background-repeat: no-repeat; \
+                     background-size: {sz}; \
+                     background-position: {pos}; \
+                     color: {fg_hex}; font-weight: 600; }}"
+                )
+            }
+        }
+    };
+    let style_extra_css = match style_id {
+        "liquid-glass" => {
+            let rim = if is_light { "rgba(255,255,255,0.78)" } else { "rgba(255,255,255,0.22)" };
+            let shd = if is_light { "rgba(0,0,0,0.12)" } else { "rgba(0,0,0,0.42)" };
+            let edg = if is_light { "rgba(255,255,255,0.48)" } else { "rgba(255,255,255,0.14)" };
             format!(
-                ".plume-panel-ws.active {{ \
-                 background-image: image(@pp_highlight); \
-                 background-repeat: no-repeat; \
-                 background-size: {sz}; \
-                 background-position: {pos}; \
-                 color: {fg_hex}; font-weight: 600; }}"
+                ".plume-panel-bar {{ border-color: {edg}; box-shadow: inset 0 1px 0 {rim}, 0 6px 20px {shd}; }}\n"
             )
         }
+        "apple-classic" => {
+            let sheen = if is_light { "rgba(255,255,255,0.50)" } else { "rgba(255,255,255,0.08)" };
+            format!(".plume-panel-bar {{ box-shadow: inset 0 1px 0 {sheen}; }}\n")
+        }
+        "nothing" => format!(
+            ".plume-panel-clock, .plume-panel-memory, .plume-panel-cpu, .plume-panel-temp, \
+             .plume-panel-disk, .plume-panel-battery, .plume-panel-ws, .plume-panel-kbd \
+             {{ font-family: \"JetBrains Mono\", \"Adwaita Mono\", monospace; }}\n\
+             .plume-panel-kbd.caps {{ color: #ffffff; background: {signal_hex}; }}\n\
+             .plume-panel-bar {{ box-shadow: none; }}\n"
+        ),
+        "fluent" => {
+            let stroke = if is_light { "rgba(0,0,0,0.08)" } else { "rgba(255,255,255,0.08)" };
+            format!(".plume-panel-bar {{ border-color: {stroke}; }}\n")
+        }
+        _ => String::new(),
     };
     let island_css = if cfg.style == "islands" {
         format!(
@@ -1219,6 +1265,9 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     };
     let ws_min = if vertical {
         format!("min-width: {}px; min-height: {}px;", sc(34).max(24), sc(24).max(18))
+    } else if cfg.ws_style == "dots" {
+        let sz = sc(24).max(18);
+        format!("min-width: {sz}px; min-height: {sz}px; margin: {}px 1px; padding: 0; border-radius: 9999px;", sc(4).max(2))
     } else {
         format!("min-width: {}px; min-height: {}px;", sc(28).max(20), sc(26).max(20))
     };
@@ -1272,6 +1321,7 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
          {compact_css}\
          {island_css}\n\
          {ws_active_css}\n\
+         {style_extra_css}\n\
          {mem_custom_css}\n\
          .plume-panel-mod:hover, .plume-panel-ws:hover, .plume-panel-task:hover, .plume-panel-tray-item:hover {{\n\
            color: {fg_hex};\n\
@@ -1366,10 +1416,13 @@ mod tests {
 
     #[test]
     fn dock_settings_edge_and_unicode_truncation() {
-        let ini = "position=left\ndock_enabled=false\ndock_position=top\ndock_autohide=true\ndock_icon_size=99\ndock_opacity=75\ntaskbar_only_when_dock_hidden=true\n";
+        let ini = "position=left\ndock_enabled=false\ndock_position=top\ndock_shape=rounded\ndock_radius=99\ndock_margin=30\ndock_autohide=true\ndock_icon_size=99\ndock_opacity=75\ntaskbar_only_when_dock_hidden=true\n";
         let cfg = parse_panel_ini(ini);
         assert!(!cfg.dock_enabled);
         assert_eq!(cfg.dock_position, "top");
+        assert_eq!(cfg.dock_shape, "rounded");
+        assert_eq!(cfg.dock_radius, 48);
+        assert_eq!(cfg.dock_margin, 24);
         assert!(cfg.dock_autohide);
         assert_eq!(cfg.dock_icon_size, 64);
         assert_eq!(cfg.dock_opacity, 75);
@@ -1378,9 +1431,17 @@ mod tests {
         let rt = parse_panel_ini(&cfg.to_ini());
         assert!(!rt.dock_enabled);
         assert_eq!(rt.dock_position, "top");
+        assert_eq!(rt.dock_shape, "rounded");
+        assert_eq!(rt.dock_radius, 48);
+        assert_eq!(rt.dock_margin, 24);
         assert!(rt.dock_autohide);
         assert_eq!(rt.dock_icon_size, 64);
         assert!(rt.taskbar_only_when_dock_hidden);
+
+        let bad_shape = parse_panel_ini("dock_shape=hexagon\ndock_radius=-5\ndock_margin=-2\n");
+        assert_eq!(bad_shape.dock_shape, "auto");
+        assert_eq!(bad_shape.dock_radius, 0);
+        assert_eq!(bad_shape.dock_margin, 0);
 
         assert_eq!(dock_edge_for("top", "opposite"), "bottom");
         assert_eq!(dock_edge_for("bottom", "opposite"), "top");

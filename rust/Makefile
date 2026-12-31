@@ -26,7 +26,7 @@ all: bins $(PLUGIN)
 bins:
 	cargo build --release --locked --target-dir target --bins
 
-$(PLUGIN): ../plume-decor.cpp
+$(PLUGIN): ../plume-decor.cpp ../plume-anim.hpp
 	@mkdir -p target
 	g++ $(CXXFLAGS) -shared $< -o $@ $(WF_DECOR)
 

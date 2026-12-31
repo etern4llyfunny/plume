@@ -19,6 +19,7 @@ pub fn clear_box(container: &gtk::Box) {
 
 pub fn settings_page() -> (gtk::ScrolledWindow, gtk::Box) {
     let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     let content = gtk::Box::new(Orientation::Vertical, 16);
     content.add_css_class("ps-page");
     scroll.set_child(Some(&content));

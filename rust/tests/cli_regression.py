@@ -40,7 +40,7 @@ def build_suite(bin_dir: Path, share_root: Path) -> unittest.TestSuite:
             panel.parent.mkdir()
             panel.write_bytes((share_root / "config/waybar/config.jsonc").read_bytes())
             self.panel = panel
-            self.command("gsettings", 'printf "%s\\n" "$*" > "$HOME/settings"')
+            self.command("gsettings", 'printf "%s\\n" "$*" >> "$HOME/settings"')
 
     class RustScreenshotTests(test_session.ScreenshotTests):
         def setUp(self):
