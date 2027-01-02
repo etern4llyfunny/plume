@@ -57,30 +57,23 @@ fn main() -> ExitCode {
         .unwrap_or_default();
     if !wall.is_empty() && Path::new(&wall).is_absolute() && PathBuf::from(&wall).is_file() {
         let wp = PathBuf::from(&wall);
-        if plume::wallpaper::classify_by_extension(&wp)
-            .is_some_and(plume::wallpaper::WallpaperKind::is_animated)
-        {
+        let is_anim = plume::wallpaper::classify_by_extension(&wp)
+            .is_some_and(plume::wallpaper::WallpaperKind::is_animated);
+        let is_webp = plume::wallpaper::extension_lower(&wp).as_deref() == Some("webp");
+        if is_anim || is_webp {
             // Only reuse an already-cached poster; never block swaylock on ffprobe/ffmpeg.
             let wcfg = plume::wallpaper::WallpaperConfig::load();
-            wall = plume::wallpaper::cached_poster_for_source(&wp, &wcfg)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            if let Some(poster) = plume::wallpaper::cached_poster_for_source(&wp, &wcfg) {
+                wall = poster.to_string_lossy().into_owned();
+            } else if is_anim {
+                wall.clear();
+            }
         }
     }
     if wall.is_empty() || !Path::new(&wall).is_absolute() || !PathBuf::from(&wall).is_file() {
-        let assets = root.join("assets");
-        let chosen = if mode == "light" {
-            assets.join("flight-light.png")
-        } else if mode == "purple" && assets.join("flight-purple.png").is_file() {
-            assets.join("flight-purple.png")
-        } else if accent.eq_ignore_ascii_case("22b573")
-            && assets.join("flight-emerald.png").is_file()
-        {
-            assets.join("flight-emerald.png")
-        } else {
-            assets.join("flight-dark.png")
-        };
-        wall = chosen.to_string_lossy().into_owned();
+        wall = plume::default_wallpaper_for_mode(mode, &format!("#{accent}"))
+            .to_string_lossy()
+            .into_owned();
     }
 
     let (bg_s, inside_s, inside_clear_s, inside_wrong_s, text_s, layout_bg_s, layout_border_s): (String, String, String, String, String, String, String) =

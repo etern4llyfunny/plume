@@ -844,6 +844,24 @@ fn input_options() -> (Vec<(String, String)>, bool) {
     (values, reduced)
 }
 
+fn has_plumedecor(config: &IniDoc) -> bool {
+    config
+        .get("core", "plugins")
+        .is_some_and(|p| p.split_whitespace().any(|tok| tok == "plumedecor"))
+}
+
+fn set_animation_options(config: &mut IniDoc, spec: &crate::style::StyleSpec, reduced: bool) {
+    let plumedecor = has_plumedecor(config);
+    for (section, key, val) in crate::style::wayfire_animation_options(spec, reduced) {
+        let effective = if !plumedecor && val.starts_with("plume-") {
+            if reduced { "none" } else { "zoom" }
+        } else {
+            val
+        };
+        config.set(section, key, effective);
+    }
+}
+
 fn wayfire_color(hex: &str, section: &str) -> String {
     let bytes = hex.as_bytes();
     let valid = bytes.len() == 7
@@ -922,9 +940,7 @@ fn set_appearance(config: &mut IniDoc, palette: &HashMap<String, String>) {
     let reduced = preferences("accessibility.ini")
         .get("reduce_motion")
         .is_some_and(|v| v == "true");
-    for (section, key, val) in crate::style::wayfire_animation_options(spec, reduced) {
-        config.set(section, key, val);
-    }
+    set_animation_options(config, spec, reduced);
 }
 
 fn format_output_scale(scale: f64) -> String {
@@ -1178,9 +1194,7 @@ pub fn configure_wayfire(
             .cloned()
             .unwrap_or_default();
         let spec = crate::style::style_spec(&theme_style);
-        for (section, key, val) in crate::style::wayfire_animation_options(spec, reduced) {
-            config.set(section, key, val);
-        }
+        set_animation_options(&mut config, spec, reduced);
     }
 
     if let Some(palette) = appearance {
@@ -1225,6 +1239,7 @@ pub fn apply_keybindings_live(rt: &Path) -> io::Result<()> {
         return Ok(());
     }
     let mut config = IniDoc::parse(&fs::read_to_string(&path)?);
+    sync_outputs_from_randr(&mut config);
     let overrides = crate::keybindings::load_overrides();
     for def in crate::keybindings::SHORTCUTS {
         let binding = overrides

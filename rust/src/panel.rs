@@ -1091,7 +1091,13 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     let fg_hex = pick(&cfg.fg_color, "fg", "#f1f2f4");
     let muted_hex = p.get("muted").map(String::as_str).unwrap_or("#adb3bd");
     let accent_hex = pick(&cfg.accent_color, "accent", "#2f7fe6");
-    let on_accent_hex = p.get("on_accent").map(String::as_str).unwrap_or("#ffffff");
+    let on_accent_hex = if !cfg.accent_color.is_empty() {
+        let black = crate::palette::contrast_ratio(&accent_hex, "#000000");
+        let white = crate::palette::contrast_ratio(&accent_hex, "#ffffff");
+        if black > white { "#000000" } else { "#ffffff" }
+    } else {
+        p.get("on_accent").map(String::as_str).unwrap_or("#ffffff")
+    };
     let signal_hex = p.get("signal").map(String::as_str).unwrap_or(&accent_hex);
     let danger_hex = p.get("danger").map(String::as_str).unwrap_or("#ff9397");
     let module_bg_hex = if cfg.module_bg.is_empty() {
@@ -1171,6 +1177,30 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     } else if style_id == "material-you" {
         // Active Material You workspace draws the 9-lobe scalloped M3 Expressive badge in Cairo.
         ".plume-panel-ws.active { background: transparent; border-color: transparent; box-shadow: none; }".to_owned()
+    } else if style_id == "liquid-glass" && cfg.ws_active == "pill" {
+        let pill_bg = if is_light {
+            "rgba(0, 0, 0, 0.10)"
+        } else {
+            "rgba(255, 255, 255, 0.18)"
+        };
+        let pill_rim = if is_light {
+            "rgba(255, 255, 255, 0.78)"
+        } else {
+            "rgba(255, 255, 255, 0.22)"
+        };
+        format!(
+            ".plume-panel-ws.active {{ background: {pill_bg}; color: {fg_hex}; \
+             box-shadow: inset 0 1px 0 {pill_rim}; font-weight: 600; }}"
+        )
+    } else if style_id == "apple-classic" && cfg.ws_active == "pill" {
+        let pill_bg = if is_light {
+            "rgba(0, 0, 0, 0.10)"
+        } else {
+            "rgba(255, 255, 255, 0.16)"
+        };
+        format!(
+            ".plume-panel-ws.active {{ background: {pill_bg}; color: {fg_hex}; font-weight: 600; }}"
+        )
     } else {
         match cfg.ws_active.as_str() {
             "pill" => format!(
@@ -1202,13 +1232,19 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
             let rim = if is_light { "rgba(255,255,255,0.78)" } else { "rgba(255,255,255,0.22)" };
             let shd = if is_light { "rgba(0,0,0,0.12)" } else { "rgba(0,0,0,0.42)" };
             let edg = if is_light { "rgba(255,255,255,0.48)" } else { "rgba(255,255,255,0.14)" };
-            format!(
-                ".plume-panel-bar {{ border-color: {edg}; box-shadow: inset 0 1px 0 {rim}, 0 6px 20px {shd}; }}\n"
-            )
+            if cfg.style == "flat" {
+                format!(
+                    ".plume-panel-bar {{ border: none; box-shadow: inset 0 -1px 0 {edg}; font-weight: 500; }}\n"
+                )
+            } else {
+                format!(
+                    ".plume-panel-bar {{ border-color: {edg}; box-shadow: inset 0 1px 0 {rim}, 0 6px 20px {shd}; }}\n"
+                )
+            }
         }
         "apple-classic" => {
-            let sheen = if is_light { "rgba(255,255,255,0.50)" } else { "rgba(255,255,255,0.08)" };
-            format!(".plume-panel-bar {{ box-shadow: inset 0 1px 0 {sheen}; }}\n")
+            let sep = if is_light { "rgba(0,0,0,0.09)" } else { "rgba(255,255,255,0.10)" };
+            format!(".plume-panel-bar {{ border-bottom-color: {sep}; font-weight: 500; }}\n")
         }
         "nothing" => format!(
             ".plume-panel-clock, .plume-panel-memory, .plume-panel-cpu, .plume-panel-temp, \
@@ -1244,10 +1280,12 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     } else {
         format!("min-height: {min_bar_h}px; padding: 0 {}px;", sc(4).max(2))
     };
+    let mod_my = if min_bar_h <= 30 { 2 } else { sc(4).max(2) };
+    let mod_h = (min_bar_h - mod_my * 2).clamp(20, sc(26).max(20));
     let mod_geom = if vertical {
         format!("min-width: {}px; min-height: {}px; padding: {}px 0; margin: 0 {}px;", sc(36).max(24), sc(26).max(20), sc(2).max(1), sc(4).max(2))
     } else {
-        format!("min-height: {}px; padding: 0 {mod_pad}px; margin: {}px 0;", sc(26).max(20), sc(4).max(2))
+        format!("min-height: {mod_h}px; padding: 0 {mod_pad}px; margin: {mod_my}px 0;")
     };
     let clock_pad = if vertical {
         format!("padding: {}px 0;", sc(2).max(1))
@@ -1266,10 +1304,27 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
     let ws_min = if vertical {
         format!("min-width: {}px; min-height: {}px;", sc(34).max(24), sc(24).max(18))
     } else if cfg.ws_style == "dots" {
-        let sz = sc(24).max(18);
-        format!("min-width: {sz}px; min-height: {sz}px; margin: {}px 1px; padding: 0; border-radius: 9999px;", sc(4).max(2))
+        let sz = sc(24).max(18).min(mod_h);
+        format!("min-width: {sz}px; min-height: {sz}px; margin: {mod_my}px 1px; padding: 0; border-radius: 9999px;")
     } else {
-        format!("min-width: {}px; min-height: {}px;", sc(28).max(20), sc(26).max(20))
+        format!("min-width: {}px; min-height: {mod_h}px;", sc(28).max(20))
+    };
+    let mod_hover_bg = match style_id {
+        "liquid-glass" => {
+            if is_light {
+                "rgba(0, 0, 0, 0.08)"
+            } else {
+                "rgba(255, 255, 255, 0.14)"
+            }
+        }
+        "apple-classic" => {
+            if is_light {
+                "rgba(0, 0, 0, 0.08)"
+            } else {
+                "rgba(255, 255, 255, 0.13)"
+            }
+        }
+        _ => hover_hex.as_str(),
     };
 
     format!(
@@ -1325,7 +1380,7 @@ pub fn build_panel_css(cfg: &PanelConfig, p: &HashMap<String, String>, compact: 
          {mem_custom_css}\n\
          .plume-panel-mod:hover, .plume-panel-ws:hover, .plume-panel-task:hover, .plume-panel-tray-item:hover {{\n\
            color: {fg_hex};\n\
-           background-color: {hover_hex};\n\
+           background-color: {mod_hover_bg};\n\
          }}\n\
          .plume-panel-power:hover {{\n\
            background: alpha({danger_hex}, 0.18);\n\
@@ -1458,5 +1513,25 @@ mod tests {
         let css = build_panel_css(&cfg, &HashMap::new(), false);
         assert!(css.contains(".plume-panel-bar"));
         assert!(css.contains(".plume-panel-ws.active"));
+    }
+
+    #[test]
+    fn apple_menu_bars_keep_slim_height_and_translucent_hover() {
+        for (style, ws_style) in [("liquid-glass", "dots"), ("apple-classic", "numbers")] {
+            let cfg = PanelConfig {
+                style: "flat".into(),
+                height_extra: -12,
+                ws_style: ws_style.into(),
+                ws_active: "pill".into(),
+                ..PanelConfig::default()
+            };
+            let mut p = HashMap::new();
+            p.insert("style".into(), style.into());
+            p.insert("mode".into(), "dark".into());
+            let css = build_panel_css(&cfg, &p, false);
+            assert!(css.contains("min-height: 28px;"), "{style}: expected 28px menu bar");
+            assert!(css.contains("min-height: 24px;"), "{style}: expected <=24px module height");
+            assert!(css.contains("background-color: rgba(255, 255, 255, 0.1"), "{style}: expected translucent hover");
+        }
     }
 }

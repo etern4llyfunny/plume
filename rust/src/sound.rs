@@ -620,9 +620,8 @@ unsafe extern "C" fn saved_cb(_ctx: *mut PaContext, success: c_int, data: *mut c
             }
             if success == 0 {
                 (sound.changed)(SoundStatus::Failed);
-            } else {
-                sound.queue_update();
             }
+            sound.queue_update();
         });
     }
 }

@@ -175,6 +175,9 @@ impl Displays {
                         return;
                     }
                     this_wait.bx.set_sensitive(true);
+                    if !ok {
+                        this_wait.preserve_status.set(true);
+                    }
                     this_wait.set_status(if ok {
                         ""
                     } else {

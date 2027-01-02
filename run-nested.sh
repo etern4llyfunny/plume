@@ -1,6 +1,6 @@
 #!/bin/sh
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-export PLUME_ROOT="$DIR"
+export PLUME_ROOT="${PLUME_ROOT:-$DIR}"
 # Isolate D-Bus activation from the host desktop: otherwise applications
 # started in nested Plume can reuse host instances and keep their host theme.
 if ! command -v dbus-run-session >/dev/null 2>&1; then

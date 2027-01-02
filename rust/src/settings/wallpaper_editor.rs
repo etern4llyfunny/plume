@@ -872,8 +872,17 @@ pub fn open_wallpaper_editor(app: &Rc<SettingsApp>, on_changed: impl Fn(&Wallpap
         sp_end.connect_value_changed(move |s| {
             if st.syncing.get() { return; }
             let start = st.cfg.borrow().start_offset_secs;
+            let prev = st.cfg.borrow().end_offset_secs;
             let raw = s.value().clamp(0.0, 86_400.0);
-            let end = if raw > 0.0 && raw <= start { 0.0 } else { raw };
+            let end = if raw > 0.0 && raw <= start {
+                if prev <= 0.0 {
+                    (start + 1.0).min(86_400.0)
+                } else {
+                    0.0
+                }
+            } else {
+                raw
+            };
             if (end - raw).abs() > f64::EPSILON {
                 st.syncing.set(true);
                 s.set_value(end);

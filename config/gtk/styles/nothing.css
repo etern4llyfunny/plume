@@ -5,7 +5,7 @@
  * Exposed dashed seams and technical monospace metadata.
  */
 
-window.plume-app, window.pf-dialog, window.dialog {
+window.plume-app:not(.plume-terminal), window.pf-dialog, window.dialog {
   background: @plume_bg;
   color: @plume_fg;
   border-radius: 16px;
@@ -118,10 +118,12 @@ button.ps-style-card { padding: 5px; }
 }
 
 /* Capsule / outlined buttons; primary inverts monochrome — including ALL GTK dialogs */
-.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
+.plume-surface button:not(.plume-icon):not(.plume-action):not(.control-tile):not(.primary):not(.net-primary):not(.destructive):not(.armed):not(.muted):not(.pinned):not(.favorite),
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary):not(.ps-btn-danger):not(.ps-swatch),
+button.ps-btn-primary,
 .ps-page dropdown > button, .ps-page menubutton > button,
 .plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
-button.pm-kill, window.pf-dialog button.text-button,
+window.pf-dialog button.text-button,
 window.dialog button, window.dialog button.text-button,
 window.dialog headerbar button, window.dialog.message .dialog-action-area button,
 window.dialog .dialog-action-area button {
@@ -133,10 +135,23 @@ window.dialog .dialog-action-area button {
   box-shadow: none;
   padding: 5px 14px;
 }
-.plume-surface button:hover, button.ps-btn:hover, .plume-app dropdown > button:hover,
+.plume-surface button:not(.plume-icon):not(.plume-action):not(.control-tile):not(.primary):not(.net-primary):not(.destructive):not(.armed):not(.muted):not(.pinned):not(.favorite):hover,
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary):not(.ps-btn-danger):not(.ps-swatch):hover,
+.plume-app dropdown > button:hover,
 window.dialog button:hover, window.dialog headerbar button:hover {
   border-color: @plume_fg;
   background: @plume_hover;
+}
+.plume-surface button:disabled, button.ps-btn:disabled, button.ps-btn-primary:disabled,
+button.ps-btn-danger:disabled, button.pm-kill:disabled, window.dialog button:disabled {
+  opacity: 0.45;
+}
+calendar button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  min-height: 0;
+  padding: 2px;
 }
 button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
 .plume-surface button.net-primary, window.pf-dialog button.suggested-action,
@@ -151,10 +166,11 @@ button.suggested-action, button.default {
   border-color: @plume_inv_bg;
   font-weight: 600;
 }
-button.ps-btn-danger, .plume-surface button.destructive, button.pm-kill,
-button.destructive-action, window.dialog button.destructive-action {
+button.ps-btn-danger, .plume-surface button.destructive, .plume-surface button.armed,
+button.pm-kill, button.destructive-action, window.dialog button.destructive-action {
+  border-radius: 9999px;
   color: @plume_signal;
-  border-color: @plume_signal;
+  border: 1px solid @plume_signal;
   background: transparent;
 }
 checkbutton > check {

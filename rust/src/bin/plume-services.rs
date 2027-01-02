@@ -670,6 +670,9 @@ impl Session {
             if let Some(code) = status.code() {
                 return ExitCode::from(code as u8);
             }
+            if let Some(sig) = status.signal() {
+                return ExitCode::from((128 + sig) as u8);
+            }
         }
         ExitCode::SUCCESS
     }

@@ -591,7 +591,7 @@ fn drop_hint_path() -> PathBuf {
         .join("desktop-drop.ini")
 }
 
-fn parse_drop_hints(text: &str) -> Vec<(String, f64, f64)> {
+fn parse_drop_hints(text: &str) -> Vec<(String, f64, f64, Option<String>)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -601,16 +601,22 @@ fn parse_drop_hints(text: &str) -> Vec<(String, f64, f64)> {
         let Some((key, value)) = line.rsplit_once('=') else {
             continue;
         };
-        let Some((xs, ys)) = value.split_once(',') else {
+        let mut parts = value.splitn(3, ',');
+        let (Some(xs), Some(ys)) = (parts.next(), parts.next()) else {
             continue;
         };
+        let conn = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>())
             && x.is_finite()
             && y.is_finite()
             && x >= 0.0
             && y >= 0.0
         {
-            out.push((key.to_owned(), x, y));
+            out.push((key.to_owned(), x, y, conn));
         }
     }
     out
@@ -1220,6 +1226,9 @@ fn has_window_state(check_fullscreen: bool, check_maximized: bool) -> bool {
         if v.get("mapped").and_then(Value::as_bool) != Some(true) {
             continue;
         }
+        if v.get("minimized").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         if check_fullscreen && v.get("fullscreen").and_then(Value::as_bool) == Some(true) {
             return true;
         }
@@ -1322,15 +1331,22 @@ impl Output {
         let area = gtk::Overlay::new();
         area.set_overflow(gtk::Overflow::Hidden);
         window.set_child(Some(&area));
+        let bg_base = gtk::Box::new(Orientation::Vertical, 0);
+        bg_base.set_hexpand(true);
+        bg_base.set_vexpand(true);
+        area.set_child(Some(&bg_base));
         let media_fixed = gtk::Fixed::new();
         media_fixed.set_hexpand(true);
         media_fixed.set_vexpand(true);
         media_fixed.set_overflow(gtk::Overflow::Hidden);
+        media_fixed.set_can_target(false);
         let picture = gtk::Picture::new();
         picture.set_can_shrink(true);
         picture.set_content_fit(ContentFit::Cover);
         media_fixed.put(&picture, 0.0, 0.0);
-        area.set_child(Some(&media_fixed));
+        area.add_overlay(&media_fixed);
+        area.set_measure_overlay(&media_fixed, false);
+        area.set_clip_overlay(&media_fixed, true);
 
         let effect_overlay = gtk::Box::new(Orientation::Vertical, 0);
         effect_overlay.add_css_class("desktop-effect-overlay");
@@ -2120,6 +2136,7 @@ struct Desktop {
     media_player: RefCell<Option<MediaPlayer>>,
     media_gen: Cell<u64>,
     smart_paused: Cell<bool>,
+    last_pref_wallpaper: RefCell<Option<PathBuf>>,
     playlist_index: Cell<usize>,
     playlist_last_switch: Cell<Instant>,
     show_icons: Cell<bool>,
@@ -3551,19 +3568,31 @@ impl Desktop {
             .borrow()
             .first()
             .and_then(|o| o.connector());
-        let metrics = self.metrics_for_output(primary_conn.as_deref());
-        let mut occupied = self.occupied_cells_for_output(primary_conn.as_deref());
+        let mut occupied_by_mon: HashMap<Option<String>, HashSet<GridCell>> = HashMap::new();
         let mut positions = self.positions.borrow_mut();
-        for (uri, x, y) in hints {
+        for (uri, x, y, hint_conn) in hints {
+            let target_conn = hint_conn
+                .filter(|c| self.metrics_for_output(Some(c.as_str())).is_some())
+                .or_else(|| primary_conn.clone());
+            let metrics = self.metrics_for_output(target_conn.as_deref());
+            let occupied = occupied_by_mon
+                .entry(target_conn.clone())
+                .or_insert_with(|| {
+                    positions
+                        .values()
+                        .filter(|p| p.monitor == target_conn)
+                        .map(|p| p.cell)
+                        .collect()
+                });
             let cell = match metrics {
-                Some(m) => m.nearest_free_cell(m.pixel_to_cell(x, y), &occupied),
+                Some(m) => m.nearest_free_cell(m.pixel_to_cell(x, y), occupied),
                 None => GridCell { col: 0, row: 0 },
             };
             occupied.insert(cell);
             positions.insert(
                 uri,
                 IconPlacement {
-                    monitor: primary_conn.clone(),
+                    monitor: target_conn,
                     cell,
                 },
             );
@@ -3681,6 +3710,15 @@ impl Desktop {
 
     fn update_wallpaper(self: &Rc<Self>) {
         let cfg = WallpaperConfig::load();
+        let pref_path = glib::user_config_dir().join("plume/wallpaper");
+        let pref = std::fs::read_to_string(pref_path)
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| Path::is_file(path));
+        let pref_changed = *self.last_pref_wallpaper.borrow() != pref;
+        *self.last_pref_wallpaper.borrow_mut() = pref.clone();
         let playlist_valid: Vec<PathBuf> = if cfg.playlist_enabled {
             cfg.playlist
                 .iter()
@@ -3691,18 +3729,18 @@ impl Desktop {
             Vec::new()
         };
         let path = if !playlist_valid.is_empty() {
+            if pref_changed
+                && let Some(ref p) = pref
+                && let Some(pos) = playlist_valid.iter().position(|item| item == p)
+            {
+                self.playlist_index.set(pos);
+                self.playlist_last_switch.set(Instant::now());
+            }
             let idx = self.playlist_index.get() % playlist_valid.len();
             self.playlist_index.set(idx);
             playlist_valid[idx].clone()
         } else {
-            let pref_path = glib::user_config_dir().join("plume/wallpaper");
-            std::fs::read_to_string(pref_path)
-                .ok()
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty())
-                .map(PathBuf::from)
-                .filter(|path| Path::is_file(path))
-                .unwrap_or_else(plume::theme_wallpaper)
+            pref.unwrap_or_else(plume::theme_wallpaper)
         };
         self.wall_cfg.replace(cfg);
         self.load_background(path);
@@ -3808,8 +3846,8 @@ fn install_desktop_css() {
     }
 }
 
-fn activate(app: &gtk::Application, slot: &Rc<std::cell::OnceCell<Rc<Desktop>>>) {
-    if slot.get().is_some() {
+fn activate(app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<Desktop>>>>) {
+    if slot.borrow().is_some() {
         return;
     }
     let hold = app.hold();
@@ -3839,6 +3877,7 @@ fn activate(app: &gtk::Application, slot: &Rc<std::cell::OnceCell<Rc<Desktop>>>)
         media_player: RefCell::new(None),
         media_gen: Cell::new(0),
         smart_paused: Cell::new(false),
+        last_pref_wallpaper: RefCell::new(None),
         playlist_index: Cell::new(0),
         playlist_last_switch: Cell::new(Instant::now()),
         show_icons: Cell::new(false),
@@ -3935,8 +3974,9 @@ fn activate(app: &gtk::Application, slot: &Rc<std::cell::OnceCell<Rc<Desktop>>>)
         glib::ControlFlow::Continue
     });
 
-    let _ = slot.set(desktop.clone());
+    slot.replace(Some(desktop.clone()));
     let weak_shutdown = Rc::downgrade(&desktop);
+    let slot_shutdown = slot.clone();
     app.connect_shutdown(move |_| {
         if let Some(d) = weak_shutdown.upgrade() {
             if let Some(mut mp) = d.media_player.borrow_mut().take() {
@@ -3944,12 +3984,13 @@ fn activate(app: &gtk::Application, slot: &Rc<std::cell::OnceCell<Rc<Desktop>>>)
             }
             d.outputs.borrow_mut().clear();
         }
+        slot_shutdown.borrow_mut().take();
     });
 }
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some("org.plume.Desktop"), gio::ApplicationFlags::empty());
-    let slot = Rc::new(std::cell::OnceCell::new());
+    let slot: Rc<RefCell<Option<Rc<Desktop>>>> = Rc::default();
     let slot_act = slot.clone();
     app.connect_activate(move |app| activate(app, &slot_act));
     app.run()
@@ -4063,11 +4104,19 @@ mod tests {
     #[test]
     fn drop_hint_parser_handles_valid_and_invalid_lines() {
         let hints = parse_drop_hints(
-            "file:///tmp/app.desktop=512,260\nbad\nfile:///tmp/neg.desktop=-1,10\n",
+            "file:///tmp/app.desktop=512,260\nfile:///tmp/app2.desktop=100,200,DP-1\nbad\nfile:///tmp/neg.desktop=-1,10\n",
         );
         assert_eq!(
             hints,
-            vec![("file:///tmp/app.desktop".to_owned(), 512.0, 260.0)]
+            vec![
+                ("file:///tmp/app.desktop".to_owned(), 512.0, 260.0, None),
+                (
+                    "file:///tmp/app2.desktop".to_owned(),
+                    100.0,
+                    200.0,
+                    Some("DP-1".to_owned())
+                ),
+            ]
         );
         let rect = SelectionRect::from_points(200.0, 300.0, 50.0, 100.0);
         assert_eq!(

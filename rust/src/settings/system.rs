@@ -320,7 +320,14 @@ pub fn refresh_about_logo(app: &SettingsApp) {
         return;
     };
     let mode = app.mode.borrow().clone();
-    if let Some(svg) = plume::runtime::render_logo_svg("mono", &mode)
+    let logo_mode = if mode == "light"
+        || (mode == "custom" && plume::palette::is_light_tint(&app.tint.borrow()))
+    {
+        "light"
+    } else {
+        mode.as_str()
+    };
+    if let Some(svg) = plume::runtime::render_logo_svg("mono", logo_mode)
         && let Some(tex) = plume::svg_texture(&svg, 112)
     {
         img.set_paintable(Some(&tex));

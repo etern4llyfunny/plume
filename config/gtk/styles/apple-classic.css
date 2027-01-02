@@ -1,7 +1,9 @@
-/* Apple Classic (macOS Sequoia / Sonoma HIG)
- * Matte behind-window vibrancy (denser than Liquid Glass), 12pt squircle windows,
- * 10pt cards, 6pt Aqua controls, classic segmented controls, traffic light buttons left.
- */
+/* Apple Classic (macOS Sequoia HIG): matte behind-window vibrancy, 12px squircles, Aqua controls. */
+@define-color classic_pane mix(@plume_chrome_bg, @plume_base, 0.25);
+@define-color classic_menu mix(@plume_chrome_bg, @plume_card, 0.55);
+@define-color classic_line alpha(@plume_fg, 0.11);
+@define-color classic_caption mix(@plume_muted, @plume_fg, 0.38);
+@define-color classic_segment @plume_classic_segment;
 
 window.plume-app, window.pf-dialog, window.dialog {
   background: @plume_bg;
@@ -12,67 +14,127 @@ window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen 
   border-radius: 0;
 }
 
+/* Content panes stay opaque while navigation chrome shows matte vibrancy. */
+window.plume-settings-win, window.pf-window, window.pt-win, window.pi-win,
+window.plume-terminal, .pf-sidebar-scroll, .pf-sidebar-scroll > viewport {
+  background: transparent;
+}
+window.plume-settings-win > box > stack, window.pi-win > box > overlay {
+  background: @plume_bg;
+}
 .plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
   min-height: 36px;
-  padding: 0 8px;
-  background: @plume_chrome_bg;
+  padding: 0 10px;
+  background: linear-gradient(to bottom, alpha(white, 0.05), transparent), @classic_pane;
   color: @plume_fg;
-  border-bottom: 1px solid alpha(@plume_fg, 0.09);
-  box-shadow: inset 0 1px 0 alpha(white, 0.10);
+  border-bottom: 1px solid @classic_line;
+}
+headerbar .title, headerbar .plume-title {
+  font-weight: 600;
+  font-size: 0.95em;
+}
+.pf-window headerbar { border-bottom-color: transparent; }
+.pf-toolbar, .pt-findbar, .terminal-search, .plume-app notebook > header {
+  background: @classic_pane;
+  border-bottom: 1px solid @classic_line;
+}
+.pf-status, .pi-status, .pt-status {
+  background: @classic_menu;
+  color: @plume_secondary;
 }
 
-/* Traffic lights (12x12pt circles, 8pt gap) */
-.plume-app headerbar windowcontrols, headerbar windowcontrols {
+/* Keep the rim inside the 12px traffic lights. */
+headerbar windowcontrols {
   padding: 0 4px;
   border-spacing: 0;
 }
-.plume-app headerbar windowcontrols > button, headerbar windowcontrols > button {
+headerbar windowcontrols > button {
   min-width: 12px;
   min-height: 12px;
   padding: 0;
   margin: 0 4px;
   border-radius: 9999px;
-  border: 1px solid rgba(0, 0, 0, 0.16);
-  box-shadow: none;
+  border: none;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
   color: transparent;
 }
-.plume-app headerbar windowcontrols > button > image, headerbar windowcontrols > button > image {
+headerbar windowcontrols > button > image {
   -gtk-icon-size: 8px;
   min-width: 0;
   min-height: 0;
   padding: 0;
   margin: 0;
   opacity: 0;
+  transition: opacity 100ms ease-out;
 }
-headerbar windowcontrols:hover > button > image { opacity: 0.72; color: #2b1812; }
+headerbar windowcontrols:hover > button.close > image { opacity: 0.80; color: #4d0000; }
+headerbar windowcontrols:hover > button.minimize > image { opacity: 0.82; color: #995700; }
+headerbar windowcontrols:hover > button.maximize > image { opacity: 0.82; color: #006500; }
+headerbar windowcontrols > button:active {
+  box-shadow: inset 0 0 0 6px alpha(black, 0.14);
+}
 headerbar windowcontrols > button.close { background: #ff5f57; }
 headerbar windowcontrols > button.minimize { background: #febc2e; }
 headerbar windowcontrols > button.maximize { background: #28c840; }
 window:backdrop headerbar windowcontrols > button {
   background: alpha(@plume_muted, 0.45);
-  border-color: transparent;
+  box-shadow: none;
+}
+window:backdrop headerbar windowcontrols:hover > button.close {
+  background: #ff5f57;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
+}
+window:backdrop headerbar windowcontrols:hover > button.minimize {
+  background: #febc2e;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
+}
+window:backdrop headerbar windowcontrols:hover > button.maximize {
+  background: #28c840;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
 }
 
-/* Vibrancy sidebar & floating popovers */
+/* Frosted behind-window vibrancy sidebar & floating popovers */
 .ps-sidebar, .pf-sidebar {
-  background: @plume_chrome_bg;
-  border-right: 1px solid alpha(@plume_fg, 0.09);
+  background: @classic_pane;
+  border-right: 1px solid @classic_line;
+}
+.ps-sidebar { padding: 12px 12px 8px; }
+popover .ps-sidebar, popover .pf-sidebar {
+  background: transparent;
+  border: none;
 }
 .plume-surface, popover.plume-dmenu > contents, popover.dock-menu > contents,
 .plume-app popover > contents, popover.pf-menu > contents {
-  background: @plume_chrome_bg;
-  border: 1px solid alpha(@plume_fg, 0.12);
+  background: @classic_pane;
+  border: 1px solid @plume_glass_edge;
   border-radius: 12px;
-  box-shadow: inset 0 1px 0 alpha(white, 0.12);
+  box-shadow: inset 0 1px 0 @plume_glass_rim;
 }
 .plume-app popover > contents, popover.pf-menu > contents,
 popover.plume-dmenu > contents, popover.dock-menu > contents {
+  background: @classic_menu;
   border-radius: 10px;
-  padding: 5px;
+  padding: 4px;
+}
+.plume-app popover modelbutton, .plume-app popover listview > row,
+popover button.plume-action { border-radius: 6px; }
+.plume-app popover modelbutton:hover, .plume-app popover listview > row:hover,
+popover button.plume-action:hover {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+.plume-app popover modelbutton:hover image, .plume-app popover listview > row:hover image,
+popover button.plume-action:hover image {
+  color: @plume_on_accent;
+}
+.plume-app popover modelbutton.destructive:hover,
+popover button.plume-action.destructive:hover {
+  background: @plume_danger;
+  color: white;
 }
 tooltip {
-  background: @plume_chrome_bg;
-  border: 1px solid alpha(@plume_fg, 0.12);
+  background: @classic_menu;
+  border: 1px solid @plume_glass_edge;
   border-radius: 6px;
 }
 
@@ -80,61 +142,107 @@ tooltip {
 .ps-card, .pm-card, .pm-processes, .plume-section, .net-section,
 .audio-section, .cal-section, .plume-surface .notice {
   background: @plume_card;
-  border: 1px solid alpha(@plume_fg, 0.08);
+  border: 1px solid @plume_line;
   border-radius: 10px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 1px 2px alpha(black, 0.04);
 }
+.ps-style-card {
+  background: alpha(@plume_fg, 0.05);
+  border-radius: 8px;
+}
+.ps-style-card:hover { background: @plume_hover; }
+.ps-style-card:checked { background: @plume_selection; }
+.ps-style-sub, .ps-muted { color: mix(@plume_muted, @plume_fg, 0.16); }
+
 .ps-nav row, button.pf-place {
   border-radius: 6px;
-  min-height: 28px;
-  padding: 3px 10px;
-}
-.ps-nav row:selected, button.pf-place.pf-active {
-  background: @plume_selection;
-  color: @plume_fg;
-}
-
-/* Crisp macOS Sequoia ease-out motion */
-button, .ps-nav row, .launcher list row, notebook tab, switch, switch slider,
-scale slider, checkbutton > check, checkbutton > radio {
-  transition: background-color 160ms cubic-bezier(0.25, 0.1, 0.25, 1),
-              color 160ms cubic-bezier(0.25, 0.1, 0.25, 1),
-              border-color 160ms cubic-bezier(0.25, 0.1, 0.25, 1);
-}
-
-/* Classic macOS 6pt push buttons (Aqua bevel) — including ALL GTK dialogs */
-.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
-.ps-page dropdown > button, .ps-page menubutton > button,
-.plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
-button.pm-kill, window.pf-dialog button.text-button,
-window.dialog button, window.dialog button.text-button,
-window.dialog headerbar button, window.dialog.message .dialog-action-area button,
-window.dialog .dialog-action-area button {
-  border-radius: 6px;
-  background: linear-gradient(180deg, alpha(white, 0.08), transparent), @plume_card;
-  color: @plume_fg;
-  border: 1px solid alpha(@plume_fg, 0.15);
-  box-shadow: inset 0 1px 0 alpha(white, 0.14), 0 1px 1px rgba(0, 0, 0, 0.08);
-  padding: 4px 12px;
   min-height: 24px;
+  padding: 4px 12px;
+  color: @plume_fg;
 }
-.plume-surface button:hover, button.ps-btn:hover, .plume-app dropdown > button:hover,
-window.dialog button:hover, window.dialog headerbar button:hover {
-  background: @plume_hover;
+.ps-nav-icon, button.pf-place image, .pf-section-label, .plume-surface .section-label {
+  color: @classic_caption;
 }
-button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
-.plume-surface button.net-primary, window.pf-dialog button.suggested-action,
-window.dialog button.suggested-action, window.dialog button.default,
-window.dialog headerbar button.suggested-action,
-window.dialog.message .dialog-action-area button.default,
-button.suggested-action, button.default {
-  border-radius: 6px;
-  background: linear-gradient(180deg, alpha(white, 0.16), transparent), @plume_accent;
+.pf-section-label, .plume-surface .section-label {
+  font-size: 0.84em;
+  font-weight: 600;
+}
+.ps-nav separator { margin: 6px 12px; background: @classic_line; }
+.ps-nav row:hover, button.pf-place:hover, .launcher list row:hover {
+  background: alpha(@plume_fg, 0.08);
+}
+.ps-nav row:selected, button.pf-place.pf-active, .launcher list row:selected,
+.pf-list > row:selected, .pf-grid > child:selected, .pf-compact > child:selected,
+.pm-processes > listview > row:selected {
+  background: @plume_accent;
   color: @plume_on_accent;
-  border-color: alpha(black, 0.12);
-  box-shadow: inset 0 1px 0 alpha(white, 0.24), 0 1px 2px alpha(@plume_accent, 0.30);
+  outline-color: @plume_on_accent;
+  border-radius: 6px;
 }
-checkbutton > check {
+.ps-nav row:selected .ps-nav-icon, button.pf-place.pf-active image,
+.launcher list row:selected button.pin,
+.pf-list > row:selected .pf-detail, .pf-list > row:selected .pf-muted,
+.pf-grid > child:selected .pf-detail, .pf-compact > child:selected .pf-detail,
+.pm-processes > listview > row:selected label {
+  color: @plume_on_accent;
+}
+window:backdrop .ps-nav row:selected, window:backdrop button.pf-place.pf-active,
+window:backdrop .pf-list > row:selected, window:backdrop .pf-grid > child:selected,
+window:backdrop .pf-compact > child:selected,
+window:backdrop .pm-processes > listview > row:selected {
+  background: alpha(@plume_fg, 0.12);
+  color: @plume_fg;
+}
+window:backdrop .ps-nav row:selected .ps-nav-icon,
+window:backdrop button.pf-place.pf-active image,
+window:backdrop .pf-list > row:selected .pf-detail,
+window:backdrop .pf-list > row:selected .pf-muted,
+window:backdrop .pm-processes > listview > row:selected label {
+  color: @classic_caption;
+}
+
+button, .ps-nav row, .launcher list row, notebook tab, checkbutton > check, checkbutton > radio {
+  transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
+}
+
+/* Push buttons */
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary), button.pt-btn, button.pi-btn,
+.ps-page dropdown > button, .ps-page menubutton > button,
+.plume-app dropdown > button, window.pf-dialog button.text-button,
+window.dialog button.text-button, window.dialog .dialog-action-area button {
+  border-radius: 6px;
+  background: @plume_classic_btn;
+  border: 1px solid @plume_classic_btn_border;
+  box-shadow: inset 0 1px 0 @plume_classic_btn_top, 0 1px 2px alpha(black, 0.10);
+  min-height: 22px;
+}
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary):hover, button.pt-btn:hover, button.pi-btn:hover,
+.plume-app dropdown > button:hover, .ps-page menubutton > button:hover,
+window.pf-dialog button.text-button:hover, window.dialog button.text-button:hover {
+  background: @plume_classic_btn_hover;
+}
+button.ps-btn-primary, button.pt-primary, button.suggested-action, button.default,
+.plume-surface button.primary, .plume-surface button.net-primary,
+.plume-surface.control button.text-button {
+  border-radius: 6px;
+  min-height: 22px;
+}
+button.ps-btn-primary:not(:disabled), button.pt-primary:not(:disabled),
+.plume-surface button.primary:not(:disabled), .plume-surface button.net-primary:not(:disabled),
+button.suggested-action:not(:disabled), window.dialog button.default:not(:disabled),
+window.dialog button.suggested-action:not(:disabled), window.pf-dialog button.suggested-action:not(:disabled) {
+  background: linear-gradient(to bottom, mix(@plume_accent, white, 0.10), @plume_accent);
+  color: @plume_on_accent;
+  border-color: alpha(black, 0.14);
+  box-shadow: inset 0 1px 0 alpha(white, 0.22), 0 1px 2px alpha(black, 0.14);
+}
+button.ps-btn-primary:hover, button.pt-primary:hover, .plume-surface button.primary:hover,
+.plume-surface button.net-primary:hover, button.suggested-action:hover,
+window.dialog button.default:hover, window.dialog button.suggested-action:hover,
+window.pf-dialog button.suggested-action:hover {
+  background: @plume_accent_hover;
+}
+checkbutton > check, checkbutton > radio {
   min-width: 16px;
   min-height: 16px;
   border-radius: 4px;
@@ -142,41 +250,50 @@ checkbutton > check {
   background: @plume_card;
   box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.08);
 }
-checkbutton > check:checked {
-  background: @plume_accent;
+checkbutton > radio { border-radius: 50%; }
+checkbutton > check:checked, checkbutton > radio:checked {
   border-color: @plume_accent;
+  background: @plume_accent;
   color: @plume_on_accent;
 }
-checkbutton > radio {
-  min-width: 16px;
-  min-height: 16px;
+
+.launcher { border-radius: 14px; padding: 12px; }
+.launcher entry { min-height: 38px; font-size: 1.08em; border-radius: 8px; padding: 4px 12px; }
+.launcher list row { border-radius: 6px; }
+.launcher list row:selected button.pin:hover { background: alpha(@plume_on_accent, 0.16); }
+.osd-card { border-radius: 16px; }
+.osd-bar trough, .osd-bar progress { border-radius: 9999px; }
+scrollbar slider {
+  min-width: 6px;
+  min-height: 6px;
   border-radius: 9999px;
-  border: 1px solid alpha(@plume_fg, 0.25);
-  background: @plume_card;
+  background: alpha(@plume_fg, 0.26);
 }
-checkbutton > radio:checked {
-  border-color: @plume_accent;
-  border-width: 5px;
-  background: white;
+scrollbar slider:hover { background: alpha(@plume_fg, 0.48); }
+.plume-surface separator { background: @classic_line; }
+.plume-surface .plume-muted, .plume-surface .audio-status,
+.plume-surface .net-muted, .plume-surface .cal-muted { color: @classic_caption; }
+.plume-surface button.control-tile {
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid @plume_line;
+  box-shadow: 0 1px 2px alpha(black, 0.06);
 }
-.plume-surface button.plume-icon, button.plume-icon,
-.plume-surface button.plume-action, button.plume-action {
-  background: transparent;
-  border-color: transparent;
+.plume-surface button.control-tile:hover { border-color: alpha(@plume_fg, 0.22); }
+.plume-surface button.control-tile:disabled {
+  color: @classic_caption;
+  background: alpha(@plume_card, 0.30);
   box-shadow: none;
 }
-.plume-surface button.control-tile {
-  border-radius: 12px;
-  background: @plume_card;
-  border: 1px solid alpha(@plume_fg, 0.08);
-}
-.plume-surface button.control-tile.selected {
+.plume-surface button.control-tile:disabled image { color: @classic_caption; }
+.plume-surface button.control-tile.selected:not(:disabled) {
   background: @plume_accent;
   color: @plume_on_accent;
   border-color: transparent;
 }
-.plume-surface button.control-tile.selected image,
-.plume-surface button.control-tile.selected .plume-muted {
+.plume-surface button.control-tile.selected:not(:disabled):hover { background: @plume_accent_hover; }
+.plume-surface button.control-tile.selected:not(:disabled) image,
+.plume-surface button.control-tile.selected:not(:disabled) .plume-muted {
   color: @plume_on_accent;
 }
 
@@ -184,83 +301,148 @@ entry, passwordentry, searchentry, .pf-path {
   border-radius: 6px;
   background: @plume_card;
   border: 1px solid alpha(@plume_fg, 0.15);
+  box-shadow: inset 0 1px 2px alpha(black, 0.05);
 }
+.ps-nav-search, .pf-search, .launcher entry {
+  background: @plume_card;
+  border-radius: 8px;
+}
+.ps-nav-search text > placeholder, .pf-search text > placeholder,
+.launcher entry text > placeholder { color: @plume_secondary; }
+entry:focus-within, passwordentry:focus-within, searchentry:focus-within,
+.pf-path:focus-within {
+  background: @plume_card;
+  border-color: @plume_accent;
+  box-shadow: 0 0 0 2px alpha(@plume_accent, 0.30);
+}
+.pf-path entry { background: transparent; border: none; box-shadow: none; }
+.terminal-search searchentry.error, .pt-findbar entry.error { border-color: @plume_danger; }
 .ps-modes {
-  border-radius: 7px;
+  border-radius: 8px;
   background: alpha(@plume_fg, 0.08);
   padding: 2px;
 }
-.ps-modes button {
-  border-radius: 5px;
-  min-height: 22px;
+/* Slide the middle half of the background in from the selected side. */
+.ps-modes > button {
+  border-radius: 6px;
+  min-height: 24px;
+  font-weight: 500;
+  color: @plume_secondary;
+  background-color: transparent;
+  background-image: linear-gradient(to right, transparent 25%, @classic_segment 25%,
+                                    @classic_segment 75%, transparent 75%);
+  background-size: 200% 100%;
+  background-position: -50% 50%;
+  background-repeat: no-repeat;
+  box-shadow: none;
+  transition: background-position 180ms cubic-bezier(0.24, 0.76, 0.32, 1),
+              background-color 120ms ease-out, color 120ms ease-out,
+              box-shadow 150ms ease-out, transform 140ms ease-out;
 }
-.ps-modes button:checked {
-  background: @plume_card;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+.ps-modes > button:checked ~ button, .ps-modes > button:dir(rtl) {
+  background-position: 150% 50%;
+}
+.ps-modes > button:checked ~ button:dir(rtl) { background-position: -50% 50%; }
+.ps-modes > button:hover:not(:disabled) {
+  background-color: alpha(@plume_fg, 0.05);
+  color: @plume_fg;
+}
+.ps-modes > button:checked, .ps-modes > button:checked:dir(rtl) {
+  background-position: 50% 50%;
+  color: @plume_fg;
+  box-shadow: 0 1px 2px alpha(black, 0.16);
+}
+.ps-modes > button:active:not(:disabled) {
+  transform: scale(0.98, 0.94);
+  transition-duration: 180ms, 80ms, 80ms, 80ms, 80ms;
 }
 
 /* Classic macOS switches & sliders */
 .plume-surface switch, .ps-page switch {
-  min-width: 38px;
-  min-height: 20px;
+  min-width: 36px;
+  min-height: 18px;
   padding: 2px;
   border-radius: 9999px;
+  background-color: alpha(@plume_fg, 0.26);
+  box-shadow: inset 0 1px 2px alpha(black, 0.10);
+  transition: background-color 150ms ease-out;
 }
-.plume-surface switch slider, .ps-page switch slider {
-  min-width: 18px;
-  min-height: 18px;
-}
+.plume-surface switch:checked, .ps-page switch:checked { background-color: @plume_accent; }
+.plume-surface scale slider, .ps-page scale slider { margin: -6px 0; }
+.plume-surface switch slider, .ps-page switch slider,
 .plume-surface scale slider, .ps-page scale slider {
   min-width: 18px;
   min-height: 18px;
-  margin: -7px 0;
-  border-radius: 9999px;
+  border: none;
+  border-radius: 50%;
   background: white;
-  border: 1px solid rgba(0, 0, 0, 0.18);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 0 0 1px alpha(black, 0.12), 0 1px 2px alpha(black, 0.20);
+  transition: background-color 120ms ease-out, box-shadow 120ms ease-out;
+}
+.plume-surface switch:hover:not(:disabled) slider, .ps-page switch:hover:not(:disabled) slider,
+.plume-surface scale:hover:not(:disabled) slider, .ps-page scale:hover:not(:disabled) slider {
+  box-shadow: 0 0 0 1px alpha(black, 0.18), 0 1px 3px alpha(black, 0.24);
+}
+.plume-surface switch:active:not(:disabled) slider, .ps-page switch:active:not(:disabled) slider,
+.plume-surface scale:active:not(:disabled) slider, .ps-page scale:active:not(:disabled) slider,
+.plume-surface scale:not(:disabled) slider:active, .ps-page scale:not(:disabled) slider:active {
+  background-color: #ededee;
+  box-shadow: 0 0 0 1px alpha(black, 0.18), 0 1px 1px alpha(black, 0.14);
+  transition-duration: 80ms;
 }
 
-/* macOS Dock — no outer shadow spread to prevent blur halo */
+/* Dock */
 .plume-dock-bar {
-  border: 1px solid alpha(@plume_fg, 0.14);
-  border-radius: 16px;
-  padding: 5px;
-  box-shadow: inset 0 1px 0 alpha(white, 0.12);
+  border: 1px solid @plume_glass_edge;
+  border-radius: 18px;
+  padding: 5px 7px;
+  box-shadow: inset 0 1px 0 @plume_glass_rim;
 }
-button.plume-dock-item { border-radius: 12px; }
-.plume-dock-dot {
+.plume-dock-bar separator {
+  min-width: 1px;
+  margin: 10px 6px;
+  background: alpha(@plume_fg, 0.22);
+}
+.plume-dock-bar.vertical separator {
+  min-height: 1px;
+  margin: 6px 10px;
+}
+button.plume-dock-item, button.plume-dock-item.active,
+button.plume-dock-item:hover, button.plume-dock-item.active:hover {
+  background: transparent;
+  border-radius: 12px;
+}
+button.plume-dock-item image {
+  transition: transform 170ms cubic-bezier(0.22, 1.25, 0.36, 1);
+}
+button.plume-dock-item:hover image { transform: translateY(-3px) scale(1.15); }
+button.plume-dock-item:active image { transform: translateY(-1px) scale(0.95); }
+.plume-dock-dot, .active .plume-dock-dot,
+.plume-dock-dot.side, .active .plume-dock-dot.side {
   min-width: 4px;
   min-height: 4px;
+  margin: 2px;
   border-radius: 9999px;
-  background: @plume_muted;
+  background: alpha(@plume_fg, 0.55);
 }
-.active .plume-dock-dot {
-  min-width: 4px;
-  min-height: 4px;
-  background: @plume_fg;
-}
+.active .plume-dock-dot, .active .plume-dock-dot.side { background: alpha(@plume_fg, 0.92); }
 
-.plume-app notebook > header tab, .pf-tab-holder { border-radius: 6px; }
+.plume-app notebook > header tab, .pf-tab-holder {
+  border-radius: 6px;
+  color: @classic_caption;
+}
+.pf-window headerbar .pf-tab-holder button.pf-tab { color: @classic_caption; }
 .plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
-  background-image: none;
   background: @plume_card;
+  background-image: none;
   color: @plume_fg;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10);
 }
+.ps-page button.ps-workspace.ps-choice { background-image: none; }
 .pf-window headerbar .pf-tab-holder.pf-tab-active button,
 .pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab,
 .pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab-close {
   color: @plume_fg;
 }
-.ps-keycap { border-radius: 5px; }
-button.ps-wall-item {
-  border-radius: 10px;
-  background: transparent;
-  border: 1px solid transparent;
-  padding: 6px;
-  box-shadow: none;
-}
-button.ps-wall-item:hover {
-  background: @plume_hover;
-  border-color: alpha(@plume_fg, 0.12);
-}
+.ps-keycap { border-radius: 4px; }
+button.ps-wall-item { border-radius: 10px; }

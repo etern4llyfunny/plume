@@ -3,7 +3,7 @@
  * prominent 26px squircle cards, generous 24-28px viewing-area margins, capsule actions.
  */
 
-window.plume-app, window.pf-dialog, window.dialog {
+window.plume-app:not(.plume-terminal), window.pf-dialog, window.dialog {
   background: @plume_bg;
   color: @plume_fg;
   border-radius: 26px;
@@ -92,10 +92,12 @@ scale slider, checkbutton > check, checkbutton > radio {
 }
 
 /* One UI pill controls — including ALL GTK dialogs */
-.plume-surface button, button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
+.plume-surface button:not(.plume-icon):not(.plume-action):not(.control-tile):not(.primary):not(.net-primary):not(.destructive):not(.armed):not(.muted):not(.pinned):not(.favorite),
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary):not(.ps-btn-danger):not(.ps-swatch),
+button.ps-btn-primary,
 .ps-page dropdown > button, .ps-page menubutton > button,
 .plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
-button.pm-kill, window.pf-dialog button.text-button,
+window.pf-dialog button.text-button,
 window.dialog button, window.dialog button.text-button,
 window.dialog headerbar button, window.dialog.message .dialog-action-area button,
 window.dialog .dialog-action-area button {
@@ -108,6 +110,28 @@ window.dialog .dialog-action-area button {
   border: none;
   box-shadow: none;
   font-weight: 500;
+}
+button.ps-btn-danger, button.pm-kill, .plume-surface button.destructive, .plume-surface button.armed {
+  border-radius: 9999px;
+  background-image: none;
+  background: alpha(@plume_danger, 0.14);
+  color: @plume_danger;
+  border: none;
+  box-shadow: none;
+}
+button.ps-btn-danger:hover, button.pm-kill:hover, .plume-surface button.destructive:hover, .plume-surface button.armed:hover {
+  background: alpha(@plume_danger, 0.24);
+}
+.plume-surface button:disabled, button.ps-btn:disabled, button.ps-btn-primary:disabled,
+button.ps-btn-danger:disabled, button.pm-kill:disabled, window.dialog button:disabled {
+  opacity: 0.45;
+}
+calendar button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  min-height: 0;
+  padding: 2px;
 }
 button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
 .plume-surface button.net-primary, window.pf-dialog button.suggested-action,

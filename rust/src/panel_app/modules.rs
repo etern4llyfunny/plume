@@ -1038,6 +1038,7 @@ fn desktop_icon_for_app(theme: &gtk::IconTheme, app_id: &str, size: i32) -> gtk:
         format!("{app_id}.desktop"),
         format!("{lower}.desktop"),
         format!("{short}.desktop"),
+        format!("plume-{short}.desktop"),
     ];
     for c in candidates {
         if let Some(info) = plume::desktop_app(&c)
@@ -1048,7 +1049,8 @@ fn desktop_icon_for_app(theme: &gtk::IconTheme, app_id: &str, size: i32) -> gtk:
             return img;
         }
     }
-    let name = [app_id, short, lower.as_str()]
+    let plume_short = format!("plume-{short}");
+    let name = [app_id, short, lower.as_str(), plume_short.as_str()]
         .into_iter()
         .find(|s| !s.is_empty() && theme.has_icon(s))
         .unwrap_or("application-x-executable");
@@ -1678,7 +1680,7 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
     if let Some(ref bx) = widgets.tray_box {
         let icon_px = (18.0 * scale_f).round().max(12.0) as i32;
         let tray_state = (shared.tray.generation(), icon_px);
-        if widgets.tray_rendered.get() != Some(tray_state) {
+        if widgets.tray_rendered.get() != Some(tray_state) && !shared.tray.is_menu_open() {
             widgets.tray_rendered.set(Some(tray_state));
             while let Some(child) = bx.first_child() {
                 bx.remove(&child);
@@ -1706,8 +1708,8 @@ pub fn update_widgets(shared: &Rc<SharedData>, widgets: &PanelWidgets) {
                 }
                 let tray_c = shared.tray.clone();
                 let it_c = item.clone();
-                btn.connect_clicked(move |_| {
-                    tray_c.activate(&it_c, 0, 0);
+                btn.connect_clicked(move |b| {
+                    tray_c.activate(&it_c, b.upcast_ref(), 0, 0);
                 });
                 let mid = gtk::GestureClick::new();
                 mid.set_button(2);

@@ -13,9 +13,11 @@
 #include <wayfire/output.hpp>
 #include <wayfire/output-layout.hpp>
 #include <wayfire/scene-render.hpp>
+#include <wayfire/toplevel-view.hpp>
 #include <wayfire/view.hpp>
 #include <wayfire/view-transform.hpp>
 #include <wayfire/plugins/animate/animate.hpp>
+#include <wayfire/plugins/crossfade.hpp>
 #include <wayfire/plugins/common/shared-core-data.hpp>
 #include <wayfire/util/duration.hpp>
 
@@ -23,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,8 +34,8 @@ namespace plume_anim {
 static constexpr const char *ANIM_VERT_SHADER = R"(
 #version 100
 attribute mediump vec2 position;
-attribute highp vec2 uvPosition;
-varying highp vec2 v_uv;
+attribute highp vec3 uvPosition;
+varying highp vec3 v_uv;
 uniform mat4 u_mvp;
 void main() {
     gl_Position = u_mvp * vec4(position, 0.0, 1.0);
@@ -42,13 +45,15 @@ void main() {
 
 static constexpr const char *ANIM_FRAG_SHADER = R"(
 #version 100
-precision mediump float;
 @builtin_ext@
+precision mediump float;
 @builtin@
-varying highp vec2 v_uv;
+varying highp vec3 v_uv;
 uniform highp float u_alpha;
 void main() {
-    gl_FragColor = get_pixel(v_uv) * u_alpha;
+    // Interpolate distance from the left edge and row width separately.
+    // Dividing here keeps text straight across each strip's diagonal.
+    gl_FragColor = get_pixel(vec2(v_uv.x / v_uv.z, v_uv.y)) * u_alpha;
 }
 )";
 
@@ -60,6 +65,37 @@ inline double smoothstep01(double e0, double e1, double x) {
     double t = clamp01((x - e0) / std::max(1e-6, e1 - e0));
     return t * t * (3.0 - 2.0 * t);
 }
+
+/* Grid handles geometry and interrupted resizes. Keep its old layout visible
+ * only until the window picks up speed, so labels don't double as it settles. */
+class AppleWindowZoom {
+    using Node = wf::grid::crossfade_node_t;
+    std::map<std::weak_ptr<Node>, float, std::owner_less<>> active;
+    wf::signal::connection_t<wf::render_pass_begin_signal> before_render =
+        [this] (wf::render_pass_begin_signal *) {
+            for (auto it = active.begin(); it != active.end();) {
+                if (auto node = it->first.lock()) {
+                    if (std::abs(node->overlay_alpha - it->second) > 1e-5f) {
+                        float mapped = (float)smoothstep01(0.20, 0.52, node->overlay_alpha);
+                        node->overlay_alpha = mapped;
+                        it->second = mapped;
+                    }
+                    ++it;
+                } else {
+                    it = active.erase(it);
+                }
+            }
+            if (active.empty()) before_render.disconnect();
+        };
+
+  public:
+    void track(wayfire_toplevel_view view) {
+        auto node = view->get_transformed_node()->get_transformer<Node>();
+        if (!node) return;
+        active.emplace(node, -1.0f);
+        if (!before_render.is_connected()) wf::get_core().connect(&before_render);
+    }
+};
 
 /* Underdamped harmonic spring response (0 -> ~1.03 -> 1.0) normalized so f(0)=0, f(1)=1. */
 inline double damped_spring(double t, double zeta, double omega) {
@@ -155,6 +191,32 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
 
     PlumeGenieNode() : wf::scene::transformer_base_node_t(false) {}
 
+    void set_target(wayfire_view view) {
+        auto output = view->get_output();
+        const auto area = output ? output->get_relative_geometry() : wf::geometry_t{0, 0, 1280, 720};
+        target_x = area.x + area.width * 0.5;
+        target_y = area.y + area.height - 28;
+        if (auto top = wf::toplevel_cast(view)) {
+            auto icon = top->get_minimize_hint();
+            if (icon.width > 0 && icon.height > 0) {
+                target_x = icon.x + icon.width * 0.5;
+                target_y = icon.y + icon.height * 0.5;
+                target_w = std::clamp(icon.width, 16, 128);
+                return;
+            }
+        }
+        // The Plume dock can move to a different edge or change size.
+        for (auto& candidate : wf::get_core().get_all_views()) {
+            if (candidate->get_output() != output || !candidate->is_mapped() ||
+                candidate->get_app_id() != "plume-dock") continue;
+            auto dock = candidate->get_bounding_box();
+            target_x = dock.x + dock.width * 0.5;
+            target_y = dock.y + dock.height * 0.5;
+            target_w = std::clamp(std::min(dock.width, dock.height) * 0.65, 24.0, 96.0);
+            break;
+        }
+    }
+
     std::string stringify() const override { return "plume-genie"; }
 
     wf::geometry_t get_bounding_box() override {
@@ -162,10 +224,11 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
         if (bbox.width <= 0 || bbox.height <= 0 || progress <= 0.001f) {
             return bbox;
         }
-        double x1 = std::min<double>(bbox.x, std::floor(target_x - target_w));
-        double y1 = std::min<double>(bbox.y, std::floor(target_y - 4.0f));
-        double x2 = std::max<double>(bbox.x + bbox.width, std::ceil(target_x + target_w));
-        double y2 = std::max<double>(bbox.y + bbox.height, std::ceil(target_y + 4.0f));
+        const double radius = target_w * 0.5;
+        double x1 = std::min(bbox.x, std::floor(target_x - radius));
+        double y1 = std::min(bbox.y, std::floor(target_y - radius));
+        double x2 = std::max(bbox.x + bbox.width, std::ceil(target_x + radius));
+        double y2 = std::max(bbox.y + bbox.height, std::ceil(target_y + radius));
         return {x1, y1, std::max(1.0, x2 - x1), std::max(1.0, y2 - y1)};
     }
 
@@ -194,10 +257,10 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
             if (bbox.width <= 0 || bbox.height <= 0) return;
 
             const double p = clamp01(self->progress);
-            const float alpha = (float)(1.0 - smoothstep01(0.84, 1.0, p));
+            const float alpha = (float)(1.0 - smoothstep01(0.78, 1.0, p));
             if (alpha <= 0.002f) return;
 
-            if (!wf::get_core().is_gles2() || p <= 0.001) {
+            if (p <= 0.001) {
                 data.pass->add_texture(tex, data.target, bbox, data.damage, alpha);
                 return;
             }
@@ -210,20 +273,37 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
             const float ty = self->target_y;
             const float tw = self->target_w;
 
-            const double delay_top = self->tighter ? 0.24 : 0.30;
-            const double end_bot = self->tighter ? 0.68 : 0.72;
+            // A straight zoom also works for side docks and software rendering.
+            auto zoom = [&]() {
+                double k = smoothstep01(0.0, 1.0, p);
+                double scale = 1.0 + k * (std::min(1.0, tw / std::max(bbox.width, bbox.height)) - 1.0);
+                double w = bbox.width * scale, h = bbox.height * scale;
+                wf::geometry_t dest{
+                    (1.0 - k) * (x0 + bbox.width * 0.5) + k * tx - w * 0.5,
+                    (1.0 - k) * (y0 + bbox.height * 0.5) + k * ty - h * 0.5,
+                    w, h,
+                };
+                data.pass->add_texture(tex, data.target, dest, data.damage, alpha);
+            };
+            if (!wf::get_core().is_gles2() || ty < y1) {
+                zoom();
+                return;
+            }
+
+            const double delay_top = self->tighter ? 0.12 : 0.20;
+            const double end_bot = self->tighter ? 0.78 : 0.74;
             const double t_top = smoothstep01(delay_top, 1.0, p);
             const double t_bot = smoothstep01(0.0, end_bot, p);
-            const double funnel = smoothstep01(0.0, 0.52, p);
+            const double funnel = smoothstep01(0.0, self->tighter ? 0.68 : 0.56, p);
+            const double row_y_top = y0 + (ty - y0) * t_top;
+            const double row_y_bot = y1 + (ty - y1) * t_bot;
 
-            constexpr int STRIPS = 48;
-            float verts[STRIPS * 6 * 2];
-            float uvs[STRIPS * 6 * 2];
-
-            auto row_geom = [&](int i, float& lx, float& rx, float& ry, float& uv_y) {
+            constexpr int STRIPS = 64;
+            constexpr int VERTICES = (STRIPS + 1) * 2;
+            struct Vertex { float x, y, u, v, width; };
+            Vertex vertices[VERTICES];
+            for (int i = 0; i <= STRIPS; ++i) {
                 double v = (double)i / (double)STRIPS;
-                double row_y_top = y0 + (ty - y0) * t_top;
-                double row_y_bot = y1 + (ty - y1) * t_bot;
                 double py = row_y_top + (row_y_bot - row_y_top) * v;
                 double frac = clamp01((py - y0) / std::max(1.0, (double)ty - (double)y0));
                 double s = frac * frac * (3.0 - 2.0 * frac);
@@ -231,32 +311,12 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
                     s = std::pow(s, 0.90);
                 }
                 double squeeze = funnel * s;
-                lx = (float)(x0 + ((tx - tw * 0.5) - x0) * squeeze);
-                rx = (float)(x1 + ((tx + tw * 0.5) - x1) * squeeze);
-                ry = (float)py;
-                uv_y = (float)(1.0 - v);
-            };
-
-            int vi = 0;
-            for (int i = 0; i < STRIPS; ++i) {
-                float lx0, rx0, ry0, v0;
-                float lx1, rx1, ry1, v1;
-                row_geom(i, lx0, rx0, ry0, v0);
-                row_geom(i + 1, lx1, rx1, ry1, v1);
-
-                const float tri_v[12] = {
-                    lx0, ry0,  rx0, ry0,  rx1, ry1,
-                    lx0, ry0,  rx1, ry1,  lx1, ry1,
-                };
-                const float tri_u[12] = {
-                    0.0f, v0,  1.0f, v0,  1.0f, v1,
-                    0.0f, v0,  1.0f, v1,  0.0f, v1,
-                };
-                for (int k = 0; k < 12; ++k) {
-                    verts[vi] = tri_v[k];
-                    uvs[vi] = tri_u[k];
-                    ++vi;
-                }
+                float left = x0 + ((tx - tw * 0.5) - x0) * squeeze;
+                float right = x1 + ((tx + tw * 0.5) - x1) * squeeze;
+                float width = right - left;
+                float uv_y = 1.0 - v;
+                vertices[2 * i] = {left, (float)py, 0, uv_y, width};
+                vertices[2 * i + 1] = {right, (float)py, width, uv_y, width};
             }
 
             bool rendered = false;
@@ -265,6 +325,7 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
                 if (!sh.ensure_ready()) return;
                 wf::gles_texture_t gles_tex{tex};
                 auto& prog = sh.program;
+                if (prog.get_program_id(gles_tex.type) == 0) return;
                 prog.use(gles_tex.type);
                 prog.set_active_texture(gles_tex);
 
@@ -273,11 +334,11 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
                 prog.uniform1f("u_alpha", alpha);
 
                 GL_CALL(glBindBuffer(GL_ARRAY_BUFFER, 0));
-                prog.attrib_pointer("position", 2, 0, verts);
-                prog.attrib_pointer("uvPosition", 2, 0, uvs);
+                prog.attrib_pointer("position", 2, sizeof(Vertex), &vertices[0].x);
+                prog.attrib_pointer("uvPosition", 3, sizeof(Vertex), &vertices[0].u);
 
                 wf::gles::for_each_scissor_rect(data.target, data.damage, [&]() {
-                    GL_CALL(glDrawArrays(GL_TRIANGLES, 0, STRIPS * 6));
+                    GL_CALL(glDrawArrays(GL_TRIANGLE_STRIP, 0, VERTICES));
                 });
 
                 GL_CALL(glBindTexture(gles_tex.target, 0));
@@ -285,16 +346,7 @@ class PlumeGenieNode : public wf::scene::transformer_base_node_t {
                 rendered = true;
             });
 
-            if (!rendered) {
-                double sx = std::max(0.05, 1.0 - p * 0.85);
-                wf::geometry_t fb{
-                    std::round((double)tx - (bbox.width * sx) * 0.5),
-                    std::round((double)y0 + ((double)ty - (double)y0) * p),
-                    std::max(1.0, std::round(bbox.width * sx)),
-                    std::max(1.0, std::round(bbox.height * sx)),
-                };
-                data.pass->add_texture(tex, data.target, fb, data.damage, alpha);
-            }
+            if (!rendered) zoom();
         }
     };
 
@@ -321,11 +373,11 @@ class PlumeStyleAnimation : public wf::animate::animation_base_t {
         const bool min_state = (t & WF_ANIMATE_MINIMIZE_STATE_ANIMATION) != 0;
         switch (k) {
             case StyleKind::LiquidGlass:
-                if (min_state) return 380;
-                return hide ? 210 : 340;
+                if (min_state) return 360;
+                return hide ? 190 : 340;
             case StyleKind::Sequoia:
-                if (min_state) return 330;
-                return hide ? 170 : 230;
+                if (min_state) return 300;
+                return hide ? 150 : 230;
             case StyleKind::M3Expressive:
                 if (min_state) return 260;
                 return hide ? 190 : 360;
@@ -381,13 +433,7 @@ class PlumeStyleAnimation : public wf::animate::animation_base_t {
         if (uses_genie()) {
             genie = std::make_shared<PlumeGenieNode>();
             genie->tighter = (kind == StyleKind::Sequoia);
-            wf::geometry_t out_geom{0, 0, 1280, 720};
-            if (auto out = view->get_output()) {
-                out_geom = out->get_relative_geometry();
-            }
-            genie->target_x = (float)(out_geom.x + out_geom.width * 0.5);
-            genie->target_y = (float)(out_geom.y + out_geom.height - 28.0);
-            genie->target_w = 56.0f;
+            genie->set_target(view);
             genie->progress = (type & WF_ANIMATE_HIDING_ANIMATION) ? 0.0f : 1.0f;
             root->add_transformer(genie, wf::TRANSFORMER_2D + 5, tr_name);
         } else {
@@ -430,39 +476,41 @@ class PlumeStyleAnimation : public wf::animate::animation_base_t {
 
         double sx = 1.0, sy = 1.0, ty = 0.0, a = 1.0;
 
+        // When a window changes direction mid-flight, retrace its current
+        // curve. The launch and close curves have different starting scales.
+        const double phase = reversed ? 1.0 - t : t;
         switch (kind) {
             case StyleKind::LiquidGlass:
-                if (!hiding) {
-                    double sp = damped_spring(t, 0.78, 13.5);
+                if (!base_hide) {
+                    double sp = damped_spring(phase, 0.78, 13.5);
                     sx = sy = 0.86 + 0.14 * sp;
-                    a = smoothstep01(0.0, 0.48, t);
+                    a = smoothstep01(0.0, 0.48, phase);
                 } else {
-                    double e = ease_in_cubic(t);
-                    sx = sy = 1.0 - 0.10 * e;
-                    a = 1.0 - e;
+                    double e = cubic_bezier_y(0.24, 0.10, 0.42, 1.0, phase);
+                    sx = sy = 1.0 - 0.075 * e;
+                    a = 1.0 - smoothstep01(0.0, 1.0, phase);
                 }
                 break;
 
             case StyleKind::Sequoia:
-                if (!hiding) {
-                    double e = cubic_bezier_y(0.22, 1.0, 0.36, 1.0, t);
+                if (!base_hide) {
+                    double e = cubic_bezier_y(0.22, 1.0, 0.36, 1.0, phase);
                     sx = sy = 0.92 + 0.08 * e;
-                    a = smoothstep01(0.0, 0.55, t);
+                    a = smoothstep01(0.0, 0.55, phase);
                 } else {
-                    double e = ease_in_cubic(t);
-                    sx = sy = 1.0 - 0.04 * e;
-                    a = 1.0 - e;
+                    sx = sy = 1.0 - 0.04 * ease_out_cubic(phase);
+                    a = 1.0 - smoothstep01(0.0, 1.0, phase);
                 }
                 break;
 
             case StyleKind::M3Expressive:
-                if (!hiding) {
-                    double sp = damped_spring(t, 0.65, 16.5);
+                if (!base_hide) {
+                    double sp = damped_spring(phase, 0.65, 16.5);
                     sx = sy = 0.85 + 0.15 * sp;
                     ty = 26.0 * (1.0 - sp);
-                    a = smoothstep01(0.0, 0.34, t);
+                    a = smoothstep01(0.0, 0.34, phase);
                 } else {
-                    double e = cubic_bezier_y(0.3, 0.0, 0.8, 0.15, t);
+                    double e = cubic_bezier_y(0.3, 0.0, 0.8, 0.15, phase);
                     sx = sy = 1.0 - (min_state ? 0.22 : 0.12) * e;
                     ty = (min_state ? 90.0 : 18.0) * e;
                     a = 1.0 - e;
@@ -470,13 +518,13 @@ class PlumeStyleAnimation : public wf::animate::animation_base_t {
                 break;
 
             case StyleKind::OneUI:
-                if (!hiding) {
-                    double e = cubic_bezier_y(0.22, 0.25, 0.0, 1.0, t);
+                if (!base_hide) {
+                    double e = cubic_bezier_y(0.22, 0.25, 0.0, 1.0, phase);
                     sx = sy = 0.92 + 0.08 * e;
                     ty = (min_state ? 96.0 : 38.0) * (1.0 - e);
-                    a = smoothstep01(0.0, 0.45, t);
+                    a = smoothstep01(0.0, 0.45, phase);
                 } else {
-                    double e = ease_in_cubic(t);
+                    double e = ease_in_cubic(phase);
                     sx = sy = 1.0 - (min_state ? 0.16 : 0.05) * e;
                     ty = (min_state ? 120.0 : 24.0) * e;
                     a = 1.0 - e;
@@ -485,9 +533,9 @@ class PlumeStyleAnimation : public wf::animate::animation_base_t {
 
             case StyleKind::Nothing: {
                 /* Crisp mechanical quantized reveal (zero bounce, dot-matrix step feel). */
-                double q = std::floor(t * 6.0) / 6.0;
-                if (t >= 0.99) q = 1.0;
-                if (!hiding) {
+                double q = std::floor(phase * 6.0) / 6.0;
+                if (phase >= 0.99) q = 1.0;
+                if (!base_hide) {
                     sx = sy = 0.985 + 0.015 * q;
                     a = q;
                 } else {
@@ -498,14 +546,14 @@ class PlumeStyleAnimation : public wf::animate::animation_base_t {
             }
 
             case StyleKind::Fluent:
-                if (!hiding) {
+                if (!base_hide) {
                     /* Exact Microsoft Fluent 2 FastInvoke curve (0.1, 0.9, 0.2, 1.0). */
-                    double e = cubic_bezier_y(0.1, 0.9, 0.2, 1.0, t);
+                    double e = cubic_bezier_y(0.1, 0.9, 0.2, 1.0, phase);
                     sx = sy = 0.94 + 0.06 * e;
                     ty = (min_state ? 64.0 : 22.0) * (1.0 - e);
-                    a = smoothstep01(0.0, 0.50, t);
+                    a = smoothstep01(0.0, 0.50, phase);
                 } else {
-                    double e = ease_in_cubic(t);
+                    double e = ease_in_cubic(phase);
                     sx = sy = 1.0 - (min_state ? 0.14 : 0.04) * e;
                     ty = (min_state ? 80.0 : 10.0) * e;
                     a = 1.0 - e;

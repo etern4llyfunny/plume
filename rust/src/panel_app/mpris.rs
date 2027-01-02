@@ -255,26 +255,33 @@ impl MprisClient {
                             }
                         }
                     }
-                    let changed = {
+                    let (changed, paused_with_others) = {
                         let mut inner = client.inner.borrow_mut();
                         if !inner.players.contains(&st.bus_name) {
-                            false
+                            (false, false)
                         } else {
-                            let should_replace = match &inner.state {
-                                None => true,
-                                Some(cur) if cur.bus_name == st.bus_name => true,
-                                Some(cur) => st.playing && !cur.playing,
+                            let (should_replace, was_playing) = match &inner.state {
+                                None => (true, false),
+                                Some(cur) if cur.bus_name == st.bus_name => (true, cur.playing),
+                                Some(cur) => (st.playing && !cur.playing, false),
                             };
+                            let paused_others =
+                                was_playing && !st.playing && inner.players.len() > 1;
                             if should_replace && inner.state.as_ref() != Some(&st) {
                                 inner.state = Some(st);
-                                true
+                                (true, paused_others)
                             } else {
-                                false
+                                (false, false)
                             }
                         }
                     };
                     if changed {
                         client.notify();
+                    }
+                    if paused_with_others
+                        && let Some(conn_r) = client.inner.borrow().conn.clone()
+                    {
+                        client.refresh_all(&conn_r);
                     }
                 },
             );

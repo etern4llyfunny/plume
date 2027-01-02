@@ -154,7 +154,7 @@ pub const STYLES: &[StyleSpec] = &[
         panel_ws_active: "underline",
         panel_separator_style: "none",
         dock_enabled: true,
-        dock_position: "auto",
+        dock_position: "bottom",
         dock_opacity: 90,
         dock_icon_size: 32,
         popup_opacity: 100,
@@ -185,9 +185,9 @@ pub const STYLES: &[StyleSpec] = &[
         anim_minimize: "plume-liquid-glass",
         anim_duration: "340ms sigmoid",
         anim_zoom_duration: "340ms sigmoid",
-        anim_fade_duration: "210ms sigmoid",
-        anim_squeeze_duration: "380ms sigmoid",
-        anim_grid_duration: "280ms sigmoid",
+        anim_fade_duration: "190ms sigmoid",
+        anim_squeeze_duration: "360ms sigmoid",
+        anim_grid_duration: "330ms cubic-bezier 0.30 0.10 0.22 1.00",
         anim_scale_duration: "260ms sigmoid",
         anim_expo_duration: "280ms sigmoid",
         anim_vswitch_duration: "300ms sigmoid",
@@ -213,32 +213,31 @@ pub const STYLES: &[StyleSpec] = &[
         win_active_opacity: 100,
         win_inactive_opacity: 98,
         panel_position: "top",
-        panel_style: "capsule",
-        panel_radius: 20,
-        panel_module_radius: 16,
-        panel_margin_x: 16,
-        panel_margin_y: 6,
-        panel_spacing: 4,
-        panel_module_padding: 10,
-        panel_opacity: 58,
-        panel_border_width: 1,
-        panel_height_extra: -4,
+        panel_style: "flat",
+        panel_radius: 0,
+        panel_module_radius: 10,
+        panel_margin_x: 0,
+        panel_margin_y: 0,
+        panel_spacing: 2,
+        panel_module_padding: 8,
+        panel_opacity: 40,
+        panel_border_width: 0,
+        panel_height_extra: -12,
         panel_ws_style: "dots",
         panel_ws_active: "pill",
         panel_separator_style: "none",
         dock_enabled: true,
         dock_position: "bottom",
-        dock_opacity: 52,
-        dock_icon_size: 42,
-        popup_opacity: 72,
-        launcher_opacity: 74,
-        mako_radius: 20,
+        dock_opacity: 48,
+        dock_icon_size: 44,
+        popup_opacity: 68,
+        launcher_opacity: 72,
+        mako_radius: 22,
         mako_border_size: 1,
         mako_opacity: 72,
     },
     StyleSpec {
-        // Apple Classic (macOS Sequoia / Sonoma HIG):
-        // Frosted behind-window vibrancy, 10-12pt squircles, 28-32pt titlebar, traffic lights left.
+        // Apple Classic (macOS Sequoia HIG): matte behind-window vibrancy, 12pt squircles, slim menu bar & traffic lights left.
         id: "apple-classic",
         name: "Apple Classic",
         subtitle: "macOS Sequoia HIG",
@@ -258,9 +257,9 @@ pub const STYLES: &[StyleSpec] = &[
         anim_minimize: "plume-sequoia",
         anim_duration: "230ms sigmoid",
         anim_zoom_duration: "230ms sigmoid",
-        anim_fade_duration: "170ms sigmoid",
-        anim_squeeze_duration: "330ms sigmoid",
-        anim_grid_duration: "220ms sigmoid",
+        anim_fade_duration: "150ms sigmoid",
+        anim_squeeze_duration: "300ms sigmoid",
+        anim_grid_duration: "260ms cubic-bezier 0.25 0.10 0.25 1.00",
         anim_scale_duration: "210ms sigmoid",
         anim_expo_duration: "240ms sigmoid",
         anim_vswitch_duration: "260ms sigmoid",
@@ -288,26 +287,26 @@ pub const STYLES: &[StyleSpec] = &[
         panel_position: "top",
         panel_style: "flat",
         panel_radius: 0,
-        panel_module_radius: 6,
+        panel_module_radius: 5,
         panel_margin_x: 0,
         panel_margin_y: 0,
         panel_spacing: 2,
         panel_module_padding: 8,
         panel_opacity: 82,
         panel_border_width: 1,
-        panel_height_extra: -10,
+        panel_height_extra: -12,
         panel_ws_style: "numbers",
         panel_ws_active: "pill",
         panel_separator_style: "none",
         dock_enabled: true,
         dock_position: "bottom",
         dock_opacity: 76,
-        dock_icon_size: 40,
-        popup_opacity: 88,
+        dock_icon_size: 42,
+        popup_opacity: 86,
         launcher_opacity: 88,
-        mako_radius: 14,
+        mako_radius: 16,
         mako_border_size: 1,
-        mako_opacity: 88,
+        mako_opacity: 86,
     },
     StyleSpec {
         // Google Material 3 / Material You (M3 Expressive):
@@ -1007,11 +1006,134 @@ pub fn extended_css_defines(p: &HashMap<String, String>, style_id: &str) -> Stri
     } else {
         "rgba(0, 0, 0, 0.42)"
     };
-    let vibrancy_chrome = if is_light {
-        "rgba(246, 246, 248, 0.86)"
+    let glass_track = if is_light {
+        "rgba(29, 29, 31, 0.24)"
     } else {
-        "rgba(36, 36, 38, 0.86)"
+        "rgba(255, 255, 255, 0.13)"
     };
+    let glass_track_top = if is_light {
+        "rgba(0, 0, 0, 0.08)"
+    } else {
+        "rgba(0, 0, 0, 0.24)"
+    };
+    let glass_track_bot = if is_light {
+        "rgba(255, 255, 255, 0.08)"
+    } else {
+        "rgba(255, 255, 255, 0.03)"
+    };
+    let glass_track_edge = if is_light {
+        "rgba(0, 0, 0, 0.00)"
+    } else {
+        "rgba(255, 255, 255, 0.09)"
+    };
+    let glass_track_shadow = if is_light {
+        "rgba(0, 0, 0, 0.14)"
+    } else {
+        "rgba(0, 0, 0, 0.36)"
+    };
+    let glass_thumb = if is_light {
+        "rgba(255, 255, 255, 0.54)"
+    } else {
+        "rgba(232, 236, 244, 0.28)"
+    };
+    let glass_thumb_hover = if is_light {
+        "rgba(255, 255, 255, 0.62)"
+    } else {
+        "rgba(238, 242, 250, 0.38)"
+    };
+    let glass_thumb_active = if is_light {
+        "rgba(255, 255, 255, 0.26)"
+    } else {
+        "rgba(230, 236, 248, 0.16)"
+    };
+    let glass_thumb_spec = if is_light {
+        "#ffffff"
+    } else {
+        "rgba(255, 255, 255, 0.42)"
+    };
+    let glass_thumb_spec_soft = if is_light {
+        "rgba(255, 255, 255, 0.78)"
+    } else {
+        "rgba(255, 255, 255, 0.18)"
+    };
+    let glass_thumb_caustic = if is_light {
+        "#ffffff"
+    } else {
+        "rgba(255, 255, 255, 0.18)"
+    };
+    let glass_thumb_top = if is_light {
+        "rgba(255, 255, 255, 0.52)"
+    } else {
+        "rgba(255, 255, 255, 0.18)"
+    };
+    let glass_thumb_dark = if is_light {
+        "rgba(0, 0, 0, 0.13)"
+    } else {
+        "rgba(0, 0, 0, 0.22)"
+    };
+    let glass_thumb_mid = if is_light {
+        "rgba(255, 255, 255, 0.12)"
+    } else {
+        "rgba(255, 255, 255, 0.04)"
+    };
+    let glass_thumb_bot = if is_light {
+        "rgba(255, 255, 255, 0.46)"
+    } else {
+        "rgba(255, 255, 255, 0.14)"
+    };
+    let glass_thumb_rim = if is_light {
+        "rgba(255, 255, 255, 0.72)"
+    } else {
+        "rgba(255, 255, 255, 0.20)"
+    };
+    let glass_thumb_inner_bot = if is_light {
+        "rgba(255, 255, 255, 0.60)"
+    } else {
+        "rgba(255, 255, 255, 0.14)"
+    };
+    let glass_thumb_active_rim = if is_light {
+        "rgba(255, 255, 255, 0.85)"
+    } else {
+        "rgba(255, 255, 255, 0.40)"
+    };
+    let glass_thumb_active_bot = if is_light {
+        "rgba(255, 255, 255, 0.76)"
+    } else {
+        "rgba(255, 255, 255, 0.26)"
+    };
+    let glass_dock_bot = if is_light {
+        "rgba(255, 255, 255, 0.16)"
+    } else {
+        "rgba(255, 255, 255, 0.07)"
+    };
+    let glass_segment = if is_light {
+        "#ffffff"
+    } else {
+        "#3e3e43"
+    };
+    let glass_segment_rim = if is_light {
+        "rgba(255, 255, 255, 0.10)"
+    } else {
+        "rgba(255, 255, 255, 0.08)"
+    };
+    let vibrancy_chrome = if is_light {
+        "rgba(244, 244, 246, 0.86)"
+    } else {
+        "rgba(38, 38, 41, 0.86)"
+    };
+    let classic_btn = if is_light { "#ffffff" } else { "#3a3a3d" };
+    let classic_btn_hover = if is_light { "#f4f4f6" } else { "#46464a" };
+    let classic_btn_border = if is_light {
+        "rgba(0, 0, 0, 0.14)"
+    } else {
+        "rgba(255, 255, 255, 0.12)"
+    };
+    let classic_btn_top = if is_light {
+        "rgba(255, 255, 255, 0.90)"
+    } else {
+        "rgba(255, 255, 255, 0.09)"
+    };
+    let classic_segment = if is_light { "#ffffff" } else { "#56565a" };
     let mica_stroke = if is_light {
         "rgba(0, 0, 0, 0.08)"
     } else {
@@ -1058,6 +1180,33 @@ pub fn extended_css_defines(p: &HashMap<String, String>, style_id: &str) -> Stri
          @define-color plume_glass_rim {glass_rim};\n\
          @define-color plume_glass_edge {glass_edge};\n\
          @define-color plume_glass_shadow {glass_shadow};\n\
+         @define-color plume_glass_track {glass_track};\n\
+         @define-color plume_glass_track_top {glass_track_top};\n\
+         @define-color plume_glass_track_bot {glass_track_bot};\n\
+         @define-color plume_glass_track_edge {glass_track_edge};\n\
+         @define-color plume_glass_track_shadow {glass_track_shadow};\n\
+         @define-color plume_glass_thumb {glass_thumb};\n\
+         @define-color plume_glass_thumb_hover {glass_thumb_hover};\n\
+         @define-color plume_glass_thumb_active {glass_thumb_active};\n\
+         @define-color plume_glass_thumb_spec {glass_thumb_spec};\n\
+         @define-color plume_glass_thumb_spec_soft {glass_thumb_spec_soft};\n\
+         @define-color plume_glass_thumb_caustic {glass_thumb_caustic};\n\
+         @define-color plume_glass_thumb_top {glass_thumb_top};\n\
+         @define-color plume_glass_thumb_dark {glass_thumb_dark};\n\
+         @define-color plume_glass_thumb_mid {glass_thumb_mid};\n\
+         @define-color plume_glass_thumb_bot {glass_thumb_bot};\n\
+         @define-color plume_glass_thumb_rim {glass_thumb_rim};\n\
+         @define-color plume_glass_thumb_inner_bot {glass_thumb_inner_bot};\n\
+         @define-color plume_glass_thumb_active_rim {glass_thumb_active_rim};\n\
+         @define-color plume_glass_thumb_active_bot {glass_thumb_active_bot};\n\
+         @define-color plume_glass_dock_bot {glass_dock_bot};\n\
+         @define-color plume_glass_segment {glass_segment};\n\
+         @define-color plume_glass_segment_rim {glass_segment_rim};\n\
+         @define-color plume_classic_btn {classic_btn};\n\
+         @define-color plume_classic_btn_hover {classic_btn_hover};\n\
+         @define-color plume_classic_btn_border {classic_btn_border};\n\
+         @define-color plume_classic_btn_top {classic_btn_top};\n\
+         @define-color plume_classic_segment {classic_segment};\n\
          @define-color plume_mica_stroke {mica_stroke};\n\
          @define-color plume_mica_highlight {mica_highlight};\n\
          @define-color plume_inv_bg {inv_bg};\n\
@@ -1117,6 +1266,55 @@ mod tests {
         }
         assert_eq!(normalize_style(None), "plume");
         assert_eq!(normalize_style(Some("unknown")), "plume");
+    }
+
+    #[test]
+    fn apple_styles_match_sequoia_and_tahoe_profiles() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let classic = style_spec("apple-classic");
+        let tahoe = style_spec("liquid-glass");
+        assert!(classic.blur_enabled);
+        assert_eq!(classic.rim_style, "hairline");
+        assert_eq!(classic.panel_height_extra, -12);
+        assert!(classic.panel_opacity > tahoe.panel_opacity);
+        assert!(classic.dock_opacity > tahoe.dock_opacity);
+        assert!(tahoe.blur_enabled);
+        assert_eq!(tahoe.rim_style, "specular");
+        assert_eq!(tahoe.panel_style, "flat");
+        assert_eq!(tahoe.panel_margin_x, 0);
+        assert_eq!(tahoe.panel_margin_y, 0);
+        assert_eq!(tahoe.panel_height_extra, -12);
+
+        let dark_classic = build_style_palette(root, "apple-classic", "dark", "#0a84ff", "#6d28d9", None);
+        let dark_classic_css = extended_css_defines(&dark_classic, "apple-classic");
+        assert!(dark_classic_css.contains("@define-color plume_chrome_bg rgba(38, 38, 41, 0.86);"));
+        assert!(dark_classic_css.contains("@define-color plume_classic_btn #3a3a3d;"));
+        assert!(dark_classic_css.contains("@define-color plume_classic_segment #56565a;"));
+    }
+
+    #[test]
+    fn liquid_glass_uses_distinct_dark_and_light_control_tokens() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let light = build_style_palette(root, "liquid-glass", "light", "#007aff", "#6d28d9", None);
+        let dark = build_style_palette(root, "liquid-glass", "dark", "#0a84ff", "#6d28d9", None);
+        let light_css = extended_css_defines(&light, "liquid-glass");
+        let dark_css = extended_css_defines(&dark, "liquid-glass");
+        assert!(light_css.contains("@define-color plume_glass_thumb_spec #ffffff;"));
+        assert!(dark_css.contains("@define-color plume_glass_thumb_spec rgba(255, 255, 255, 0.42);"));
+        assert!(dark_css.contains("@define-color plume_glass_track rgba(255, 255, 255, 0.13);"));
+        assert!(dark_css.contains("@define-color plume_glass_thumb_rim rgba(255, 255, 255, 0.20);"));
+        assert!(dark_css.contains("@define-color plume_glass_segment #3e3e43;"));
+        assert!(light_css.contains("@define-color plume_glass_segment #ffffff;"));
+    }
+
+    #[test]
+    fn reduced_motion_disables_apple_window_transitions() {
+        for id in ["apple-classic", "liquid-glass"] {
+            let options = wayfire_animation_options(style_spec(id), true);
+            assert!(options.contains(&("grid", "duration", "0ms linear")));
+            assert!(options.contains(&("animate", "minimize_animation", "none")));
+            assert!(options.contains(&("animate", "close_animation", "none")));
+        }
     }
 
     #[test]

@@ -62,7 +62,14 @@ pub fn update_logo_preview(app: &SettingsApp) {
         return;
     }
     let mode = app.mode.borrow().clone();
-    if let Some(svg) = render_logo_svg(style, &mode)
+    let logo_mode = if mode == "light"
+        || (mode == "custom" && plume::palette::is_light_tint(&app.tint.borrow()))
+    {
+        "light"
+    } else {
+        mode.as_str()
+    };
+    if let Some(svg) = render_logo_svg(style, logo_mode)
         && let Some(tex) = plume::svg_texture(&svg, 48)
     {
         preview.set_paintable(Some(&tex));
@@ -455,16 +462,19 @@ fn draw_style_preview(cr: &gtk::cairo::Context, w: i32, h: i32, spec: &plume::st
     // Mini panel strip
     match spec.id {
         "liquid-glass" => {
-            draw_rounded_box(cr, 10.0, 5.0, wf - 20.0, 7.0, 3.5);
-            set_hex_color(cr, if light { "#ffffff" } else { "#202226" }, if light { 0.68 } else { 0.56 });
-            let _ = cr.fill_preserve();
-            cr.set_line_width(0.8);
-            set_hex_color(cr, "#ffffff", if light { 0.85 } else { 0.32 });
-            let _ = cr.stroke();
+            cr.rectangle(0.0, 0.0, wf, 6.0);
+            set_hex_color(cr, if light { "#ffffff" } else { "#202226" }, if light { 0.42 } else { 0.36 });
+            let _ = cr.fill();
+            cr.rectangle(0.0, 5.5, wf, 0.5);
+            set_hex_color(cr, "#ffffff", if light { 0.55 } else { 0.16 });
+            let _ = cr.fill();
         }
         "apple-classic" => {
             cr.rectangle(0.0, 0.0, wf, 7.0);
-            set_hex_color(cr, &get("card", "#f6f6f6"), 0.86);
+            set_hex_color(cr, &get("base", "#ebebee"), 0.84);
+            let _ = cr.fill();
+            cr.rectangle(0.0, 6.5, wf, 0.5);
+            set_hex_color(cr, if light { "#000000" } else { "#ffffff" }, 0.10);
             let _ = cr.fill();
         }
         "fluent" => {
@@ -496,7 +506,7 @@ fn draw_style_preview(cr: &gtk::cairo::Context, w: i32, h: i32, spec: &plume::st
 
     // Mini window frame
     let (wx, wy, ww, wh, wr) = match spec.id {
-        "liquid-glass" => (14.0, 17.0, wf - 28.0, hf - 29.0, 10.0),
+        "liquid-glass" => (14.0, 12.0, wf - 28.0, hf - 24.0, 10.0),
         "apple-classic" => (14.0, 12.0, wf - 28.0, hf - 24.0, 6.0),
         "one-ui" => (12.0, 11.0, wf - 24.0, hf - 22.0, 11.0),
         "material-you" => (12.0, 11.0, wf - 24.0, hf - 22.0, 10.0),
@@ -612,8 +622,16 @@ fn draw_style_preview(cr: &gtk::cairo::Context, w: i32, h: i32, spec: &plume::st
     // Mini dock for Apple styles
     if matches!(spec.id, "liquid-glass" | "apple-classic") {
         draw_rounded_box(cr, wf * 0.5 - 22.0, hf - 9.0, 44.0, 6.0, 3.0);
-        set_hex_color(cr, if light { "#ffffff" } else { "#28282c" }, if spec.id == "liquid-glass" { 0.65 } else { 0.85 });
-        let _ = cr.fill();
+        if spec.id == "apple-classic" {
+            set_hex_color(cr, &get("card", "#ffffff"), 0.78);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(0.6);
+            set_hex_color(cr, if light { "#000000" } else { "#ffffff" }, 0.14);
+            let _ = cr.stroke();
+        } else {
+            set_hex_color(cr, if light { "#ffffff" } else { "#28282c" }, 0.65);
+            let _ = cr.fill();
+        }
     }
 }
 
@@ -727,11 +745,11 @@ pub fn update_wall_preview(app: &SettingsApp) {
         }
     }
     let needs_bg_probe = custom.is_some()
-        && matches!(
+        && (matches!(
             kind_fast,
             None | Some(plume::wallpaper::WallpaperKind::Video)
                 | Some(plume::wallpaper::WallpaperKind::AnimatedImage)
-        );
+        ) || plume::wallpaper::extension_lower(Path::new(&path)).as_deref() == Some("webp"));
     if !needs_bg_probe {
         if app.cur_wall.borrow().as_deref() != Some(path.as_str()) {
             app.cur_wall.replace(Some(path.clone()));
@@ -1207,6 +1225,8 @@ fn refresh_profiles_ui(app: &Rc<SettingsApp>) {
             app,
             move |_| {
                 let profile = &BUILTIN_PROFILES[idx];
+                app.style.replace("plume".to_owned());
+                app.dynamic_wallpaper.set(false);
                 app.mode.replace(profile.mode.to_owned());
                 app.accent.replace(profile.accent.to_owned());
                 if let Some(logo) = profile.logo {
@@ -1601,6 +1621,12 @@ pub fn build_appearance_page(app: &Rc<SettingsApp>) -> gtk::ScrolledWindow {
         plume::watch(win, "wallpaper", move || {
             if let Some(app) = app_weak.upgrade() {
                 update_wall_preview(&app);
+            }
+        });
+        let pause_weak = pause_wall.downgrade();
+        plume::watch(win, "wallpaper.ini", move || {
+            if let Some(btn) = pause_weak.upgrade() {
+                sync_pause_btn(&btn);
             }
         });
     }

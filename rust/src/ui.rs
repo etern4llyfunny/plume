@@ -180,18 +180,28 @@ pub fn wallpaper_seed_for(t: &Theme) -> Option<String> {
         return None;
     }
     let pref = glib::user_config_dir().join("plume/wallpaper");
-    let chosen = fs::read_to_string(&pref)
+    let mut chosen = fs::read_to_string(&pref)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && Path::new(s).is_file())
         .map(PathBuf::from)
         .unwrap_or_else(|| default_wallpaper_for_mode(&t.mode, &t.accent));
+    let is_anim = crate::wallpaper::classify_by_extension(&chosen)
+        .is_some_and(crate::wallpaper::WallpaperKind::is_animated);
+    let is_webp = crate::wallpaper::extension_lower(&chosen).as_deref() == Some("webp");
+    if is_anim || is_webp {
+        let wcfg = crate::wallpaper::WallpaperConfig::load();
+        if let Some(poster) = crate::wallpaper::cached_poster_for_source(&chosen, &wcfg) {
+            chosen = poster;
+        }
+    }
     let mtime = fs::metadata(&chosen)
         .ok()
         .and_then(|m| m.modified().ok());
     use std::cell::RefCell;
+    type SeedCacheEntry = (PathBuf, Option<std::time::SystemTime>, Option<String>);
     thread_local! {
-        static SEED_CACHE: RefCell<Option<(PathBuf, Option<std::time::SystemTime>, Option<String>)>> = const { RefCell::new(None) };
+        static SEED_CACHE: RefCell<Option<SeedCacheEntry>> = const { RefCell::new(None) };
     }
     SEED_CACHE.with(|cell| {
         if let Some((ref path, cached_mtime, ref seed)) = *cell.borrow()
@@ -278,15 +288,16 @@ pub fn default_wallpaper_for_mode(mode: &str, accent: &str) -> PathBuf {
     let style_id = crate::style::normalize_style(Some(pref_str("theme.ini", "style", "plume").as_str()));
     let spec = crate::style::style_spec(style_id);
     let assets = root_dir().join("assets");
+    let is_light = mode == "light"
+        || (mode == "custom"
+            && crate::palette::is_light_tint(&pref_str("theme.ini", "tint", "#6d28d9")));
     if style_id != "plume" {
-        let is_light = mode == "light"
-            || (mode == "custom" && crate::palette::is_light_tint(&pref_str("theme.ini", "tint", "#6d28d9")));
         let cand = assets.join(if is_light { spec.wallpaper_light } else { spec.wallpaper_dark });
         if cand.is_file() {
             return cand;
         }
     }
-    if mode == "light" {
+    if is_light {
         return assets.join("flight-light.png");
     }
     if mode == "purple" {
@@ -415,7 +426,13 @@ pub fn set_wallpaper(path: &str) -> Result<(), glib::Error> {
     }
     let dir = glib::user_config_dir().join("plume");
     ensure_dir_0700(&dir)?;
-    atomic_write_0600(&dir.join("wallpaper"), path.as_bytes())
+    atomic_write_0600(&dir.join("wallpaper"), path.as_bytes())?;
+    let mut wall_cfg = crate::wallpaper::WallpaperConfig::load();
+    if wall_cfg.playlist_enabled && (path.is_empty() || !wall_cfg.playlist.iter().any(|p| p == path)) {
+        wall_cfg.playlist_enabled = false;
+        let _ = wall_cfg.save();
+    }
+    Ok(())
 }
 
 pub fn load_image(path: &str) -> Result<gdk_pixbuf::Pixbuf, glib::Error> {

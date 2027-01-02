@@ -75,16 +75,28 @@ pub struct TrayHost {
     inner: RefCell<Inner>,
 }
 
+thread_local! {
+    static OPEN_POPOVER: RefCell<Option<glib::WeakRef<gtk::Popover>>> =
+        const { RefCell::new(None) };
+}
+
 fn self_inner_pop_replace(pop: &gtk::Popover) -> Option<gtk::Popover> {
-    thread_local! {
-        static OPEN_POPOVER: RefCell<Option<glib::WeakRef<gtk::Popover>>> =
-            const { RefCell::new(None) };
-    }
     OPEN_POPOVER.with(|slot| {
         let prev = slot.borrow_mut().take().and_then(|w| w.upgrade());
         *slot.borrow_mut() = Some(pop.downgrade());
         prev
     })
+}
+
+impl TrayHost {
+    pub fn is_menu_open(&self) -> bool {
+        OPEN_POPOVER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .is_some_and(|p| p.is_visible())
+        })
+    }
 }
 
 fn valid_bus_name(bus: &str) -> bool {
@@ -716,20 +728,19 @@ impl TrayHost {
         self.notify_rc();
     }
 
-    pub fn activate(&self, item: &TrayItem, x: i32, y: i32) {
-        let method = if item.item_is_menu {
-            "ContextMenu"
+    pub fn activate(self: &Rc<Self>, item: &TrayItem, anchor: &gtk::Widget, x: i32, y: i32) {
+        if item.item_is_menu {
+            self.context_menu(item, anchor, x, y);
         } else {
-            "Activate"
-        };
-        self.call_item(item, method, Some(&(x, y).to_variant()));
+            self.call_item(item, "Activate", Some(&(x, y).to_variant()));
+        }
     }
 
     pub fn secondary_activate(&self, item: &TrayItem, x: i32, y: i32) {
         self.call_item(item, "SecondaryActivate", Some(&(x, y).to_variant()));
     }
 
-    pub fn context_menu(&self, item: &TrayItem, anchor: &gtk::Widget, x: i32, y: i32) {
+    pub fn context_menu(self: &Rc<Self>, item: &TrayItem, anchor: &gtk::Widget, x: i32, y: i32) {
         if let Some(ref menu_path) = item.menu_path {
             self.open_dbus_menu(item, menu_path, anchor, x, y);
         } else {
@@ -756,7 +767,7 @@ impl TrayHost {
     }
 
     fn open_dbus_menu(
-        &self,
+        self: &Rc<Self>,
         item: &TrayItem,
         menu_path: &str,
         anchor: &gtk::Widget,
@@ -766,6 +777,7 @@ impl TrayHost {
         let Some(conn) = self.inner.borrow().conn.clone() else {
             return;
         };
+        let host_c = Rc::downgrade(self);
         let bus = item.bus_name.clone();
         let path = menu_path.to_owned();
         let bus_pre = bus.clone();
@@ -958,7 +970,9 @@ impl TrayHost {
                         pop.set_child(Some(&list));
                         pop.set_parent(&anchor);
                         let pop_destroy = pop.downgrade();
-                        anchor.connect_destroy(move |_| {
+                        let destroy_id: Rc<RefCell<Option<glib::SignalHandlerId>>> =
+                            Rc::new(RefCell::new(None));
+                        let id = anchor.connect_destroy(move |_| {
                             if let Some(p) = pop_destroy.upgrade() {
                                 p.popdown();
                                 if p.parent().is_some() {
@@ -966,9 +980,20 @@ impl TrayHost {
                                 }
                             }
                         });
-                        pop.connect_closed(|p| {
+                        *destroy_id.borrow_mut() = Some(id);
+                        let anchor_closed = anchor.downgrade();
+                        let host_closed = host_c.clone();
+                        pop.connect_closed(move |p| {
+                            if let (Some(a), Some(id)) =
+                                (anchor_closed.upgrade(), destroy_id.borrow_mut().take())
+                            {
+                                a.disconnect(id);
+                            }
                             if p.parent().is_some() {
                                 p.unparent();
+                            }
+                            if let Some(h) = host_closed.upgrade() {
+                                h.notify_rc();
                             }
                         });
                         pop.popup();

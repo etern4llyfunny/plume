@@ -141,6 +141,27 @@ fn copy_file<F: FnMut(i64, i64)>(
     Ok(())
 }
 
+fn remove_dir_force(path: &Path) {
+    if fs::remove_dir_all(path).is_ok() {
+        return;
+    }
+    fn chmod_dirs(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.is_dir()
+        {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    chmod_dirs(&entry.path());
+                }
+            }
+        }
+    }
+    chmod_dirs(path);
+    let _ = fs::remove_dir_all(path);
+}
+
 fn copy_tree<F: FnMut(i64, i64)>(
     copied: &mut Option<Vec<Copied>>,
     source: &gio::File,
@@ -182,26 +203,26 @@ fn copy_tree<F: FnMut(i64, i64)>(
             if let (false, Some(err)) = files.close(Some(cancel)) {
                 return Err(err);
             }
+            if let Err(err) = source.copy_attributes(
+                target,
+                gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+                Some(cancel),
+            ) && !err.matches(gio::IOErrorEnum::NotSupported)
+            {
+                return Err(err);
+            }
+            if let Some(ref path) = native_path {
+                sync_dir(path)?;
+            }
             Ok(())
         })();
         if let Err(err) = copy_children {
             if let Some(ref path) = native_path {
-                let _ = fs::remove_dir_all(path);
+                remove_dir_force(path);
             } else {
                 let _ = target.delete(gio::Cancellable::NONE);
             }
             return Err(err);
-        }
-        if let Err(err) = source.copy_attributes(
-            target,
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-            Some(cancel),
-        ) && !err.matches(gio::IOErrorEnum::NotSupported)
-        {
-            return Err(err);
-        }
-        if let Some(path) = native_path {
-            sync_dir(&path)?;
         }
     } else if ftype == gio::FileType::Regular || ftype == gio::FileType::SymbolicLink {
         copy_file(source, target, cancel, progress)?;

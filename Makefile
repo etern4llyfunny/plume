@@ -92,7 +92,7 @@ plume-dock: plume-dock.c wlr-foreign-toplevel-unstable-v1-protocol.c plume-ui.o 
 plume-desktop plume-osd: %: %.c plume-ui.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LIBS) $(LDLIBS) -lm
 
-libplumedecor.so: plume-decor.cpp
+libplumedecor.so: plume-decor.cpp plume-anim.hpp
 	g++ $(CXXFLAGS) -shared $< -o $@ $(WF_DECOR)
 
 install: all

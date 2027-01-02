@@ -7,17 +7,20 @@ mod tile;
 #[allow(unsafe_code)]
 mod toplevel;
 
-use gtk::{Orientation, gio, glib, prelude::*};
+use gtk::{Orientation, gdk, gio, glib, prelude::*};
 use layer::{DockShape, Edge};
 use model::{Item, Pin};
 use plume::panel::write_dock_state;
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
 };
 use tile::{Tile, desktop_entry};
 use toplevel::Tracker;
+
+type HintKey = (u64, i32, i32, i32, i32, i32, i32);
 
 struct Dock {
     window: gtk::ApplicationWindow,
@@ -34,7 +37,8 @@ struct Dock {
     enabled: Cell<bool>,
     autohide: Cell<bool>,
     revealed: Cell<bool>,
-    hovered: Cell<bool>,
+    trig_hovered: Cell<bool>,
+    dock_hovered: Cell<bool>,
     has_items: Cell<bool>,
     icon_size: Cell<i32>,
     hide_timer: RefCell<Option<glib::SourceId>>,
@@ -43,6 +47,10 @@ struct Dock {
     _app_monitor: gio::AppInfoMonitor,
     pins: RefCell<Vec<Pin>>,
     tiles: RefCell<Vec<Tile>>,
+    hints: RefCell<HashMap<toplevel::Id, HintKey>>,
+    surface_gen: Cell<u64>,
+    hints_dirty: Cell<bool>,
+    hints_clock: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
     popover: glib::WeakRef<gtk::Popover>,
 }
 
@@ -107,12 +115,17 @@ impl Dock {
                 enabled: Cell::new(true),
                 autohide: Cell::new(false),
                 revealed: Cell::new(false),
-                hovered: Cell::new(false),
+                trig_hovered: Cell::new(false),
+                dock_hovered: Cell::new(false),
                 has_items: Cell::new(false),
                 icon_size: Cell::new(32),
                 hide_timer: RefCell::new(None),
                 pins: RefCell::default(),
                 tiles: RefCell::default(),
+                hints: RefCell::default(),
+                surface_gen: Cell::new(0),
+                hints_dirty: Cell::new(true),
+                hints_clock: RefCell::new(None),
                 popover: glib::WeakRef::new(),
             }
         });
@@ -123,14 +136,14 @@ impl Dock {
             #[weak]
             dock,
             move |_, _, _| {
-                dock.on_pointer_enter();
+                dock.on_pointer_enter(true);
             }
         ));
         trig_motion.connect_leave(glib::clone!(
             #[weak]
             dock,
             move |_| {
-                dock.on_pointer_leave();
+                dock.on_pointer_leave(true);
             }
         ));
         dock.trigger.add_controller(trig_motion);
@@ -140,14 +153,14 @@ impl Dock {
             #[weak]
             dock,
             move |_, _, _| {
-                dock.on_pointer_enter();
+                dock.on_pointer_enter(false);
             }
         ));
         dock_motion.connect_leave(glib::clone!(
             #[weak]
             dock,
             move |_| {
-                dock.on_pointer_leave();
+                dock.on_pointer_leave(false);
             }
         ));
         dock.window.add_controller(dock_motion);
@@ -190,10 +203,39 @@ impl Dock {
             dock,
             move |_, _, _, _| dock.configure()
         ));
+        dock.scroll.hadjustment().connect_value_changed(glib::clone!(
+            #[weak]
+            dock,
+            move |_| {
+                dock.hints_dirty.set(true);
+            }
+        ));
+        dock.scroll.vadjustment().connect_value_changed(glib::clone!(
+            #[weak]
+            dock,
+            move |_| {
+                dock.hints_dirty.set(true);
+            }
+        ));
         dock.window.connect_realize(glib::clone!(
             #[weak]
             dock,
             move |win| {
+                dock.surface_gen.set(dock.surface_gen.get().wrapping_add(1));
+                dock.hints.borrow_mut().clear();
+                dock.hints_dirty.set(true);
+                dock.detach_hints_clock();
+                if let Some(clock) = win.frame_clock() {
+                    let weak = Rc::downgrade(&dock);
+                    let handler = clock.connect_after_paint(move |_| {
+                        if let Some(d) = weak.upgrade()
+                            && d.hints_dirty.replace(false)
+                        {
+                            d.sync_minimize_hints();
+                        }
+                    });
+                    dock.hints_clock.replace(Some((clock, handler)));
+                }
                 if let Some(surface) = win.surface() {
                     let dock_enter = Rc::downgrade(&dock);
                     surface.connect_enter_monitor(move |_, _| {
@@ -210,9 +252,20 @@ impl Dock {
                             if let Some(strip) = d.trigger.child().and_downcast::<gtk::Box>() {
                                 edge.apply_trigger(&d.trigger, &strip);
                             }
+                            d.mark_hints_dirty();
                         }
                     });
                 }
+            }
+        ));
+        dock.window.connect_unrealize(glib::clone!(
+            #[weak]
+            dock,
+            move |_| {
+                dock.detach_hints_clock();
+                dock.surface_gen.set(dock.surface_gen.get().wrapping_add(1));
+                dock.hints.borrow_mut().clear();
+                dock.hints_dirty.set(true);
             }
         ));
         dock.reload_pins();
@@ -226,8 +279,16 @@ impl Dock {
         }
     }
 
-    fn on_pointer_enter(self: &Rc<Self>) {
-        self.hovered.set(true);
+    fn is_hovered(&self) -> bool {
+        self.trig_hovered.get() || self.dock_hovered.get()
+    }
+
+    fn on_pointer_enter(self: &Rc<Self>, is_trigger: bool) {
+        if is_trigger {
+            self.trig_hovered.set(true);
+        } else {
+            self.dock_hovered.set(true);
+        }
         self.cancel_hide();
         if self.autohide.get() && self.enabled.get() && self.has_items.get() {
             self.revealed.set(true);
@@ -235,9 +296,20 @@ impl Dock {
         }
     }
 
-    fn on_pointer_leave(self: &Rc<Self>) {
-        self.hovered.set(false);
-        if !self.autohide.get() || self.popover.upgrade().is_some() {
+    fn on_pointer_leave(self: &Rc<Self>, is_trigger: bool) {
+        if is_trigger {
+            self.trig_hovered.set(false);
+        } else {
+            self.dock_hovered.set(false);
+        }
+        if self.is_hovered() || !self.autohide.get() || self.popover.upgrade().is_some() {
+            return;
+        }
+        self.schedule_hide();
+    }
+
+    fn schedule_hide(self: &Rc<Self>) {
+        if !self.autohide.get() || self.is_hovered() || self.popover.upgrade().is_some() {
             return;
         }
         self.cancel_hide();
@@ -245,7 +317,7 @@ impl Dock {
         let id = glib::timeout_add_local_once(Duration::from_millis(380), move || {
             if let Some(dock) = weak.upgrade() {
                 dock.hide_timer.replace(None);
-                if dock.autohide.get() && !dock.hovered.get() && dock.popover.upgrade().is_none() {
+                if dock.autohide.get() && !dock.is_hovered() && dock.popover.upgrade().is_none() {
                     dock.revealed.set(false);
                     dock.update_visibility();
                 }
@@ -254,11 +326,104 @@ impl Dock {
         self.hide_timer.replace(Some(id));
     }
 
+    fn detach_hints_clock(&self) {
+        if let Some((clock, handler)) = self.hints_clock.take() {
+            clock.disconnect(handler);
+        }
+    }
+
+    fn mark_hints_dirty(&self) {
+        self.hints_dirty.set(true);
+        if self.window.is_visible() {
+            self.bar.queue_draw();
+        }
+    }
+
+    fn clear_minimize_hints(&self) {
+        let ids: Vec<_> = self.hints.borrow().keys().copied().collect();
+        self.hints.borrow_mut().clear();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(surface) = self.window.surface() else {
+            return;
+        };
+        let mut sent = false;
+        for id in ids {
+            sent |= self.tracker.set_rectangle(id, &surface, 0, 0, 0, 0);
+        }
+        if sent {
+            self.tracker.flush();
+        }
+    }
+
+    fn sync_minimize_hints(&self) {
+        let active_ids: HashSet<_> = self
+            .tiles
+            .borrow()
+            .iter()
+            .filter_map(|tile| tile.item.window)
+            .collect();
+        self.hints
+            .borrow_mut()
+            .retain(|id, _| active_ids.contains(id));
+        if !self.window.is_visible() {
+            return;
+        }
+        let Some(surface) = self.window.surface() else {
+            return;
+        };
+        let surf_w = surface.width();
+        let surf_h = surface.height();
+        if surf_w <= 0 || surf_h <= 0 {
+            self.hints_dirty.set(true);
+            return;
+        }
+        let offset = self.window.surface_transform();
+        let clip = self
+            .scroll
+            .compute_bounds(&self.window)
+            .map(|b| (b.x(), b.y(), b.width(), b.height()));
+        let surf_gen = self.surface_gen.get();
+        let mut sent = false;
+        let mut hints = self.hints.borrow_mut();
+        for tile in self.tiles.borrow().iter() {
+            let Some(id) = tile.item.window else {
+                continue;
+            };
+            let Some(bounds) = tile.icon_widget().compute_bounds(&self.window) else {
+                self.hints_dirty.set(true);
+                continue;
+            };
+            let Some((x, y, w, h)) = hint_rect(
+                (bounds.x(), bounds.y(), bounds.width(), bounds.height()),
+                clip,
+                offset,
+                (surf_w, surf_h),
+            ) else {
+                self.hints_dirty.set(true);
+                continue;
+            };
+            let entry = (surf_gen, surf_w, surf_h, x, y, w, h);
+            if hints.get(&id) != Some(&entry)
+                && self.tracker.set_rectangle(id, &surface, x, y, w, h)
+            {
+                hints.insert(id, entry);
+                sent = true;
+            }
+        }
+        drop(hints);
+        if sent {
+            self.tracker.flush();
+        }
+    }
+
     fn update_visibility(&self) {
         let active = self.enabled.get() && self.has_items.get();
         if !active {
             self.cancel_hide();
-            self.hovered.set(false);
+            self.trig_hovered.set(false);
+            self.dock_hovered.set(false);
             self.revealed.set(false);
         }
         let show_dock = active && (!self.autohide.get() || self.revealed.get());
@@ -266,6 +431,9 @@ impl Dock {
         if show_dock {
             self.window.present();
         } else {
+            if !self.enabled.get() {
+                self.clear_minimize_hints();
+            }
             self.window.set_visible(false);
         }
         if show_trigger {
@@ -281,7 +449,7 @@ impl Dock {
         let cfg = layer::settings(&std::fs::read_to_string(path).unwrap_or_default());
         let btn_size = (cfg.icon_size + 16).max(36);
         let dock_bg_token = match plume::theme_style().as_str() {
-            "liquid-glass" | "one-ui" | "material-you" => "@plume_card",
+            "liquid-glass" | "apple-classic" | "one-ui" | "material-you" => "@plume_card",
             _ => "@plume_base",
         };
         let shape_css = match cfg.shape {
@@ -340,14 +508,18 @@ impl Dock {
             self.cancel_hide();
             self.revealed.set(false);
         }
+        let edge_changed = self.edge.get() != cfg.edge;
         let remap = self.window.is_visible()
             && (self.shape.get().is_flat() != cfg.shape.is_flat()
-                || (cfg.shape.is_flat() && self.edge.get() != cfg.edge));
+                || (cfg.shape.is_flat() && edge_changed));
         self.edge.set(cfg.edge);
         self.shape.set(cfg.shape);
         self.margin.set(cfg.margin);
         if remap {
             self.window.set_visible(false);
+        }
+        if edge_changed && self.trigger.is_visible() {
+            self.trigger.set_visible(false);
         }
         layer::set_exclusive_auto(&self.window, !cfg.autohide);
         cfg.edge.apply(
@@ -443,6 +615,8 @@ impl Dock {
         self.has_items.set(previous.is_some());
         self.tiles.replace(tiles);
         self.update_visibility();
+        self.sync_minimize_hints();
+        self.mark_hints_dirty();
     }
 
     fn lookup(&self, button: &gtk::Button) -> Option<Item> {
@@ -569,8 +743,8 @@ impl Dock {
             }
             if let Some(dock) = dock_closed.upgrade() {
                 dock.popover.set(None);
-                if dock.autohide.get() && !dock.hovered.get() {
-                    dock.on_pointer_leave();
+                if dock.autohide.get() && !dock.is_hovered() {
+                    dock.schedule_hide();
                 }
             }
         });
@@ -581,10 +755,61 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
+        self.detach_hints_clock();
         self.cancel_hide();
         self.close_menu();
         write_dock_state(false);
     }
+}
+
+fn hint_rect(
+    item: (f32, f32, f32, f32),
+    clip: Option<(f32, f32, f32, f32)>,
+    offset: (f64, f64),
+    surf: (i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (surf_w, surf_h) = surf;
+    if surf_w <= 0 || surf_h <= 0 || item.2 <= 0.0 || item.3 <= 0.0 {
+        return None;
+    }
+    let mut x0 = item.0 as f64;
+    let mut y0 = item.1 as f64;
+    let mut x1 = x0 + item.2 as f64;
+    let mut y1 = y0 + item.3 as f64;
+    if let Some((cx, cy, cw, ch)) = clip
+        && cw > 0.0
+        && ch > 0.0
+    {
+        let c0x = cx as f64;
+        let c0y = cy as f64;
+        let c1x = c0x + cw as f64;
+        let c1y = c0y + ch as f64;
+        let ix0 = x0.max(c0x);
+        let iy0 = y0.max(c0y);
+        let ix1 = x1.min(c1x);
+        let iy1 = y1.min(c1y);
+        if ix1 > ix0 && iy1 > iy0 {
+            x0 = ix0;
+            y0 = iy0;
+            x1 = ix1;
+            y1 = iy1;
+        } else {
+            // Scrolled off-screen: aim at the closest point inside the visible dock viewport.
+            let half_w = (16.0_f64.min(cw as f64)) * 0.5;
+            let half_h = (16.0_f64.min(ch as f64)) * 0.5;
+            let cx_pt = ((x0 + x1) * 0.5).clamp(c0x + half_w, c1x - half_w);
+            let cy_pt = ((y0 + y1) * 0.5).clamp(c0y + half_h, c1y - half_h);
+            x0 = cx_pt - half_w;
+            y0 = cy_pt - half_h;
+            x1 = cx_pt + half_w;
+            y1 = cy_pt + half_h;
+        }
+    }
+    let x = (x0 + offset.0).round().clamp(0.0, (surf_w - 1) as f64) as i32;
+    let y = (y0 + offset.1).round().clamp(0.0, (surf_h - 1) as f64) as i32;
+    let x_end = (x1 + offset.0).round().clamp((x + 1) as f64, surf_w as f64) as i32;
+    let y_end = (y1 + offset.1).round().clamp((y + 1) as f64, surf_h as f64) as i32;
+    Some((x, y, x_end - x, y_end - y))
 }
 
 fn main() -> glib::ExitCode {
@@ -603,4 +828,29 @@ fn main() -> glib::ExitCode {
         }
     ));
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hint_rect;
+
+    #[test]
+    fn hint_rect_tracks_icon_and_clamps_to_scroll_viewport() {
+        assert_eq!(
+            hint_rect((100.0, 12.0, 40.0, 40.0), Some((10.0, 0.0, 300.0, 64.0)), (2.0, 3.0), (320, 70)),
+            Some((102, 15, 40, 40))
+        );
+        // Partially scrolled past the left edge.
+        assert_eq!(
+            hint_rect((0.0, 12.0, 40.0, 40.0), Some((20.0, 0.0, 200.0, 64.0)), (0.0, 0.0), (240, 64)),
+            Some((20, 12, 20, 40))
+        );
+        // Completely scrolled past the right edge.
+        assert_eq!(
+            hint_rect((280.0, 12.0, 40.0, 40.0), Some((20.0, 0.0, 200.0, 64.0)), (0.0, 0.0), (240, 64)),
+            Some((204, 24, 16, 16))
+        );
+        assert_eq!(hint_rect((10.0, 10.0, 0.0, 40.0), None, (0.0, 0.0), (240, 64)), None);
+        assert_eq!(hint_rect((10.0, 10.0, 40.0, 40.0), None, (0.0, 0.0), (0, 64)), None);
+    }
 }

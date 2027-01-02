@@ -155,6 +155,11 @@ fn main() -> ExitCode {
             .parent()
             .unwrap_or_else(|| Path::new("/usr"))
             .join("lib/wayfire");
+    } else if !plugin_dir.join("libplumedecor.so").is_file()
+        && let Some(parent) = self_dir.parent()
+        && parent.join("libplumedecor.so").is_file()
+    {
+        plugin_dir = parent.to_path_buf();
     }
 
     for app in [

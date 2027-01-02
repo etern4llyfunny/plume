@@ -159,7 +159,7 @@ fn copy_shortcut_to_desktop(info: &gio::AppInfo) -> Result<PathBuf, String> {
     copy_shortcut_file_to_desktop(&src)
 }
 
-fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
+fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64, connector: Option<&str>) {
     let dir = glib::user_config_dir().join("plume");
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -171,7 +171,11 @@ fn write_desktop_drop_hint(dest: &Path, x: f64, y: f64) {
     let path = dir.join("desktop-drop.ini");
     let mut content = fs::read_to_string(&path).unwrap_or_default();
     let uri = gio::File::for_path(dest).uri();
-    content.push_str(&format!("{uri}={x:.0},{y:.0}\n"));
+    if let Some(conn) = connector.filter(|s| !s.is_empty()) {
+        content.push_str(&format!("{uri}={x:.0},{y:.0},{conn}\n"));
+    } else {
+        content.push_str(&format!("{uri}={x:.0},{y:.0}\n"));
+    }
     if let Err(err) = plume::runtime::write_changed(&path, &content) {
         eprintln!("plume-launcher: desktop-drop.ini: {err}");
     }
@@ -266,7 +270,9 @@ fn attach_shortcut_controllers(
         ));
         pop.set_child(Some(&add_btn));
         let pop_destroy = pop.downgrade();
-        anchor.connect_destroy(move |_| {
+        let destroy_id: Rc<RefCell<Option<glib::SignalHandlerId>>> =
+            Rc::new(RefCell::new(None));
+        let id = anchor.connect_destroy(move |_| {
             if let Some(p) = pop_destroy.upgrade() {
                 p.popdown();
                 if p.parent().is_some() {
@@ -274,7 +280,14 @@ fn attach_shortcut_controllers(
                 }
             }
         });
-        pop.connect_closed(|popover| {
+        *destroy_id.borrow_mut() = Some(id);
+        let anchor_closed = anchor.downgrade();
+        pop.connect_closed(move |popover| {
+            if let (Some(a), Some(id)) =
+                (anchor_closed.upgrade(), destroy_id.borrow_mut().take())
+            {
+                a.disconnect(id);
+            }
             if popover.parent().is_some() {
                 popover.unparent();
             }
@@ -683,7 +696,12 @@ fn activate(app: &gtk::Application, daemon: bool) {
             };
             match copy_shortcut_file_to_desktop(&src) {
                 Ok(dest) => {
-                    write_desktop_drop_hint(&dest, x, y);
+                    let connector = launcher.window.upgrade().and_then(|win| {
+                        let surf = win.surface()?;
+                        let mon = gtk::prelude::WidgetExt::display(&win).monitor_at_surface(&surf)?;
+                        mon.connector().map(|s| s.to_string())
+                    });
+                    write_desktop_drop_hint(&dest, x, y, connector.as_deref());
                     let win_weak = launcher.window.clone();
                     glib::idle_add_local_once(move || {
                         if let Some(win) = win_weak.upgrade() {

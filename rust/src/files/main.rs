@@ -84,18 +84,21 @@ impl FileTab {
             let weak = Rc::downgrade(self);
             let watch_dir = file.clone();
             monitor.connect_changed(move |_, _, _, event| {
-                if event == gio::FileMonitorEvent::ChangesDoneHint {
+                if matches!(
+                    event,
+                    gio::FileMonitorEvent::Changed | gio::FileMonitorEvent::AttributeChanged
+                ) {
                     return;
                 }
                 let Some(tab) = weak.upgrade() else {
                     return;
                 };
-                if tab.reload_timer.borrow().is_some() {
-                    return;
+                if let Some(old) = tab.reload_timer.borrow_mut().take() {
+                    old.remove();
                 }
                 let weak_inner = Rc::downgrade(&tab);
                 let reload_dir = watch_dir.clone();
-                let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
                     let Some(tab) = weak_inner.upgrade() else {
                         return;
                     };

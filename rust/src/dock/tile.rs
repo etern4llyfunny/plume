@@ -103,6 +103,10 @@ impl Tile {
         self.image.set_pixel_size(size.clamp(24, 64));
     }
 
+    pub fn icon_widget(&self) -> &gtk::Image {
+        &self.image
+    }
+
     pub fn paint(&self, edge: Edge) {
         let item = &self.item;
         self.button.set_tooltip_text(Some(&item.title));

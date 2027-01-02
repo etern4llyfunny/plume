@@ -94,9 +94,12 @@ impl Action {
             pending.finish(token);
             if let Err(error) = result {
                 let lbl = status_weak.upgrade();
-                let visible = win_weak.upgrade().is_some_and(|w| w.is_visible());
-                if visible {
-                    self.failed(error, lbl.as_ref());
+                self.failed(error, lbl.as_ref());
+                if let Some(win) = win_weak.upgrade()
+                    && !win.is_visible()
+                    && win.hides_on_close()
+                {
+                    win.set_visible(true);
                 }
             }
             drop(hold);

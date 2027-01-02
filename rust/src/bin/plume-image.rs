@@ -167,6 +167,8 @@ struct ImageApp {
     texture: RefCell<Option<gdk::Texture>>,
     zoom: Cell<f64>,
     fit_mode: Cell<bool>,
+    rotating: Cell<bool>,
+    pending_rotations: Cell<u8>,
 }
 
 impl ImageApp {
@@ -227,6 +229,8 @@ impl ImageApp {
         }
         let request_id = self.generation.get().wrapping_add(1);
         self.generation.set(request_id);
+        self.rotating.set(false);
+        self.pending_rotations.set(0);
         self.info_lbl.set_text("Загрузка…");
         self.status_bar.set_visible(!self.window.is_fullscreen());
 
@@ -313,7 +317,6 @@ impl ImageApp {
             (files[next].clone(), next)
         };
         self.load_path_at(target, false, Some(next));
-        self.cur_index.set(Some(next));
     }
 
     fn change_zoom(&self, factor: f64) {
@@ -343,20 +346,35 @@ impl ImageApp {
     }
 
     fn rotate(self: &Rc<Self>) {
+        if self.rotating.get() {
+            self.pending_rotations
+                .set((self.pending_rotations.get() + 1) % 4);
+            return;
+        }
         let Some(tex) = self.texture.borrow().clone() else {
             return;
         };
+        self.rotating.set(true);
         let expected_gen = self.generation.get();
         let weak = Rc::downgrade(self);
         rotate_texture_cw_async(&tex, move |rotated| {
-            let (Some(app), Some(texture)) = (weak.upgrade(), rotated) else {
+            let Some(app) = weak.upgrade() else {
                 return;
             };
+            app.rotating.set(false);
             if app.generation.get() != expected_gen {
+                app.pending_rotations.set(0);
                 return;
             }
-            app.texture.replace(Some(texture));
-            app.render();
+            if let Some(texture) = rotated {
+                app.texture.replace(Some(texture));
+                app.render();
+            }
+            let pending = app.pending_rotations.get();
+            if pending > 0 {
+                app.pending_rotations.set(pending - 1);
+                app.rotate();
+            }
         });
     }
 
@@ -528,6 +546,8 @@ fn ensure_window(gtk_app: &gtk::Application, slot: &Rc<RefCell<Option<Rc<ImageAp
         texture: RefCell::default(),
         zoom: Cell::new(1.0),
         fit_mode: Cell::new(true),
+        rotating: Cell::new(false),
+        pending_rotations: Cell::new(0),
     });
 
     app.scroll.hadjustment().connect_changed(glib::clone!(

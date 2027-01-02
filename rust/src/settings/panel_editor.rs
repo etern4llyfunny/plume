@@ -247,7 +247,12 @@ fn scope_preview_css(raw: &str) -> String {
             }
             out.push(ch);
         } else if ch == ';' {
-            // Drop top-level @import / stray statements from live preview.
+            // Preserve @define-color tokens; drop @import / other stray statements from live preview.
+            let trimmed = buf.trim_start();
+            if trimmed.starts_with("@define-color ") {
+                out.push_str(trimmed);
+                out.push_str(";\n");
+            }
             buf.clear();
         } else {
             buf.push(ch);
@@ -1178,7 +1183,14 @@ pub fn open_panel_editor(
         move |s| {
             if state.syncing.get() { return; }
             let raw = s.value().round() as i64;
-            let snapped = if raw < 5 { 0 } else { raw.clamp(10, 22) };
+            let prev = state.cfg.borrow().font_size;
+            let snapped = if raw <= 0 {
+                0
+            } else if raw < 10 {
+                if prev == 0 { 10 } else { 0 }
+            } else {
+                raw.clamp(10, 22)
+            };
             if snapped != raw {
                 state.syncing.set(true);
                 s.set_value(snapped as f64);
@@ -1455,6 +1467,7 @@ pub fn open_panel_editor(
                 && !plume::start(c"plume-apply-theme", Some(c"--panel"))
             {
                 state.status_lbl.set_text("Сохранено, но не удалось перезагрузить панель");
+                return;
             }
             (state.on_saved)(&cfg_snap);
             dialog.close();

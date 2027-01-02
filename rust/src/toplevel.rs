@@ -34,6 +34,7 @@ const ZWLR_HANDLE_SET_MINIMIZED: u32 = 2;
 const ZWLR_HANDLE_UNSET_MINIMIZED: u32 = 3;
 const ZWLR_HANDLE_ACTIVATE: u32 = 4;
 const ZWLR_HANDLE_CLOSE: u32 = 5;
+const ZWLR_HANDLE_SET_RECTANGLE: u32 = 6;
 const ZWLR_HANDLE_DESTROY: u32 = 7;
 
 const ZWLR_STATE_MINIMIZED: u32 = 1;
@@ -79,6 +80,8 @@ unsafe extern "C" {
     fn gdk_wayland_display_get_wl_display(display: *mut gdk::ffi::GdkDisplay) -> *mut c_void;
     fn gdk_wayland_seat_get_type() -> glib::ffi::GType;
     fn gdk_wayland_seat_get_wl_seat(seat: *mut gdk::ffi::GdkSeat) -> *mut c_void;
+    fn gdk_wayland_surface_get_type() -> glib::ffi::GType;
+    fn gdk_wayland_surface_get_wl_surface(surface: *mut gdk::ffi::GdkSurface) -> *mut c_void;
 
     fn wl_proxy_get_version(proxy: *mut c_void) -> u32;
     fn wl_proxy_destroy(proxy: *mut c_void);
@@ -490,6 +493,61 @@ impl Tracker {
                 0,
             );
         });
+    }
+
+    pub fn set_rectangle(
+        &self,
+        id: Id,
+        surface: &gdk::Surface,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        if width < 0 || height < 0 {
+            return false;
+        }
+        let proxy = self
+            .state
+            .windows
+            .borrow()
+            .entries
+            .iter()
+            .find(|entry| entry.pending.id == id)
+            .map(|entry| entry.handle);
+        let Some(handle) = proxy else {
+            return false;
+        };
+        unsafe {
+            let is_wl = glib::gobject_ffi::g_type_check_instance_is_a(
+                surface.as_ptr().cast(),
+                gdk_wayland_surface_get_type(),
+            ) != 0;
+            if !is_wl {
+                return false;
+            }
+            let wl_surface = gdk_wayland_surface_get_wl_surface(surface.as_ptr());
+            if wl_surface.is_null() {
+                return false;
+            }
+            wl_proxy_marshal_flags(
+                handle,
+                ZWLR_HANDLE_SET_RECTANGLE,
+                ptr::null(),
+                wl_proxy_get_version(handle),
+                0,
+                wl_surface,
+                x as c_int,
+                y as c_int,
+                width as c_int,
+                height as c_int,
+            );
+        }
+        true
+    }
+
+    pub fn flush(&self) {
+        self.display.flush();
     }
 }
 

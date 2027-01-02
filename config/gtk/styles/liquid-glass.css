@@ -1,8 +1,9 @@
-/* Apple Liquid Glass (iOS 26 / macOS 26 Tahoe HIG)
- * Golden rule: optical glass (translucent surface + specular rim + soft shadow) ONLY on
- * floating navigation/control layers. Content layers stay crisp, opaque, never glass-on-glass.
- * Concentric radii: outer 22px -> inner card 14px -> control capsules 9999px.
- */
+/* Liquid Glass. Leave one translucent layer between navigation and Wayfire. */
+@define-color liquid_pane mix(@plume_chrome_bg, @plume_base, 0.20);
+@define-color liquid_menu mix(@plume_chrome_bg, @plume_card, 0.62);
+@define-color liquid_caption mix(@plume_muted, @plume_fg, 0.62);
+@define-color liquid_edge alpha(@plume_fg, 0.10);
+@define-color liquid_segment @plume_glass_segment;
 
 window.plume-app, window.pf-dialog, window.dialog {
   background: @plume_bg;
@@ -13,67 +14,107 @@ window.plume-app.maximized, window.plume-app.tiled, window.plume-app.fullscreen 
   border-radius: 0;
 }
 
-/* Navigation / chrome layer — Neutral optical Liquid Glass material (multi-stop specular sheen) */
-button, .ps-nav row, .launcher list row, notebook tab, switch, switch slider,
-scale slider, checkbutton > check, checkbutton > radio {
-  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
-              color 220ms cubic-bezier(0.22, 1, 0.36, 1),
-              border-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
-              box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1);
+/* The file views, editor and terminal already paint their own content. */
+window.plume-settings-win, window.pf-window, window.pt-win, window.pi-win,
+window.plume-terminal, .pf-sidebar-scroll, .pf-sidebar-scroll > viewport {
+  background: transparent;
+}
+window.plume-settings-win > box > stack { background: alpha(@plume_bg, 0.84); }
+window.pi-win > box > overlay { background: @plume_bg; }
+
+button, .ps-nav row, .launcher list row, notebook tab, checkbutton > check, checkbutton > radio {
+  transition: background-color 160ms ease-out, color 160ms ease-out, border-color 160ms ease-out;
 }
 .plume-app headerbar, .pf-dialog headerbar, .dialog headerbar {
-  min-height: 40px;
-  padding: 0 10px;
-  background: linear-gradient(180deg, alpha(white, 0.08), transparent 46%), @plume_chrome_bg;
+  min-height: 44px;
+  padding: 0 14px;
+  background: linear-gradient(to bottom, alpha(white, 0.06), transparent), @liquid_pane;
   color: @plume_fg;
-  border-bottom: 1px solid @plume_glass_edge;
-  box-shadow: inset 0 1px 0 @plume_glass_rim;
+  border-bottom: 1px solid @liquid_edge;
 }
+headerbar .title, headerbar .plume-title {
+  font-weight: 600;
+  font-size: 0.96em;
+}
+.pf-window headerbar { border-bottom-color: transparent; }
+.pf-toolbar, .pt-findbar, .terminal-search, .plume-app notebook > header {
+  background: @liquid_pane;
+  border-bottom: 1px solid @liquid_edge;
+}
+.pf-status, .pi-status, .pt-status {
+  background: @liquid_menu;
+  color: @plume_secondary;
+}
+
+/* Plume sets popup and dock opacity at runtime. Keep the edge inside the surface. */
 .plume-surface, popover.plume-dmenu > contents, popover.dock-menu > contents,
 .plume-app popover > contents, popover.pf-menu > contents {
-  background: linear-gradient(180deg, alpha(white, 0.10), alpha(white, 0.02) 38%, transparent), @plume_chrome_bg;
+  background: @liquid_pane;
   color: @plume_fg;
   border: 1px solid @plume_glass_edge;
   border-radius: 22px;
-  padding: 14px;
-  box-shadow: inset 0 1px 0 @plume_glass_rim, inset 0 -1px 0 alpha(white, 0.05);
+  box-shadow: inset 0 1px 0 @plume_glass_rim, inset 0 10px 20px -12px @plume_glass_edge,
+              inset 0 -1px 0 alpha(black, 0.10);
 }
 .plume-app popover > contents, popover.pf-menu > contents,
 popover.plume-dmenu > contents, popover.dock-menu > contents {
-  padding: 6px;
+  background: @liquid_menu;
+  padding: 8px;
   border-radius: 18px;
 }
+.plume-app popover modelbutton, .plume-app popover listview > row,
+popover button.plume-action { border-radius: 10px; }
+.plume-app popover modelbutton:hover, .plume-app popover listview > row:hover,
+popover button.plume-action:hover {
+  background: @plume_accent;
+  color: @plume_on_accent;
+}
+.plume-app popover modelbutton:hover image, .plume-app popover listview > row:hover image,
+popover button.plume-action:hover image {
+  color: @plume_on_accent;
+}
+.plume-app popover modelbutton.destructive:hover,
+popover button.plume-action.destructive:hover {
+  background: @plume_danger;
+  color: white;
+}
 tooltip {
-  background: @plume_chrome_bg;
-  border: 1px solid @plume_glass_edge;
-  border-radius: 12px;
-  box-shadow: inset 0 1px 0 @plume_glass_rim, 0 4px 14px @plume_glass_shadow;
+  background: @liquid_menu;
+  border: 1px solid @liquid_edge;
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 @plume_glass_rim;
 }
 
-/* Traffic light controls (12x12pt circles, 8pt gap) for CSD GTK4 windows */
-.plume-app headerbar windowcontrols, headerbar windowcontrols {
+/* Keep the rim inside the 12px traffic lights. */
+headerbar windowcontrols {
   padding: 0 4px;
   border-spacing: 0;
 }
-.plume-app headerbar windowcontrols > button, headerbar windowcontrols > button {
+headerbar windowcontrols > button {
   min-width: 12px;
   min-height: 12px;
   padding: 0;
   margin: 0 4px;
   border-radius: 9999px;
-  border: 1px solid rgba(0, 0, 0, 0.14);
-  box-shadow: none;
+  border: none;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
   color: transparent;
 }
-.plume-app headerbar windowcontrols > button > image, headerbar windowcontrols > button > image {
+headerbar windowcontrols > button > image {
   -gtk-icon-size: 8px;
   min-width: 0;
   min-height: 0;
   padding: 0;
   margin: 0;
   opacity: 0;
+  transition: opacity 100ms ease-out;
 }
-headerbar windowcontrols:hover > button > image { opacity: 0.72; color: #2b1812; }
+headerbar windowcontrols:hover > button.close > image { opacity: 0.80; color: #4d0000; }
+headerbar windowcontrols:hover > button.minimize > image { opacity: 0.82; color: #995700; }
+headerbar windowcontrols:hover > button.maximize > image { opacity: 0.82; color: #006500; }
+headerbar windowcontrols > button:active {
+  box-shadow: inset 0 0 0 6px alpha(black, 0.14);
+}
 headerbar windowcontrols > button.close { background: #ff5f57; }
 headerbar windowcontrols > button.minimize { background: #febc2e; }
 headerbar windowcontrols > button.maximize { background: #28c840; }
@@ -82,151 +123,289 @@ headerbar windowcontrols > button.minimize:hover { background: #f2b01e; }
 headerbar windowcontrols > button.maximize:hover { background: #20b838; }
 window:backdrop headerbar windowcontrols > button {
   background: alpha(@plume_muted, 0.45);
-  border-color: transparent;
+  box-shadow: none;
+}
+window:backdrop headerbar windowcontrols:hover > button.close {
+  background: #ff5f57;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
+}
+window:backdrop headerbar windowcontrols:hover > button.minimize {
+  background: #febc2e;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
+}
+window:backdrop headerbar windowcontrols:hover > button.maximize {
+  background: #28c840;
+  box-shadow: inset 0 0 0 1px alpha(black, 0.12);
 }
 
-/* Content layer — opaque, zero glass-on-glass */
+/* Cards are solid so the wallpaper never competes with their labels. */
 .ps-card, .pm-card, .pm-processes, .plume-section, .net-section,
 .audio-section, .cal-section, .plume-surface .notice {
   background: @plume_card;
   color: @plume_fg;
-  border: 1px solid alpha(@plume_fg, 0.06);
-  border-radius: 14px;
+  border: 1px solid @plume_line;
+  border-radius: 16px;
+  box-shadow: 0 1px 2px alpha(black, 0.04);
+}
+.ps-style-card {
+  background: alpha(@plume_fg, 0.045);
+  border-radius: 12px;
+}
+.ps-style-card:hover { background: @plume_hover; }
+.ps-style-card:checked { background: @plume_selection; }
+.ps-style-sub, .ps-muted { color: mix(@plume_muted, @plume_fg, 0.18); }
+
+/* Floating glass sidebar (macOS 26 Tahoe) */
+.ps-sidebar, .pf-sidebar {
+  background: linear-gradient(135deg, alpha(white, 0.055), transparent 60%), @liquid_pane;
+  border-right: 1px solid @liquid_edge;
+  box-shadow: inset -1px 0 0 @plume_glass_edge;
+}
+window.plume-settings-win .ps-sidebar {
+  margin: 8px 0 8px 8px;
+  border-radius: 16px;
+  border: 1px solid @plume_glass_edge;
+  box-shadow: inset 0 1px 0 @plume_glass_rim;
+}
+.pf-sidebar-scroll {
+  margin: 8px 0 8px 8px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, alpha(white, 0.055), transparent 60%), @liquid_pane;
+  border: 1px solid @plume_glass_edge;
+  box-shadow: inset 0 1px 0 @plume_glass_rim;
+}
+.pf-sidebar-scroll .pf-sidebar {
+  background: transparent;
+  border: none;
   box-shadow: none;
 }
-.ps-sidebar, .pf-sidebar {
-  background: @plume_chrome_bg;
-  border-right: 1px solid @plume_glass_edge;
+.ps-sidebar { padding: 12px 12px 8px; }
+popover .ps-sidebar, popover .pf-sidebar {
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 .ps-nav row, button.pf-place {
-  border-radius: 9999px;
-  min-height: 30px;
+  border-radius: 14px;
+  min-height: 28px;
   padding: 4px 12px;
-}
-.ps-nav row:selected, button.pf-place.pf-active {
-  background: @plume_selection;
   color: @plume_fg;
-  box-shadow: inset 0 1px 0 alpha(white, 0.14);
 }
-.ps-title, .ps-hero-title { font-weight: 600; letter-spacing: -0.015em; }
-
-/* Capsule interactive controls per iOS/macOS 26 HIG — including all GTK dialogs */
-.plume-surface button, button.plume-action, button.plume-icon,
-button.ps-btn, button.ps-btn-primary, button.ps-btn-danger,
-.ps-page dropdown > button, .ps-page menubutton > button,
-.plume-app dropdown > button, button.pt-btn, button.pi-btn, button.pt-primary,
-button.pm-kill, window.pf-dialog button.text-button,
-window.dialog button, window.dialog button.text-button,
-window.dialog headerbar button, window.dialog.message .dialog-action-area button,
-window.dialog .dialog-action-area button {
-  border-radius: 9999px;
-  padding: 5px 14px;
-  background: linear-gradient(180deg, alpha(white, 0.12), alpha(white, 0.04));
+.ps-nav-icon, button.pf-place image, .pf-section-label, .plume-surface .section-label {
+  color: @liquid_caption;
+}
+.ps-nav row:hover, button.pf-place:hover, .launcher list row:hover {
+  background: alpha(@plume_fg, 0.08);
+}
+.ps-nav row:selected, button.pf-place.pf-active, .launcher list row:selected {
+  background: alpha(mix(@plume_card, @plume_accent, 0.16), 0.90);
   color: @plume_fg;
-  border: 1px solid @plume_glass_edge;
-  box-shadow: inset 0 1px 0 alpha(white, 0.18), 0 1px 2px alpha(black, 0.10);
+  box-shadow: inset 0 1px 0 @plume_glass_rim, 0 1px 2px alpha(black, 0.08);
 }
-.plume-surface button:hover, button.ps-btn:hover,
-window.dialog button:hover, window.dialog headerbar button:hover {
-  background: linear-gradient(180deg, alpha(white, 0.18), alpha(white, 0.08));
+.ps-nav row:selected .ps-nav-icon, button.pf-place.pf-active image {
+  color: @plume_highlight;
 }
-button.ps-btn-primary, button.pt-primary, .plume-surface button.primary,
-.plume-surface button.net-primary, window.pf-dialog button.suggested-action,
-window.dialog button.suggested-action, window.dialog button.default,
-window.dialog headerbar button.suggested-action,
-window.dialog.message .dialog-action-area button.default,
-button.suggested-action, button.default {
-  border-radius: 9999px;
-  background: linear-gradient(180deg, alpha(white, 0.22), transparent 55%), @plume_accent;
+.pf-list > row:selected, .pf-grid > child:selected, .pf-compact > child:selected,
+.pm-processes > listview > row:selected {
+  background: @plume_accent;
   color: @plume_on_accent;
-  border-color: alpha(white, 0.20);
-  box-shadow: inset 0 1px 0 alpha(white, 0.36), 0 2px 8px alpha(@plume_accent, 0.28);
+  border-radius: 10px;
 }
-checkbutton > check {
+.pf-list > row:selected .pf-detail, .pf-list > row:selected .pf-muted,
+.pf-grid > child:selected .pf-detail, .pf-compact > child:selected .pf-detail,
+.pm-processes > listview > row:selected label {
+  color: @plume_on_accent;
+}
+window:backdrop .pf-list > row:selected, window:backdrop .pf-grid > child:selected,
+window:backdrop .pf-compact > child:selected,
+window:backdrop .pm-processes > listview > row:selected {
+  background: alpha(@plume_fg, 0.12);
+  color: @plume_fg;
+}
+window:backdrop .pf-list > row:selected .pf-detail,
+window:backdrop .pf-list > row:selected .pf-muted,
+window:backdrop .pm-processes > listview > row:selected label {
+  color: @liquid_caption;
+}
+.ps-nav separator { margin: 8px 12px; background: @liquid_edge; }
+
+/* Full capsule buttons (macOS 26 Tahoe), keeping icon/calendar/dock sizes intact. */
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary), button.pt-btn, button.pi-btn,
+.ps-page dropdown > button, .ps-page menubutton > button,
+.plume-app dropdown > button, window.pf-dialog button.text-button,
+window.dialog button.text-button, window.dialog .dialog-action-area button {
+  border-radius: 9999px;
+  background: alpha(@plume_fg, 0.075);
+  border: 1px solid alpha(@plume_fg, 0.055);
+  box-shadow: inset 0 1px 0 @plume_glass_edge;
+}
+button.ps-btn:not(.ps-choice):not(.ps-btn-primary):hover, button.pt-btn:hover, button.pi-btn:hover,
+.plume-app dropdown > button:hover, .ps-page menubutton > button:hover,
+window.pf-dialog button.text-button:hover, window.dialog button.text-button:hover {
+  background: alpha(@plume_fg, 0.13);
+}
+button.ps-btn-primary, button.pt-primary, button.suggested-action, button.default,
+.plume-surface button.primary, .plume-surface button.net-primary,
+.plume-surface.control button.text-button { border-radius: 9999px; }
+button.ps-btn-primary:not(:disabled), button.pt-primary:not(:disabled),
+.plume-surface button.primary:not(:disabled), .plume-surface button.net-primary:not(:disabled),
+button.suggested-action:not(:disabled), window.dialog button.default:not(:disabled),
+window.dialog button.suggested-action:not(:disabled), window.pf-dialog button.suggested-action:not(:disabled) {
+  background: @plume_accent;
+  color: @plume_on_accent;
+  border-color: alpha(black, 0.08);
+  box-shadow: inset 0 1px 0 alpha(white, 0.25), 0 1px 2px alpha(black, 0.10);
+}
+button.ps-btn-primary:hover, button.pt-primary:hover, .plume-surface button.primary:hover,
+.plume-surface button.net-primary:hover, button.suggested-action:hover,
+window.dialog button.default:hover, window.dialog button.suggested-action:hover,
+window.pf-dialog button.suggested-action:hover {
+  background: @plume_accent_hover;
+}
+checkbutton > check, checkbutton > radio {
   min-width: 18px;
   min-height: 18px;
   border-radius: 6px;
   background: alpha(@plume_fg, 0.08);
-  border: 1px solid @plume_glass_edge;
+  border: 1px solid alpha(@plume_fg, 0.20);
   box-shadow: inset 0 1px 0 alpha(white, 0.10);
 }
-checkbutton > check:checked {
+checkbutton > radio { border-radius: 50%; }
+checkbutton > check:checked, checkbutton > radio:checked {
   background: @plume_accent;
   border-color: transparent;
   color: @plume_on_accent;
 }
-checkbutton > radio {
-  min-width: 18px;
-  min-height: 18px;
+
+/* A four-column strip at the launcher's default width, with 40px result rows. */
+.launcher { border-radius: 26px; padding: 14px; }
+.launcher button.favorite, .launcher list row { border-radius: 12px; }
+.launcher button.favorite:hover {
+  background: alpha(@plume_fg, 0.10);
+}
+.osd-card { border-radius: 24px; }
+.osd-bar trough, .osd-bar progress { border-radius: 9999px; }
+scrollbar slider {
+  min-width: 6px;
+  min-height: 6px;
   border-radius: 9999px;
-  background: alpha(@plume_fg, 0.08);
-  border: 1px solid @plume_glass_edge;
 }
-checkbutton > radio:checked {
-  background: @plume_accent;
-  border: 5px solid @plume_accent;
-  box-shadow: inset 0 0 0 4px white;
-}
+.plume-surface separator { background: alpha(@plume_fg, 0.14); }
+.plume-surface .plume-muted, .plume-surface .audio-status,
+.plume-surface .net-muted, .plume-surface .cal-muted { color: @liquid_caption; }
 .plume-surface button.control-tile {
-  background: @plume_card;
-  border: 1px solid alpha(@plume_fg, 0.07);
+  padding: 8px 12px;
+  border: 1px solid @plume_line;
   border-radius: 16px;
+  box-shadow: inset 0 1px 0 @plume_glass_edge;
 }
-.plume-surface button.control-tile.selected {
+.plume-surface button.control-tile:hover {
+  border-color: alpha(@plume_fg, 0.20);
+  box-shadow: inset 0 0 0 1px @plume_glass_edge;
+}
+.plume-surface button.control-tile:disabled {
+  background: alpha(@plume_card, 0.26);
+  color: @liquid_caption;
+  box-shadow: none;
+}
+.plume-surface button.control-tile:disabled image { color: @liquid_caption; }
+.plume-surface button.control-tile.selected:not(:disabled) {
   background: @plume_accent;
   color: @plume_on_accent;
   border-color: transparent;
   box-shadow: inset 0 1px 0 alpha(white, 0.24);
 }
-.plume-surface button.control-tile.selected image,
-.plume-surface button.control-tile.selected .plume-muted {
+.plume-surface button.control-tile.selected:not(:disabled):hover { background: @plume_accent_hover; }
+.plume-surface button.control-tile.selected:not(:disabled) image,
+.plume-surface button.control-tile.selected:not(:disabled) .plume-muted {
   color: @plume_on_accent;
-}
-.plume-surface button.plume-icon, button.plume-icon {
-  padding: 3px;
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
 }
 
 entry, passwordentry, searchentry, .pf-path {
-  border-radius: 9999px;
+  border-radius: 12px;
   background: alpha(@plume_fg, 0.06);
-  border: 1px solid @plume_glass_edge;
-  box-shadow: none;
+  border: 1px solid @liquid_edge;
 }
+.ps-nav-search, .pf-search, .pf-path, .launcher entry {
+  background: alpha(@plume_card, 0.64);
+  border-radius: 9999px;
+  box-shadow: inset 0 1px 2px alpha(black, 0.06);
+}
+.launcher entry { min-height: 40px; font-size: 1.08em; padding: 4px 14px; }
+.ps-nav-search text > placeholder, .pf-search text > placeholder,
+.launcher entry text > placeholder { color: @plume_secondary; }
+entry:focus-within, passwordentry:focus-within, searchentry:focus-within,
+.pf-path:focus-within {
+  background: @plume_card;
+  border-color: @plume_accent;
+  box-shadow: 0 0 0 2px alpha(@plume_accent, 0.30);
+}
+.pf-path entry { background: transparent; border: none; box-shadow: none; }
+.terminal-search searchentry.error, .pt-findbar entry.error { border-color: @plume_danger; }
 .ps-modes {
   border-radius: 9999px;
   background: alpha(@plume_fg, 0.08);
-  padding: 3px;
+  padding: 4px;
+  box-shadow: inset 0 1px 2px alpha(black, 0.07);
 }
-.ps-modes button {
+/* Each button clips a pill to its own width. Park it on the selected side
+   so a change of selection moves the glass without moving the labels. */
+.ps-modes > button {
   border-radius: 9999px;
+  font-weight: 500;
+  color: @plume_secondary;
+  background-color: transparent;
+  background-image:
+    linear-gradient(to right, transparent calc(25% + 14px), @liquid_segment calc(25% + 14px),
+                              @liquid_segment calc(75% - 14px), transparent calc(75% - 14px)),
+    radial-gradient(14px 50% at calc(25% + 14px) 50%, @liquid_segment 93%, alpha(@liquid_segment, 0)),
+    radial-gradient(14px 50% at calc(75% - 14px) 50%, @liquid_segment 93%, alpha(@liquid_segment, 0));
+  background-size: 200% 100%;
+  background-position: -50% 50%;
+  background-repeat: no-repeat;
+  box-shadow: none;
+  transition: background-position 240ms cubic-bezier(0.22, 0.78, 0.26, 1),
+              background-color 140ms ease-out, color 140ms ease-out,
+              box-shadow 180ms ease-out, transform 200ms cubic-bezier(0.2, 0.8, 0.3, 1.2);
 }
-.ps-modes button:checked {
-  background: @plume_card;
-  box-shadow: 0 1px 4px @plume_glass_shadow, inset 0 1px 0 @plume_glass_rim;
+.ps-modes > button:checked ~ button, .ps-modes > button:dir(rtl) {
+  background-position: 150% 50%;
+}
+.ps-modes > button:checked ~ button:dir(rtl) { background-position: -50% 50%; }
+.ps-modes > button:hover:not(:disabled) {
+  background-color: alpha(@plume_fg, 0.06);
+  color: @plume_fg;
+}
+.ps-modes > button:checked, .ps-modes > button:checked:dir(rtl) {
+  background-position: 50% 50%;
+  color: @plume_fg;
+  box-shadow: 0 1px 3px alpha(black, 0.18), inset 0 1px 0 @plume_glass_rim,
+              inset 0 0 0 1px @plume_glass_segment_rim;
+}
+.ps-modes > button:active:not(:disabled) {
+  transform: scale(0.96, 0.92);
+  transition-duration: 240ms, 80ms, 80ms, 90ms, 80ms;
 }
 
-/* Liquid Glass switches & sliders */
+/* GTK moves the thumb. Only its reflections and silhouette change here. */
 .plume-surface switch, .ps-page switch {
   min-width: 44px;
-  min-height: 22px;
+  min-height: 20px;
   padding: 2px;
   border-radius: 9999px;
-  background: alpha(@plume_fg, 0.18);
-  border: 1px solid @plume_glass_edge;
+  background-color: @plume_glass_track;
+  background-image: linear-gradient(to bottom, @plume_glass_track_top, @plume_glass_track_bot);
+  box-shadow: inset 0 1px 2px @plume_glass_track_shadow, inset 0 0 0 1px @plume_glass_track_edge;
+  transition: background-color 180ms ease-out;
 }
 .plume-surface switch:checked, .ps-page switch:checked {
-  background: @plume_accent;
-  border-color: transparent;
+  background-color: @plume_accent;
 }
 .plume-surface switch slider, .ps-page switch slider {
   min-width: 22px;
-  min-height: 18px;
-  border-radius: 9999px;
-  background: white;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  min-height: 20px;
 }
 .plume-surface scale trough, .ps-page scale trough,
 .plume-surface scale highlight, .ps-page scale highlight {
@@ -234,55 +413,103 @@ entry, passwordentry, searchentry, .pf-path {
   border-radius: 9999px;
 }
 .plume-surface scale slider, .ps-page scale slider {
-  min-width: 22px;
-  min-height: 16px;
-  margin: -5px 0;
+  min-width: 28px;
+  min-height: 20px;
+  margin: -7px 0;
+}
+.plume-surface switch slider, .ps-page switch slider,
+.plume-surface scale slider, .ps-page scale slider {
+  border: none;
   border-radius: 9999px;
-  background: white;
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  background-color: @plume_glass_thumb;
+  background-image:
+    radial-gradient(28% 18% at 30% 22%, @plume_glass_thumb_spec 14%, @plume_glass_thumb_spec_soft 42%, alpha(white, 0)),
+    radial-gradient(46% 23% at 64% 87%, @plume_glass_thumb_caustic, alpha(white, 0)),
+    linear-gradient(to bottom, @plume_glass_thumb_top, @plume_glass_thumb_dark 26%,
+                              @plume_glass_thumb_mid 50%, alpha(@plume_accent, 0.18) 73%, @plume_glass_thumb_bot);
+  background-repeat: no-repeat;
+  box-shadow: inset 0 1px 0 @plume_glass_thumb_spec, inset 0 0 0 1px @plume_glass_thumb_rim,
+              inset 0 -2px 3px @plume_glass_thumb_inner_bot, 0 0 0 1px @plume_glass_shadow,
+              0 2px 4px alpha(black, 0.28);
+  transition: transform 260ms cubic-bezier(0.2, 0.85, 0.28, 1.32),
+              background-color 180ms ease-out, box-shadow 180ms ease-out,
+              background-position 240ms ease-out;
+}
+.plume-surface switch:checked slider, .ps-page switch:checked slider {
+  background-position: 4px 0, -3px 0, 0 0;
+}
+.plume-surface switch:hover:not(:disabled) slider, .ps-page switch:hover:not(:disabled) slider,
+.plume-surface scale:hover:not(:disabled) slider, .ps-page scale:hover:not(:disabled) slider {
+  transform: scale(1.10, 1.08);
+  background-color: @plume_glass_thumb_hover;
+}
+.plume-surface switch:active:not(:disabled) slider, .ps-page switch:active:not(:disabled) slider,
+.plume-surface scale:active:not(:disabled) slider, .ps-page scale:active:not(:disabled) slider,
+.plume-surface scale:not(:disabled) slider:active, .ps-page scale:not(:disabled) slider:active {
+  transform: scale(1.28, 1.16);
+  background-color: @plume_glass_thumb_active;
+  background-position: 2px 1px, -2px 0, 0 0;
+  box-shadow: inset 0 1px 0 @plume_glass_thumb_spec, inset 0 0 0 1px @plume_glass_thumb_active_rim,
+              inset 0 -3px 4px @plume_glass_thumb_active_bot, 0 0 0 1px @plume_glass_shadow,
+              0 3px 6px alpha(black, 0.30);
+  transition-duration: 120ms, 100ms, 120ms, 130ms;
 }
 
 /* Floating glass dock — no wide outer shadow to avoid Wayfire rectangular blur halo */
 .plume-dock-bar {
   border: 1px solid @plume_glass_edge;
-  border-radius: 22px;
-  padding: 6px;
-  box-shadow: inset 0 1px 0 @plume_glass_rim, inset 0 -1px 0 alpha(white, 0.06);
+  border-radius: 24px;
+  padding: 6px 8px;
+  box-shadow: inset 0 1px 0 @plume_glass_rim, inset 0 10px 16px -10px @plume_glass_edge,
+              inset 0 -1px 0 @plume_glass_dock_bot, inset 0 -6px 12px -8px alpha(black, 0.18);
 }
-button.plume-dock-item { border-radius: 14px; }
-button.plume-dock-item:hover { background: alpha(white, 0.14); }
-.plume-dock-dot {
+.plume-dock-bar separator {
+  min-width: 1px;
+  margin: 10px 6px;
+  background: @plume_glass_edge;
+}
+.plume-dock-bar.vertical separator {
+  min-height: 1px;
+  margin: 6px 10px;
+}
+button.plume-dock-item, button.plume-dock-item.active,
+button.plume-dock-item:hover, button.plume-dock-item.active:hover {
+  background: transparent;
+  border-radius: 16px;
+}
+button.plume-dock-item image {
+  transition: transform 180ms cubic-bezier(0.22, 1.28, 0.36, 1);
+}
+button.plume-dock-item:hover image { transform: translateY(-4px) scale(1.16); }
+button.plume-dock-item:active image { transform: translateY(-1px) scale(0.94); }
+.plume-dock-dot, .active .plume-dock-dot,
+.plume-dock-dot.side, .active .plume-dock-dot.side {
   min-width: 4px;
   min-height: 4px;
+  margin: 2px;
   border-radius: 9999px;
-  background: @plume_fg;
-  opacity: 0.72;
+  background: alpha(@plume_fg, 0.60);
 }
-.active .plume-dock-dot { min-width: 5px; min-height: 5px; opacity: 1.0; background: @plume_fg; }
+.active .plume-dock-dot, .active .plume-dock-dot.side { background: @plume_fg; }
 
-.plume-app notebook > header tab, .pf-tab-holder { border-radius: 9999px; }
+.plume-app notebook > header tab, .pf-tab-holder {
+  border-radius: 9999px;
+  color: @liquid_caption;
+}
+.pf-window headerbar .pf-tab-holder button.pf-tab { color: @liquid_caption; }
 .plume-app notebook > header tab:checked, .pf-tab-holder.pf-tab-active {
+  background: alpha(@plume_card, 0.85);
   background-image: none;
-  background: @plume_card;
   color: @plume_fg;
-  box-shadow: 0 1px 3px @plume_glass_shadow;
+  box-shadow: inset 0 1px 0 @plume_glass_rim, 0 1px 2px alpha(black, 0.10);
+}
+.ps-page button.ps-workspace.ps-choice {
+  background-image: none;
+  border-radius: 9999px;
 }
 .pf-window headerbar .pf-tab-holder.pf-tab-active button,
 .pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab,
 .pf-window headerbar .pf-tab-holder.pf-tab-active button.pf-tab-close {
   color: @plume_fg;
 }
-.launcher list row { border-radius: 12px; }
-.ps-keycap { border-radius: 7px; }
-button.ps-wall-item {
-  border-radius: 12px;
-  background: transparent;
-  border: 1px solid transparent;
-  padding: 6px;
-  box-shadow: none;
-}
-button.ps-wall-item:hover {
-  background: alpha(@plume_fg, 0.10);
-  border-color: @plume_glass_edge;
-}
+.ps-keycap { border-radius: 6px; }

@@ -43,7 +43,13 @@ fn load_theme() -> (String, String, String, String) {
         _ => "dark",
     }
     .to_owned();
-    let default_accent = if mode == "light" {
+    let tint = values
+        .get("tint")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| valid_hex_color(s))
+        .unwrap_or_else(|| "#6d28d9".to_owned());
+    let is_light = mode == "light" || (mode == "custom" && plume::palette::is_light_tint(&tint));
+    let default_accent = if is_light {
         spec.accent_light
     } else {
         spec.accent_dark
@@ -53,11 +59,6 @@ fn load_theme() -> (String, String, String, String) {
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| valid_hex_color(s))
         .unwrap_or_else(|| default_accent.to_owned());
-    let tint = values
-        .get("tint")
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| valid_hex_color(s))
-        .unwrap_or_else(|| "#6d28d9".to_owned());
     (style, mode, accent, tint)
 }
 
@@ -81,7 +82,7 @@ fn pal<'a>(p: &'a HashMap<String, String>, key: &str, fallback: &'a str) -> &'a 
     p.get(key).map(String::as_str).filter(|s| !s.is_empty()).unwrap_or(fallback)
 }
 
-fn interface_font() -> String {
+fn interface_font(spec: &plume::style::StyleSpec) -> String {
     let families: Vec<String> = fs::read_to_string(root_dir().join("config/gtk/fonts.list"))
         .unwrap_or_else(|_| "Adwaita Sans".to_owned())
         .lines()
@@ -91,15 +92,19 @@ fn interface_font() -> String {
     let mut cmd = Command::new("fc-list");
     cmd.args([":lang=ru", "-f", "%{family[0]}\\n"]);
     let Some(out) = run_with_timeout(&mut cmd, 2).filter(|o| o.status.success()) else {
-        return families
+        return spec
+            .ui_fonts
             .first()
-            .cloned()
+            .map(|s| (*s).to_owned())
+            .or_else(|| families.first().cloned())
             .unwrap_or_else(|| "Sans".to_owned());
     };
     let Ok(stdout) = String::from_utf8(out.stdout) else {
-        return families
+        return spec
+            .ui_fonts
             .first()
-            .cloned()
+            .map(|s| (*s).to_owned())
+            .or_else(|| families.first().cloned())
             .unwrap_or_else(|| "Sans".to_owned());
     };
     let installed: HashSet<&str> = stdout.lines().collect();
@@ -108,6 +113,9 @@ fn interface_font() -> String {
         && installed.contains(sel.as_str())
     {
         return sel;
+    }
+    if let Some(style_font) = spec.ui_fonts.iter().find(|f| installed.contains(*f)) {
+        return (*style_font).to_owned();
     }
     families
         .into_iter()
@@ -185,16 +193,11 @@ fn build_palette(style: &str, mode: &str, accent: &str, tint: &str) -> HashMap<S
         .get("accent")
         .cloned()
         .unwrap_or_else(|| accent.to_owned());
-    p.insert("on_accent".into(), selection_text(&eff_accent).into());
-    let family = {
-        let user_fam = preferences("typography.ini").get("family").cloned().unwrap_or_default();
-        if !user_fam.is_empty() {
-            interface_font()
-        } else {
-            plume::effective_ui_font(style)
-        }
-    };
-    p.insert("family".into(), family);
+    if !p.get("on_accent").is_some_and(|v| !v.is_empty()) {
+        p.insert("on_accent".into(), selection_text(&eff_accent).into());
+    }
+    let spec = plume::style::style_spec(style);
+    p.insert("family".into(), interface_font(spec));
     p.insert("size".into(), if large { "13" } else { "10.5" }.into());
     p.insert("pixels".into(), if large { "18" } else { "14" }.into());
     p.insert(
@@ -921,7 +924,8 @@ fn write_gtk_themes(rt: &Path, p: &HashMap<String, String>) {
   min-height: 12px;
   margin: 0 4px;
   padding: 0;
-  border: 1px solid rgba(0, 0, 0, 0.14);"#,
+  border: none;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);"#,
         "fluent" => r#"
   border-radius: 0;
   min-width: 44px;
@@ -943,6 +947,20 @@ headerbar button.titlebutton.minimize, .titlebar button.titlebutton.minimize,
 headerbar windowcontrols > button.minimize, .titlebar windowcontrols > button.minimize { background-color: #febc2e; color: transparent; }
 headerbar button.titlebutton.maximize, .titlebar button.titlebutton.maximize,
 headerbar windowcontrols > button.maximize, .titlebar windowcontrols > button.maximize { background-color: #28c840; color: transparent; }
+headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hover,
+headerbar windowcontrols > button.close:hover, .titlebar windowcontrols > button.close:hover { background-color: #ff5f57; border-color: transparent; color: #4d0000; }
+headerbar button.titlebutton.minimize:hover, .titlebar button.titlebutton.minimize:hover,
+headerbar windowcontrols > button.minimize:hover, .titlebar windowcontrols > button.minimize:hover { background-color: #febc2e; border-color: transparent; color: #995700; }
+headerbar button.titlebutton.maximize:hover, .titlebar button.titlebutton.maximize:hover,
+headerbar windowcontrols > button.maximize:hover, .titlebar windowcontrols > button.maximize:hover { background-color: #28c840; border-color: transparent; color: #006500; }
+window:backdrop headerbar button.titlebutton, window:backdrop .titlebar button.titlebutton,
+window:backdrop headerbar windowcontrols > button, window:backdrop .titlebar windowcontrols > button { background-color: rgba(142, 142, 147, 0.45); box-shadow: none; color: transparent; }
+window:backdrop headerbar button.titlebutton.close:hover, window:backdrop .titlebar button.titlebutton.close:hover,
+window:backdrop headerbar windowcontrols > button.close:hover, window:backdrop .titlebar windowcontrols > button.close:hover { background-color: #ff5f57; color: #4d0000; }
+window:backdrop headerbar button.titlebutton.minimize:hover, window:backdrop .titlebar button.titlebutton.minimize:hover,
+window:backdrop headerbar windowcontrols > button.minimize:hover, window:backdrop .titlebar windowcontrols > button.minimize:hover { background-color: #febc2e; color: #995700; }
+window:backdrop headerbar button.titlebutton.maximize:hover, window:backdrop .titlebar button.titlebutton.maximize:hover,
+window:backdrop headerbar windowcontrols > button.maximize:hover, window:backdrop .titlebar windowcontrols > button.maximize:hover { background-color: #28c840; color: #006500; }
 "#
     } else {
         ""
@@ -1301,7 +1319,7 @@ fn write_logo(rt: &Path, mode: &str, panel: &PanelCfg) -> (PathBuf, bool) {
     (target, changed)
 }
 
-fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: bool) {
+fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: bool) -> std::io::Result<()> {
     let (style, mode, accent, tint) = load_theme();
     let spec = plume::style::style_spec(&style);
     let mut panel = load_panel();
@@ -1311,7 +1329,12 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
 
     let legacy_waybar = rt.join("waybar/config.jsonc").is_file();
     if legacy_waybar {
-        let (logo_path, logo_changed) = write_logo(rt, &mode, &panel);
+        let logo_mode = if p.get("mode").is_some_and(|m| m == "light") {
+            "light"
+        } else {
+            mode.as_str()
+        };
+        let (logo_path, logo_changed) = write_logo(rt, logo_mode, &panel);
         let css_changed = write_waybar_css(rt, &p, &panel);
         let config_changed = write_waybar_config(rt, &panel, &logo_path);
         if !no_reload && (config_changed || css_changed || logo_changed) {
@@ -1321,7 +1344,7 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
         request("panel", Vec::new());
     }
     if panel_only {
-        return;
+        return Ok(());
     }
 
     let is_light = p.get("mode").is_some_and(|m| m == "light");
@@ -1359,10 +1382,10 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
 
     write_gtk_themes(rt, &p);
     let mako_changed = write_mako(rt, &p);
-    let _ = configure_wayfire(rt, Some(&p), update_typography, true);
+    configure_wayfire(rt, Some(&p), update_typography, true)?;
 
     if no_reload {
-        return;
+        return Ok(());
     }
     let control = rt.join("control");
     if mako_changed
@@ -1372,6 +1395,7 @@ fn apply_theme(rt: &Path, no_reload: bool, panel_only: bool, update_typography: 
         mako.arg("reload");
         let _ = run_with_timeout(&mut mako, 3);
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -1391,15 +1415,28 @@ fn main() -> ExitCode {
     }
     let rt = PathBuf::from(rt_env);
     let lock_path = rt.join("config.lock");
-    let _lock_file = plume::runtime::open_lock_file(&lock_path).ok();
-    if input_only {
-        let _ = configure_wayfire(&rt, None, true, false);
+    let _lock_file = match plume::runtime::open_lock_file(&lock_path) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!(
+                "plume-apply-theme: failed to acquire lock {}: {err}",
+                lock_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = if input_only {
+        configure_wayfire(&rt, None, true, false)
     } else if keybindings_only {
-        let _ = plume::runtime::apply_keybindings_live(&rt);
+        plume::runtime::apply_keybindings_live(&rt)
     } else if windows_only {
-        let _ = configure_wayfire(&rt, None, false, true);
+        configure_wayfire(&rt, None, false, true)
     } else {
-        apply_theme(&rt, no_reload, panel_only, typography);
+        apply_theme(&rt, no_reload, panel_only, typography)
+    };
+    if let Err(err) = result {
+        eprintln!("plume-apply-theme: {err}");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }

@@ -139,7 +139,7 @@ fn is_compact(cfg: &PanelConfig, palette: &std::collections::HashMap<String, Str
     length < (normal as f64) * (cfg.scale as f64) / 100.0
 }
 
-fn zone_lists(cfg: &PanelConfig, vertical: bool, dock_hidden: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn zone_lists(cfg: &PanelConfig, vertical: bool, _dock_hidden: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
     let (mut left, center, right) = if cfg.custom_layout {
         (
             cfg.modules_left.clone(),
@@ -168,7 +168,7 @@ fn zone_lists(cfg: &PanelConfig, vertical: bool, dock_hidden: bool) -> (Vec<Stri
     let has_tb = left.iter().any(|m| m == "taskbar")
         || center.iter().any(|m| m == "taskbar")
         || right.iter().any(|m| m == "taskbar");
-    if cfg.taskbar_only_when_dock_hidden && dock_hidden && !has_tb {
+    if cfg.taskbar_only_when_dock_hidden && !has_tb {
         let pos = left
             .iter()
             .position(|m| m == "workspaces")
@@ -341,11 +341,7 @@ impl PanelHost {
         let hidden = load_dock_hidden(&cfg);
         let prev = self.shared.dock_hidden.replace(hidden);
         if prev != hidden && cfg.taskbar_only_when_dock_hidden {
-            if hidden && !cfg.contains_module("taskbar") {
-                self.rebuild();
-            } else {
-                self.update_all();
-            }
+            self.update_all();
         }
     }
 

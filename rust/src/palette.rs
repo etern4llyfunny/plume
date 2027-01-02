@@ -420,15 +420,9 @@ pub fn extract_seed_from_file(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if matches!(
-        ext.as_str(),
-        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "flv" | "ogv" | "ogg"
-    ) {
+    if crate::wallpaper::classify_by_extension(path)
+        == Some(crate::wallpaper::WallpaperKind::Video)
+    {
         return None;
     }
     let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 64, 64, true).ok()?;

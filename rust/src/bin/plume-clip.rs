@@ -78,12 +78,14 @@ impl ClipState {
         let cancel = gio::Cancellable::new();
         let cancel_timeout = cancel.clone();
         let proc_timeout = copy.clone();
-        let timer = std::rc::Rc::new(std::cell::Cell::new(Some(
-            glib::timeout_add_seconds_local_once(5, move || {
-                cancel_timeout.cancel();
-                proc_timeout.force_exit();
-            }),
-        )));
+        let timer: std::rc::Rc<std::cell::Cell<Option<glib::SourceId>>> =
+            std::rc::Rc::new(std::cell::Cell::new(None));
+        let timer_fire = timer.clone();
+        timer.set(Some(glib::timeout_add_seconds_local_once(5, move || {
+            timer_fire.take();
+            cancel_timeout.cancel();
+            proc_timeout.force_exit();
+        })));
         let timer_done = timer.clone();
         let state = Rc::downgrade(self);
         let process = copy.clone();

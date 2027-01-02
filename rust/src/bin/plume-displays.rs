@@ -772,8 +772,12 @@ fn main() -> ExitCode {
         [cmd] if cmd == "list" => outputs().and_then(|d| list_outputs(&d)),
         [cmd] if cmd == "restore" => restore(false),
         [cmd, flag] if cmd == "restore" && flag == "--wait" => restore(true),
-        [cmd] if cmd == "save" && env::var_os("PLUME_NESTED").as_deref() != Some("1".as_ref()) => {
-            outputs().and_then(|d| save(&d))
+        [cmd] if cmd == "save" => {
+            if env::var_os("PLUME_NESTED").as_deref() == Some("1".as_ref()) {
+                Ok(())
+            } else {
+                outputs().and_then(|d| save(&d))
+            }
         }
         [cmd, name, option, value] if cmd == "try" => preview(name, option, value),
         _ => return ExitCode::from(2),
